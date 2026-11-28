@@ -25,30 +25,39 @@ jobs:
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
-
+          
       - name: Prepare patched Cargo crates (must run before rust-cache cargo metadata)
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p target/patch .tmp_crates
+          mkdir -p .patched_crates target/patch .tmp_crates
           for spec in "rustls:0.23.46" "rama-http-core:0.4.0" "rama-http-types:0.4.0" "TinyUFO:0.9.0"; do
             name="${spec%%:*}"
             ver="${spec##*:}"
-            dir="target/patch/${name}-${ver}"
-            rm -rf "$dir"
+            stage=".patched_crates/${name}-${ver}"
+            rm -rf "$stage"
             curl -sSfL "https://static.crates.io/crates/${name}/${name}-${ver}.crate" -o ".tmp_crates/${name}-${ver}.crate"
-            tar -xzf ".tmp_crates/${name}-${ver}.crate" -C target/patch/
-            patch -d "$dir" -p1 < "patches/${name}+${ver}.patch"
+            tar -xzf ".tmp_crates/${name}-${ver}.crate" -C .patched_crates/
+            patch -d "$stage" -p1 < "patches/${name}+${ver}.patch"
             # Deterministic mtime so rust-cache avoids unnecessary recompilation
-            find "$dir" -exec touch -d "2026-01-01T00:00:00Z" {} +
+            find "$stage" -exec touch -d "2026-01-01T00:00:00Z" {} +
           done
-          rm -rf .tmp_crates
+          rm -rf .tmp_crates target/patch
+          mkdir -p target/patch
+          cp -a .patched_crates/. target/patch/
 
       - name: Cache Rust build artifacts (target + registry)
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: win11-portable-bundled-vendors-v3
           cache-all-crates: true
+
+      - name: Ensure patched Cargo crates survive rust-cache restore
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/patch
+          cp -a .patched_crates/. target/patch/
 
       - name: Cache Bun dependencies
         uses: actions/cache@v4
