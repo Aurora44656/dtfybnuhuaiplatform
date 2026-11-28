@@ -10,7 +10,7 @@ on:
 jobs:
   build-win11-amd64-portable:
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 360
 
     steps:
       - name: Checkout source
