@@ -1,0 +1,1799 @@
+//! Dispatcher: single orchestration point that drives a request through the
+//! full proxy pipeline.
+//!
+//! `orchestrate` owns the internal Inference Run lifecycle. Ingress thin shells
+//! call `dispatcher::dispatch_pipeline`, which submits normalized `RunInput`.
+//!
+//! Pipeline:
+//!   1. Authenticate the caller and begin Generation Chain Write.
+//!   2. Run Request hooks before resolving and authorizing the final model.
+//!   3. Execute one shared Model Turn after hooks stabilize the effective request.
+//!   4. Run response/tool/client-output hooks and deliver the committed result.
+
+mod completion;
+mod delivery;
+mod errors;
+mod followup;
+mod ledger;
+mod leg;
+mod projection;
+mod settlement;
+mod stream;
+#[cfg(test)]
+pub(super) use stream::TerminalReceiptRecoveryGate;
+mod util;
+mod warmup;
+use self::completion::*;
+use self::delivery::{
+    BufferedDeliveryProgress, DeliveryAdapter, DeliveryProgress, after_body_delivery,
+};
+use self::errors::*;
+pub(super) use self::errors::{error_response, hook_failure_response};
+use self::followup::{
+    FollowupLeg, FollowupModelTurn, HookRespondError, HookRespondParts, HookResponsePlan,
+    acquire_followup_model_turn, prepare_hook_response,
+};
+pub(super) use self::ledger::RunLedger;
+use self::leg::*;
+use self::projection::*;
+use self::settlement::{
+    CompletionSettlement, MarkerExecutions, PendingGenerationChainWrite, report_projected_delivery,
+};
+use self::util::forwarded_client_headers;
+use super::{Phase, PhaseTracker, RunInput};
+use std::sync::Arc;
+
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use futures::StreamExt;
+
+use crate::Gateway;
+use crate::agent::ModelTurn;
+use crate::agent::ModelTurnExecutor;
+use crate::agent::TurnInput;
+use crate::error::{AccessDenial, AuthFailure, GatewayError};
+use crate::interaction_observation::{AdmissionFacts, IngressObserver, RunEvent, RunStart};
+use crate::model_turn::support::ai_response_to_deltas as canonical_ai_response_to_deltas;
+use crate::proxy::context::RequestContext;
+use crate::proxy::security::{ClientCredential, Security};
+use stravia_protocol_codec::accumulator::StreamResponseAccumulator;
+use stravia_protocol_codec::codec::compaction;
+use stravia_runtime_contract::model_turn::CanonicalEvent;
+use stravia_runtime_contract::protocol::ids::ProtocolId;
+use stravia_runtime_contract::protocol::ir::AiRequest;
+use stravia_runtime_contract::protocol::ir::AiResponse;
+use stravia_runtime_contract::protocol::ir::request::MediaRoutingMode;
+
+/// Terminal result of the shared Model Turn path: the wire response plus how
+/// the body was delivered. Hidden Model Legs continue inside
+/// `execute_shared_model_turn`, so the outcome always reaches the caller as a
+/// finished response.
+pub(super) struct RoundOutcome {
+    pub response: Box<Response>,
+    pub delivery: DeliveryState,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeliveryState {
+    Buffered,
+    Live,
+}
+
+pub(super) fn buffered_response(response: Response) -> RoundOutcome {
+    RoundOutcome {
+        response: Box::new(response),
+        delivery: DeliveryState::Buffered,
+    }
+}
+
+pub(super) fn buffered_completion(response: Response) -> RoundOutcome {
+    RoundOutcome {
+        response: Box::new(response),
+        delivery: DeliveryState::Buffered,
+    }
+}
+
+pub(super) fn live_response(response: Response) -> RoundOutcome {
+    RoundOutcome {
+        response: Box::new(response),
+        delivery: DeliveryState::Live,
+    }
+}
+
+fn reject_before_admission(
+    observer: &mut Option<IngressObserver>,
+    stage: &str,
+    code: &str,
+    mut response: Response,
+) -> Response {
+    // Rejection rows carry the stable reason code. The already-rendered wire
+    // body is replaced later by the protocol rewrite, which accepts this code.
+    if code == "spend_limit"
+        && let Some(mut diagnostic) = response
+            .extensions()
+            .get::<crate::interaction_observation::FailureDiagnostic>()
+            .cloned()
+    {
+        diagnostic.code = Some(code.to_owned());
+        response.extensions_mut().insert(diagnostic);
+    }
+    if let Some(observer) = observer.take() {
+        return crate::proxy::ingress::observation::reject(observer, stage, code, response);
+    }
+    response
+}
+
+/// Standalone compaction output is an IR response encoded by the ordinary
+/// ingress codec. The V2 client sees one native compaction item and a normal
+/// completed response; no `response.compaction` resource or retained window.
+fn compaction_response(
+    ingress: ProtocolId,
+    request: &AiRequest,
+    response: stravia_runtime_contract::protocol::ir::NativeCompactionResponse,
+) -> Response {
+    let canonical = match compaction::compaction_response_ir(response, &request.model) {
+        Ok(canonical) => canonical,
+        Err(error) => {
+            return coded_error_response(
+                StatusCode::BAD_GATEWAY,
+                "invalid_compaction_response",
+                &error.to_string(),
+            );
+        }
+    };
+    let mut delivery = DeliveryAdapter::buffered_stream(ingress, Some(ingress));
+    delivery.set_response_profile(request, None);
+    delivery
+        .deliver_canonical(&canonical, StatusCode::OK)
+        .response
+}
+
+fn ai_response_to_deltas(
+    response: &AiResponse,
+) -> Vec<stravia_runtime_contract::protocol::ir::AiStreamDelta> {
+    use stravia_runtime_contract::protocol::ir::AiStreamDelta;
+
+    let mut deltas = canonical_ai_response_to_deltas(response);
+    let mut response_profile = serde_json::Map::new();
+    for key in [
+        "__open_responses_effective_request",
+        "__open_responses_response_profile",
+    ] {
+        if let Some(profile) = response
+            .vendor
+            .ingress
+            .get(key)
+            .and_then(serde_json::Value::as_object)
+        {
+            response_profile.extend(profile.clone());
+        }
+    }
+    if !response_profile.is_empty() {
+        deltas.insert(
+            0,
+            AiStreamDelta::ResponseMetadata {
+                metadata: serde_json::Value::Object(response_profile),
+            },
+        );
+    }
+    let usage_index = deltas
+        .iter()
+        .position(|delta| matches!(delta, AiStreamDelta::Usage(_)))
+        .unwrap_or_else(|| deltas.len().saturating_sub(1));
+    if let Some(metadata) = response.vendor.ingress.get("__google_response_metadata") {
+        deltas.insert(
+            usage_index,
+            AiStreamDelta::Unknown {
+                raw: serde_json::json!({"__google_response_metadata": metadata}).to_string(),
+            },
+        );
+    }
+    if let Some(terminal) = response.vendor.egress.get("__open_responses_terminal")
+        && let Some(status) = terminal.get("status").and_then(serde_json::Value::as_str)
+    {
+        let done_index = deltas.len().saturating_sub(1);
+        deltas.insert(
+            done_index,
+            AiStreamDelta::ResponseTerminal {
+                status: status.to_owned(),
+                incomplete_details: terminal
+                    .get("incomplete_details")
+                    .filter(|value| !value.is_null())
+                    .cloned(),
+            },
+        );
+    }
+    deltas
+}
+pub(super) fn visible_delta_text(
+    delta: &stravia_runtime_contract::protocol::ir::AiStreamDelta,
+) -> Option<&str> {
+    match delta {
+        stravia_runtime_contract::protocol::ir::AiStreamDelta::TextDelta(text)
+        | stravia_runtime_contract::protocol::ir::AiStreamDelta::TextDeltaWithMetadata {
+            text,
+            ..
+        }
+        | stravia_runtime_contract::protocol::ir::AiStreamDelta::RefusalDelta(text)
+        | stravia_runtime_contract::protocol::ir::AiStreamDelta::RefusalDeltaWithIndex {
+            text,
+            ..
+        } => Some(text),
+        _ => None,
+    }
+}
+
+fn enter_phase(phase: &mut PhaseTracker, next: Phase) -> Result<(), Box<Response>> {
+    phase
+        .transition(next)
+        .map_err(|error| Box::new(hook_failure_response(error)))
+}
+
+fn thinking_carrier_facts(
+    ingress: ProtocolId,
+    egress: Option<ProtocolId>,
+) -> stravia_protocol_codec::transform::ThinkingCarrierFacts {
+    match egress {
+        Some(egress) => stravia_protocol_codec::transform::ProtocolTransform::global()
+            .bind(ingress, egress)
+            .expect("Inference Run uses a registered protocol pair")
+            .thinking_carrier_facts(),
+        None => stravia_protocol_codec::transform::ThinkingCarrierFacts {
+            indexed: true,
+            may_be_protected: true,
+            stream_unprotected_summaries: false,
+        },
+    }
+}
+
+/// Materialized Generation Chain state owned by the Inference Run while the
+/// Model Turn Executor prepares only the selected target's continuation.
+#[derive(Clone)]
+pub(super) struct GenerationChainRun {
+    principal: stravia_runtime_contract::Principal,
+    write: Option<crate::generation_chain::GenerationChainWrite>,
+    client_request: Arc<AiRequest>,
+    previous_response_id: Option<String>,
+    compaction_source_generation_id: Option<String>,
+    vendor_publications: Vec<crate::plugin::VendorPublicationFence>,
+    initial_history_boundary: Option<HistoryBoundaryInput>,
+}
+
+struct DispatchContext<'a> {
+    gw: Gateway,
+    executor: Arc<dyn ModelTurnExecutor>,
+    headers: HeaderMap,
+    request: &'a mut Arc<AiRequest>,
+    ingress: ProtocolId,
+    ctx: &'a mut RequestContext,
+    inference_run: &'a mut Option<crate::hook::InferenceRun>,
+    phase: &'a mut PhaseTracker,
+    generation: &'a mut GenerationChainRun,
+    projection: &'a mut Option<ClientProjectionSession>,
+    ledger: &'a RunLedger,
+}
+
+#[derive(Clone)]
+struct HistoryBoundaryInput {
+    source: Arc<AiRequest>,
+    gaps: Vec<usize>,
+    candidate: crate::generation_chain::HistoryBoundaryCandidate,
+}
+
+impl HistoryBoundaryInput {
+    fn after_hook(
+        self,
+        request: &Arc<AiRequest>,
+        outcome: &crate::hook::RequestHookOutcome,
+    ) -> Option<Self> {
+        if outcome.preserves_history() {
+            return Some(self);
+        }
+        let gap = *self
+            .gaps
+            .get(usize::try_from(self.candidate.source_item_gap).ok()?)?;
+        Some(Self {
+            candidate: outcome.project_boundary(&self.candidate, request, gap)?,
+            source: Arc::clone(request),
+            gaps: (0..=request.items.len()).collect(),
+        })
+    }
+}
+
+struct SharedModelTurnInput<'a> {
+    executor: Arc<dyn ModelTurnExecutor>,
+    gateway: &'a Gateway,
+    request: &'a mut Arc<AiRequest>,
+    ingress: ProtocolId,
+    request_context: &'a RequestContext,
+    inference_run: &'a mut Option<crate::hook::InferenceRun>,
+    phase: &'a mut PhaseTracker,
+    generation: GenerationChainRun,
+    headers: &'a HeaderMap,
+    projection: &'a mut Option<ClientProjectionSession>,
+    ledger: &'a RunLedger,
+    history_boundary: Option<HistoryBoundaryInput>,
+}
+
+fn stabilize_media_generation_chain(
+    generation: &GenerationChainRun,
+    rewritten: &AiRequest,
+) -> bool {
+    let Some(plan) = rewritten.meta.media_routing.as_ref() else {
+        return true;
+    };
+    if plan.mode != MediaRoutingMode::Bridge {
+        return true;
+    }
+    // Hook Request operates on the ingress delta. Historical Generation Chain items
+    // are materialized only after hooks, so compare the corresponding client shape.
+    let client_delta = generation
+        .write
+        .as_ref()
+        .map_or(generation.client_request.as_ref(), |write| {
+            write.request_delta()
+        });
+    let image_count = client_delta
+        .items
+        .iter()
+        .filter_map(|message| match &message.content {
+            stravia_runtime_contract::protocol::ir::MessageContent::Blocks(blocks) => Some(blocks),
+            _ => None,
+        })
+        .flatten()
+        .filter(|block| {
+            matches!(
+                block,
+                stravia_runtime_contract::protocol::ir::ContentBlock::Image { .. }
+            )
+        })
+        .count();
+    if image_count == 0 {
+        return true;
+    }
+    if image_count != plan.source_artifact_ids.len() {
+        return false;
+    }
+    // Hidden tool legs append Assistant/Tool items after the rewritten ingress
+    // delta. The original client items must remain an exact positional prefix.
+    if rewritten.items.len() < client_delta.items.len() {
+        return false;
+    }
+    let mut sources = plan.source_artifact_ids.iter().enumerate();
+    for (client_message, rewritten_message) in client_delta.items.iter().zip(&rewritten.items) {
+        let (
+            stravia_runtime_contract::protocol::ir::MessageContent::Blocks(client_blocks),
+            stravia_runtime_contract::protocol::ir::MessageContent::Blocks(rewritten_blocks),
+        ) = (&client_message.content, &rewritten_message.content)
+        else {
+            continue;
+        };
+        if client_blocks.len() != rewritten_blocks.len() {
+            return false;
+        }
+        for (client_block, rewritten_block) in client_blocks.iter().zip(rewritten_blocks) {
+            if !matches!(
+                client_block,
+                stravia_runtime_contract::protocol::ir::ContentBlock::Image { .. }
+            ) {
+                continue;
+            }
+            let Some((index, source_id)) = sources.next() else {
+                return false;
+            };
+            let expected = format!("Image {}: [stravia://artifacts/{source_id}]", index + 1);
+            if !matches!(
+                rewritten_block,
+                stravia_runtime_contract::protocol::ir::ContentBlock::Text { text, .. }
+                    if text.as_str() == expected
+            ) {
+                return false;
+            }
+        }
+    }
+    sources.next().is_none()
+}
+
+pub(super) async fn orchestrate(
+    input: RunInput,
+    inference_run: &mut Option<crate::hook::InferenceRun>,
+    phase: &mut PhaseTracker,
+) -> Response {
+    let RunInput {
+        gateway: gw,
+        executor,
+        headers,
+        envelope: _,
+        request,
+        ingress,
+        context: mut ctx,
+    } = input;
+    let mut ingress_observer = ctx
+        .extensions
+        .take::<IngressObserver>()
+        .expect("Inference Run ingress observer");
+    ingress_observer.set_model(&request.model);
+    let mut request = request;
+    request.normalize_parameters();
+    crate::model_turn::normalize_request_headers(&mut request, |name| {
+        headers.get(name).and_then(|value| value.to_str().ok())
+    });
+    if request.parameters.background == Some(true) {
+        // This ingress executes synchronously; omit unsupported background
+        // delivery rather than rejecting otherwise representable inference.
+        request.parameters.background = None;
+    }
+    let previous_response_id = request
+        .parameters
+        .continuation
+        .as_ref()
+        .and_then(stravia_runtime_contract::protocol::ir::Continuation::previous_response_id)
+        .map(str::to_owned);
+    let credential = ClientCredential::from_inference_headers(&headers);
+    let authenticated_principal = match Security::new(gw.storage.auth())
+        .authenticated_principal(&credential)
+        .await
+    {
+        Ok(principal) => principal,
+        Err(error) => {
+            let response = inference_access_error_response(error);
+            return reject_before_admission(
+                &mut Some(ingress_observer),
+                "authentication",
+                "unauthorized",
+                response,
+            );
+        }
+    };
+    let api_key_name = authenticated_principal.api_key_name;
+    let principal = authenticated_principal.principal;
+    ingress_observer.set_authenticated_source(principal.api_key_id(), &api_key_name);
+    let execution_policy = match gw
+        .policy_resolver
+        .resolve(&crate::policy::PolicyRequestContext::inference(
+            principal.api_key_id(),
+            &request.model,
+        ))
+        .await
+    {
+        Ok(policy) => {
+            if !policy.allows_route(&request.model) {
+                return reject_before_admission(
+                    &mut Some(ingress_observer),
+                    "policy",
+                    "policy_route_denied",
+                    coded_error_response(
+                        StatusCode::FORBIDDEN,
+                        "policy_route_denied",
+                        "Requested route is denied by execution policy",
+                    ),
+                );
+            }
+            policy
+        }
+        Err(denial) => {
+            return reject_before_admission(
+                &mut Some(ingress_observer),
+                "policy",
+                &denial.code,
+                coded_error_response(denial.status_code(), &denial.code, &denial.message),
+            );
+        }
+    };
+    let rpm_limit = execution_policy.tighten_rpm_limit(authenticated_principal.rpm_limit);
+    let spend_limit_nanos =
+        execution_policy.tighten_spend_limit(authenticated_principal.spend_limit_nanos);
+    let compact = compaction::standalone_compaction_requested(&request);
+    let warmup = ingress == stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24
+        && request.parameters.generate == Some(false);
+    if warmup && compact {
+        return reject_before_admission(
+            &mut Some(ingress_observer),
+            "protocol",
+            "invalid_request",
+            coded_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Warmup cannot request standalone compaction",
+            ),
+        );
+    }
+    // Spend admission runs before attachment ingestion & RPM so a rejected root
+    // request never downloads external attachments or consumes an RPM window.
+    if let Err(error) = gw
+        .check_api_key_spend_limit(principal.api_key_id(), spend_limit_nanos)
+        .await
+    {
+        let response = inference_access_error_response(error);
+        return reject_before_admission(
+            &mut Some(ingress_observer),
+            "admission",
+            "spend_limit",
+            response,
+        );
+    }
+    if let Err(error) = gw.principal_admission.acquire(&principal, rpm_limit) {
+        let response = inference_access_error_response(error);
+        return reject_before_admission(
+            &mut Some(ingress_observer),
+            "admission",
+            "rpm_limit",
+            response,
+        );
+    }
+    if let Err(error) =
+        crate::media::ingest::normalize_request(&gw, &principal, &mut request, &ctx.cancellation)
+            .await
+    {
+        return reject_before_admission(
+            &mut Some(ingress_observer),
+            "attachments",
+            "attachment_ingest_failed",
+            attachment_ingest_error_response(error),
+        );
+    }
+    let mut request = Arc::new(request);
+    let client_request = Arc::clone(&request);
+    ctx.auth_subject = Some(crate::proxy::context::AuthSubject {
+        api_key_id: Some(principal.api_key_id().to_owned()),
+        label: Some(api_key_name.clone()),
+    });
+    let compact_history_epoch = if compact {
+        match gw.storage.prompt_admissions().history_epoch().await {
+            Ok(epoch) => Some(epoch),
+            Err(error) => {
+                return reject_before_admission(
+                    &mut Some(ingress_observer),
+                    "admission",
+                    "atomic_state_unavailable",
+                    coded_error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "atomic_state_unavailable",
+                        &error.to_string(),
+                    ),
+                );
+            }
+        }
+    } else {
+        None
+    };
+    let mut generation_chain_write = if !compact {
+        let native_compaction_requested =
+            stravia_protocol_codec::codec::compaction::native_compaction_requested(&request);
+        let begin = tokio::select! {
+            begin = async {
+                if native_compaction_requested {
+                    gw.generation_chains
+                        .begin_native_compaction(principal.clone(), request)
+                        .await
+                } else {
+                    gw.generation_chains.begin(principal.clone(), request).await
+                }
+            } => begin,
+            _ = ctx.cancellation.cancelled() => {
+                let deadline = ctx.deadline.is_exceeded();
+                let code = if deadline { "deadline_exceeded" } else { "cancelled" };
+                let response = if deadline {
+                    error_response(504, "request deadline exceeded")
+                } else {
+                    error_response(499, "request cancelled")
+                };
+                return reject_before_admission(
+                    &mut Some(ingress_observer),
+                    "generation_chain",
+                    code,
+                    response,
+                );
+            }
+        };
+        match begin {
+            Ok(mut write) => {
+                if crate::generation_chain::generation_session_fingerprint(write.request())
+                    .is_none()
+                {
+                    let root_id = write.root_id().to_owned();
+                    crate::generation_chain::set_generation_session_id(
+                        write.request_mut(),
+                        root_id,
+                    );
+                }
+                request = write.request_shared();
+                Some(write)
+            }
+            Err(error) => {
+                let code = error.to_string();
+                let response = coded_error_response(StatusCode::BAD_REQUEST, &code, &code);
+                return reject_before_admission(
+                    &mut Some(ingress_observer),
+                    "protocol",
+                    &code,
+                    response,
+                );
+            }
+        }
+    } else {
+        None
+    };
+    if warmup {
+        let model = gw.model_cache.read().await.resolve(&request.model).cloned();
+        let authorization = match model {
+            Some(model) => Security::new(gw.storage.auth())
+                .authorize_principal_model(&principal, &model)
+                .await
+                .map(|_| ()),
+            None => Err(GatewayError::ModelNotFound {
+                model: request.model.clone(),
+            }),
+        };
+        if let Err(error) = authorization {
+            return reject_before_admission(
+                &mut Some(ingress_observer),
+                "authorization",
+                "warmup_model_unavailable",
+                inference_access_error_response(error),
+            );
+        }
+    }
+    let (
+        compact_parent_id,
+        compact_root_id,
+        compact_has_new_user,
+        compact_pending_tool_result,
+        compact_parent_target,
+        compact_prepared,
+        compact_atomic_parent_checkpoint_id,
+        mut discovery_workspace,
+    ) = if compact {
+        let prepare = tokio::select! {
+            prepare = gw
+                .generation_chains
+                .prepare_compaction(principal.clone(), request) => prepare,
+            _ = ctx.cancellation.cancelled() => {
+                let deadline = ctx.deadline.is_exceeded();
+                let code = if deadline { "deadline_exceeded" } else { "cancelled" };
+                let response = if deadline {
+                    error_response(504, "request deadline exceeded")
+                } else {
+                    error_response(499, "request cancelled")
+                };
+                return reject_before_admission(
+                    &mut Some(ingress_observer),
+                    "generation_chain",
+                    code,
+                    response,
+                );
+            }
+        };
+        let mut prepared = match prepare {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let code = error.to_string();
+                return reject_before_admission(
+                    &mut Some(ingress_observer),
+                    "protocol",
+                    &code,
+                    coded_error_response(StatusCode::BAD_REQUEST, &code, &code),
+                );
+            }
+        };
+        request = Arc::clone(&prepared.request);
+        let workspace = prepared.discovery_workspace.take();
+        let atomic_parent_checkpoint_id = prepared.atomic_parent_checkpoint_id;
+        (
+            prepared.parent_id.clone(),
+            prepared.root_id.clone(),
+            Some(prepared.has_new_user),
+            prepared.has_matching_pending_tool_result,
+            prepared.parent_target.clone(),
+            Some(prepared),
+            atomic_parent_checkpoint_id,
+            workspace,
+        )
+    } else {
+        (
+            None,
+            None,
+            None,
+            false,
+            crate::router::GenerationParentTarget::Unresolved,
+            None,
+            None,
+            generation_chain_write
+                .as_mut()
+                .and_then(|write| write.take_discovery_workspace()),
+        )
+    };
+    let compaction_source_generation_id = if compact && compact_parent_id.is_some() {
+        compact_parent_id.clone()
+    } else if !compact
+        && generation_chain_write
+            .as_ref()
+            .and_then(|write| write.parent_id())
+            .is_some()
+    {
+        generation_chain_write
+            .as_ref()
+            .and_then(|write| write.parent_id())
+            .map(str::to_owned)
+    } else if compact
+        || (ingress == stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24
+            && client_request.items.iter().any(|item| {
+                item.role == stravia_runtime_contract::protocol::ir::Role::Assistant
+                    || item.is_compaction()
+            }))
+    {
+        match gw
+            .generation_chains
+            .compaction_source(&principal, &client_request, discovery_workspace.as_mut())
+            .await
+        {
+            Ok(source) => source,
+            Err(error) => {
+                let code = error.to_string();
+                return reject_before_admission(
+                    &mut Some(ingress_observer),
+                    "protocol",
+                    &code,
+                    coded_error_response(StatusCode::BAD_REQUEST, &code, &code),
+                );
+            }
+        }
+    } else {
+        None
+    };
+    // Discovery materials belong only to admission preparation, not the
+    // Generation write's later model legs or upstream stream lifetime.
+    drop(discovery_workspace);
+    let execution_window = ctx.deadline.remaining();
+    let mut history_boundary_gaps = (0..=request.items.len()).collect::<Vec<_>>();
+    if crate::history_marker::request_needs_marker_resolution(&request) {
+        match crate::history_marker::resolve_request_markers(
+            gw.history_markers.as_ref(),
+            &principal,
+            Arc::make_mut(&mut request),
+        )
+        .await
+        {
+            Ok(resolution) => history_boundary_gaps = resolution.source_item_gaps,
+            Err(error) => {
+                let response = coded_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "history_marker_unavailable",
+                    &error.to_string(),
+                );
+                return reject_before_admission(
+                    &mut Some(ingress_observer),
+                    "restoration",
+                    "history_marker_unavailable",
+                    response,
+                );
+            }
+        }
+    }
+    if let Err(error) = crate::media::ingest::normalize_shared_request(
+        &gw,
+        &principal,
+        &mut request,
+        &ctx.cancellation,
+    )
+    .await
+    {
+        return reject_before_admission(
+            &mut Some(ingress_observer),
+            "attachments",
+            "attachment_ingest_failed",
+            attachment_ingest_error_response(error),
+        );
+    }
+    ctx.deadline
+        .reset(std::time::Instant::now() + execution_window);
+    if let Some(write) = generation_chain_write.as_mut()
+        && let Err(error) = write.admit_user_prompt().await
+    {
+        return reject_before_admission(
+            &mut Some(ingress_observer),
+            "admission",
+            "user_prompt_admission_unavailable",
+            coded_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "user_prompt_admission_unavailable",
+                &error.to_string(),
+            ),
+        );
+    }
+    ctx.extensions.insert(crate::rpm::current_root_request());
+    let inherited_media_turns = generation_chain_write
+        .as_ref()
+        .map(|write| write.inherited_media_turns().to_vec())
+        .unwrap_or_default();
+    let generation_root_id = generation_chain_write
+        .as_ref()
+        .map(|write| write.root_id().to_owned())
+        .or(compact_root_id);
+    let generation_parent_id = generation_chain_write
+        .as_ref()
+        .and_then(|write| write.parent_id().map(ToOwned::to_owned))
+        .or(compact_parent_id);
+    let generation_node_id = generation_chain_write
+        .as_ref()
+        .map(|write| write.id().to_owned());
+    let has_new_user = compact_has_new_user.unwrap_or_else(|| {
+        generation_chain_write.as_ref().map_or_else(
+            || {
+                request
+                    .items
+                    .iter()
+                    .any(|item| item.role == stravia_runtime_contract::protocol::ir::Role::User)
+            },
+            |write| {
+                write
+                    .request_delta()
+                    .items
+                    .iter()
+                    .any(|item| item.role == stravia_runtime_contract::protocol::ir::Role::User)
+            },
+        )
+    });
+    let (route_id, model_display_name) = gw
+        .model_cache
+        .read()
+        .await
+        .resolve(&request.model)
+        .map(|model| {
+            (
+                model.id.clone().into(),
+                Some(model.effective_display_name().to_owned()),
+            )
+        })
+        .unwrap_or_else(|| (request.model.clone(), None));
+    // Admission carries the received client items plus the facts Generation
+    // Chain already confirmed; Run Attribution derives every grouping signal.
+    let observer = ingress_observer.admit(
+        RunStart {
+            id: ctx.request_id.clone(),
+            principal: principal.api_key_id().to_owned(),
+            api_key_id: Some(principal.api_key_id().to_owned()),
+            api_key_name: Some(api_key_name),
+            route_id,
+            model_display_name,
+            ingress_protocol: ingress.to_string(),
+        },
+        AdmissionFacts {
+            client_request: Arc::clone(&client_request),
+            has_new_user,
+            has_matching_pending_tool_result: has_new_user
+                && (compact_pending_tool_result
+                    || generation_chain_write
+                        .as_ref()
+                        .is_some_and(|write| write.has_matching_pending_tool_result())),
+            generation_root_id: generation_root_id.clone(),
+            generation_parent_id: generation_parent_id.clone(),
+        },
+    );
+    // Generation Chain has removed restored parent history from this verified
+    // delta. Only newly submitted results belong to this run.
+    let submitted_items = generation_chain_write
+        .as_ref()
+        .map_or(client_request.items.as_slice(), |write| {
+            write.request_delta().items.as_slice()
+        });
+    observer.capture_client_tool_results(submitted_items);
+    if has_new_user {
+        observer.capture_user_input(&client_request.items);
+    }
+    if let Some(root_id) = generation_root_id.clone() {
+        observer.record(RunEvent::GenerationAssociated {
+            root_id,
+            parent_id: generation_parent_id,
+            has_new_user,
+        });
+    }
+    if (compact
+        || generation_chain_write
+            .as_ref()
+            .is_some_and(|write| write.crosses_compaction_boundary()))
+        && client_request
+            .items
+            .iter()
+            .any(stravia_runtime_contract::protocol::ir::AiItem::is_compaction)
+    {
+        match gw
+            .compaction
+            .resolve(&principal, &client_request.items)
+            .await
+        {
+            Ok(Some(source)) => {
+                for registration_id in source.record_ids {
+                    observer.record(RunEvent::NativeCompactionAssociated {
+                        source_generation_id: source.source_generation_id.clone(),
+                        source_operation_id: Some(source.operation_id.clone()),
+                        registration_id,
+                    });
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return coded_error_response(
+                    StatusCode::BAD_REQUEST,
+                    error.code(),
+                    &error.to_string(),
+                );
+            }
+        }
+    }
+    ctx.extensions.insert(observer.clone());
+    let compaction_records = crate::model_turn::CompactionPublications::default();
+    // The ledger is constructed once at admission; a malformed run fails here
+    // instead of at later extension lookups.
+    let ledger = RunLedger::new(
+        super::RunTerminalContext::new(
+            generation_node_id,
+            generation_root_id.clone(),
+            Arc::clone(&client_request),
+            gw.compaction.clone(),
+            principal.clone(),
+            compaction_records.clone(),
+        ),
+        compaction_records.clone(),
+    );
+    ctx.extensions.insert(ledger.clone());
+    if compact {
+        let atomic_principal = principal.continuation_key();
+        let atomic_admission_id = uuid::Uuid::new_v4();
+        let atomic_created_at_ms = chrono::Utc::now().timestamp_millis();
+        let admissions = gw.storage.prompt_admissions();
+        let _memory_guard = match admissions.memory_history_lock() {
+            Some(lock) => Some(lock.read_owned().await),
+            None => None,
+        };
+        let epoch = compact_history_epoch.expect("standalone compact epoch");
+        match admissions.history_epoch().await {
+            Ok(current) if current == epoch => {}
+            Ok(_) => {
+                return coded_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "atomic_state_unavailable",
+                    "History changed during compaction admission",
+                );
+            }
+            Err(error) => {
+                return coded_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "atomic_state_unavailable",
+                    &error.to_string(),
+                );
+            }
+        }
+        let atomic_guard = match crate::plugin::atomic_lease::AtomicLeaseGuard::fork_at_epoch(
+            gw.storage.vendor_plugins().clone(),
+            atomic_principal.clone(),
+            atomic_admission_id,
+            compact_atomic_parent_checkpoint_id,
+            epoch,
+        )
+        .await
+        {
+            Ok(guard) => guard,
+            Err(error) => {
+                return coded_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "atomic_state_unavailable",
+                    &error.to_string(),
+                );
+            }
+        };
+        drop(_memory_guard);
+        ctx.cancellation.cancel_with(&atomic_guard.cancellation());
+        let mut turn_input = TurnInput::new(principal.clone(), Arc::clone(&request))
+            .with_execution(ctx.cancellation.clone(), ctx.deadline.clone())
+            .with_observer(observer.clone())
+            .with_extra_headers(forwarded_client_headers(&headers));
+        turn_input.purpose = crate::model_turn::ModelTurnPurpose::Compact;
+        turn_input.atomic_conversation =
+            Some(crate::plugin::execution::AtomicConversationContext {
+                principal: atomic_principal,
+                admission_id: atomic_admission_id,
+                atomic_lease_id: atomic_guard.lease_id(),
+            });
+        turn_input.atomic_lease = Some(atomic_guard);
+        turn_input.root_request = ctx
+            .extensions
+            .get::<crate::rpm::RootRequest>()
+            .expect("admitted root RPM context");
+        turn_input.compaction_records = compaction_records.clone();
+        turn_input.compaction_source_generation_id = compaction_source_generation_id;
+        turn_input.generation_root_id = generation_root_id;
+        if let Some(metadata) = compact_prepared.as_ref().and_then(|prepared| {
+            prepared.user_prompt_metadata_for_admission(atomic_admission_id, atomic_created_at_ms)
+        }) {
+            apply_user_prompt_metadata(&mut turn_input, metadata);
+        }
+        if let Some(prepared) = compact_prepared.as_ref() {
+            if let Some(logical_turn) =
+                prepared.logical_turn_for_admission(atomic_admission_id, atomic_created_at_ms)
+            {
+                turn_input.logical_turn_id = Some(logical_turn.id);
+                turn_input.logical_turn_started_at_ms = Some(logical_turn.created_at_ms);
+            }
+            let window = prepared.source_window_for_admission(uuid::Uuid::new_v4());
+            turn_input.context_window_id = Some(window.id);
+            turn_input.context_window_index = Some(window.index);
+            let (conversation_id, conversation_created_at_ms) = prepared
+                .client_conversation_for_admission(atomic_admission_id, atomic_created_at_ms);
+            turn_input.client_conversation_id = Some(conversation_id);
+            turn_input.client_conversation_created_at_ms = Some(conversation_created_at_ms);
+        }
+        turn_input.generation_parent_target = compact_parent_target;
+        let mut turn = match executor.execute(turn_input).await {
+            Ok(turn) => turn,
+            Err(error) => {
+                return model_turn_error_response(error);
+            }
+        };
+        let response = match turn.output.next().await {
+            Some(Ok(CanonicalEvent::Compacted(response))) => {
+                compaction_response(ingress, request.as_ref(), *response)
+            }
+            Some(Err(error)) => {
+                return model_turn_error_response(error);
+            }
+            _ => {
+                return coded_error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "invalid_compaction_response",
+                    "Compact operation ended without a native result",
+                );
+            }
+        };
+        phase.finish();
+        return response;
+    }
+    let processed_source_items = generation_chain_write.as_ref().map_or(
+        0,
+        crate::generation_chain::GenerationChainWrite::processed_input_items,
+    );
+    let Some(&processed_input_items) = history_boundary_gaps.get(processed_source_items) else {
+        return hook_failure_response("processed history cannot be projected into the request");
+    };
+    let initial_history_boundary = generation_chain_write.as_ref().and_then(|write| {
+        Some(HistoryBoundaryInput {
+            source: write.request_snapshot(),
+            gaps: history_boundary_gaps,
+            candidate: write.history_boundary_candidate()?,
+        })
+    });
+    let mut generation = GenerationChainRun {
+        principal: principal.clone(),
+        write: generation_chain_write,
+        client_request,
+        previous_response_id: previous_response_id.clone(),
+        compaction_source_generation_id,
+        vendor_publications: Vec::new(),
+        initial_history_boundary,
+    };
+    if warmup {
+        let response = warmup::complete(&gw, &request, &ctx, phase, &mut generation, &ledger).await;
+        phase.finish();
+        return response;
+    }
+    let transparent_injections = crate::proxy::security::Security::new(gw.storage.auth())
+        .authorize_transparent_injections(&principal)
+        .await
+        .ok()
+        .map(Into::into);
+    let session_context = stravia_runtime_contract::hook::SessionContext {
+        tools_fixed: false,
+        request_id: ctx.request_id.clone(),
+        run_id: stravia_runtime_contract::identifier::new_id(),
+        interaction_id: Some(observer.interaction_id()),
+        ingress,
+        transport: stravia_runtime_contract::hook::TransportKind::Http,
+        inherited_media_turns,
+        principal,
+        transparent_injections,
+        cancellation: ctx.cancellation.clone(),
+        response_id: generation.write.as_ref().map(|write| write.id().to_owned()),
+        previous_response_id,
+    };
+    *inference_run = Some(
+        match gw.hook_runtime().begin(
+            session_context,
+            &request,
+            stravia_runtime_contract::hook::ContextCompleteness::from_request(&request),
+            processed_input_items,
+        ) {
+            Ok(run) => run,
+            Err(error) => return hook_failure_response(error),
+        },
+    );
+    let mut projection = Some(
+        ClientProjectionSession::new(
+            Arc::clone(&gw.history_markers),
+            generation.principal.clone(),
+            ingress,
+        )
+        .with_upload_gateway(gw.clone()),
+    );
+    let response = dispatch_pipeline_inner(DispatchContext {
+        gw: gw.clone(),
+        executor,
+        headers,
+        request: &mut request,
+        ingress,
+        ctx: &mut ctx,
+        inference_run: &mut *inference_run,
+        phase: &mut *phase,
+        generation: &mut generation,
+        projection: &mut projection,
+        ledger: &ledger,
+    })
+    .await;
+    phase.finish();
+    if response.status().is_success() {
+        let store = Arc::clone(&gw.history_markers);
+        let principal = generation.principal.clone();
+        let lifecycle = gw.lifecycle.clone();
+        after_body_delivery(response, async move {
+            let references = ledger.published_executions();
+            if references.is_empty() {
+                return;
+            }
+            lifecycle.spawn(async move {
+                for reference in references {
+                    if let Err(error) = store.wait_terminal(&principal, &reference).await {
+                        tracing::debug!(%reference, %error, "background execution wait failed");
+                    }
+                }
+            });
+        })
+    } else {
+        response
+    }
+}
+
+async fn dispatch_pipeline_inner(context: DispatchContext<'_>) -> Response {
+    let DispatchContext {
+        gw,
+        executor,
+        headers,
+        request,
+        ingress,
+        ctx,
+        inference_run,
+        phase,
+        generation,
+        projection,
+        ledger,
+    } = context;
+    let mut delivery = DeliveryState::Buffered;
+    let response = Box::pin(dispatch_round(
+        DispatchContext {
+            gw: gw.clone(),
+            executor,
+            headers,
+            request: &mut *request,
+            ingress,
+            ctx: &mut *ctx,
+            inference_run: &mut *inference_run,
+            phase: &mut *phase,
+            generation: &mut *generation,
+            projection: &mut *projection,
+            ledger,
+        },
+        &mut delivery,
+    ))
+    .await;
+    if delivery == DeliveryState::Buffered
+        && let Some(inference_run) = inference_run.as_mut()
+        && let Err(error) = inference_run.flush_stream()
+    {
+        return hook_failure_response(error);
+    }
+    response
+}
+async fn dispatch_round(
+    context: DispatchContext<'_>,
+    delivery_state: &mut DeliveryState,
+) -> Response {
+    let DispatchContext {
+        gw,
+        executor,
+        headers,
+        request,
+        ingress,
+        ctx,
+        inference_run,
+        phase,
+        generation: generation_chain,
+        projection,
+        ledger,
+    } = context;
+    let fixed_media_plan = request.meta.media_routing.clone();
+    // Request hooks run before the route is selected so a hook may change the
+    // model or synthesize a response. Authorization is applied to the resulting
+    // model below.
+    let request_hook_pending = match phase.current() {
+        Phase::Request => true,
+        Phase::HiddenRound => true,
+        current => {
+            return hook_failure_response(format!(
+                "Inference Run entered request handling in {current:?}"
+            ));
+        }
+    };
+    // 只有最初的请求阶段拒绝属于「错误的请求」；隐藏轮次/后续跟进的拒绝
+    // 发生在目标选择与输出之后，仍按失败请求处理。
+    let request_phase = matches!(phase.current(), Phase::Request);
+    if ctx.cancellation.is_cancelled() {
+        return error_response(499, "request cancelled");
+    }
+    let mut history_boundary = generation_chain.initial_history_boundary.take();
+    if request_hook_pending {
+        let request_hook_result = inference_run
+            .as_mut()
+            .expect("buffered Inference Run")
+            .on_request_with_provenance(Arc::make_mut(request))
+            .await;
+        let request_hook_result = request_hook_result.map(|outcome| {
+            history_boundary = history_boundary
+                .take()
+                .and_then(|boundary| boundary.after_hook(request, &outcome));
+            outcome.control
+        });
+        match request_hook_result {
+            Ok(stravia_runtime_contract::hook::HookControl::Continue) => {}
+            Ok(stravia_runtime_contract::hook::HookControl::Respond(response)) => {
+                let run = inference_run.as_mut().expect("buffered Inference Run");
+                let observer = ctx
+                    .extensions
+                    .get::<crate::interaction_observation::RunObserver>()
+                    .expect("admitted Inference Run observer");
+                let plan = match prepare_hook_response(
+                    *response,
+                    HookRespondParts {
+                        request,
+                        ingress,
+                        inference_run: run,
+                        projection: projection
+                            .as_mut()
+                            .expect("buffered Client Projection session"),
+                        generation: generation_chain,
+                        ledger,
+                        phase,
+                    },
+                )
+                .await
+                {
+                    Ok(plan) => plan,
+                    Err(HookRespondError::Control(control)) => {
+                        return render_hook_control(*control, ingress, request.stream.enabled);
+                    }
+                    Err(HookRespondError::Failure(message)) => {
+                        return hook_failure_response(message);
+                    }
+                };
+                let HookResponsePlan {
+                    response,
+                    staged_delivery,
+                    pending_generation_chain,
+                } = plan;
+                let response = match projection
+                    .as_mut()
+                    .expect("buffered Client Projection session")
+                    .prepare_upload_delivery(&response)
+                    .await
+                {
+                    Ok(std::borrow::Cow::Borrowed(_)) => response,
+                    Ok(std::borrow::Cow::Owned(delivered)) => delivered,
+                    Err(error) => return hook_failure_response(error),
+                };
+                ledger.stage_visible_response(ingress, &response);
+                let response = render_hook_control(
+                    stravia_runtime_contract::hook::HookControl::Respond(Box::new(response)),
+                    ingress,
+                    request.stream.enabled,
+                );
+                let projection = projection
+                    .take()
+                    .expect("delivered Hook Client Projection session");
+                return CompletionSettlement::buffered(
+                    staged_delivery,
+                    pending_generation_chain.map(|chain| *chain),
+                    MarkerExecutions::default(),
+                )
+                .bind_buffered(
+                    response,
+                    gw.clone(),
+                    projection,
+                    ledger.clone(),
+                    observer.clone(),
+                )
+                .await;
+            }
+            Ok(control) => {
+                if request_phase
+                    && matches!(
+                        control,
+                        stravia_runtime_contract::hook::HookControl::Reject(_)
+                    )
+                {
+                    // 请求 Hook 拒绝的错误码由 Hook 任意指定，无法按固定码集合
+                    // 归类；必须在拒绝路径显式标记「未进入 Target 选择」。
+                    if let Some(observer) = ctx
+                        .extensions
+                        .get::<crate::interaction_observation::RunObserver>()
+                    {
+                        observer.mark_rejected_before_target();
+                    }
+                }
+                return render_hook_control(control, ingress, request.stream.enabled);
+            }
+            Err(error) => return hook_failure_response(error),
+        }
+    }
+    // Pin the entry media plan: hidden Model Legs re-apply it inside the
+    // leg loop rather than letting per-leg stripping leak back.
+    if let Some(plan) = &fixed_media_plan {
+        Arc::make_mut(request).meta.media_routing = Some(plan.clone());
+    }
+    if request
+        .meta
+        .media_routing
+        .as_ref()
+        .is_some_and(|plan| plan.mode == MediaRoutingMode::Bridge)
+        && !stabilize_media_generation_chain(generation_chain, Arc::make_mut(request))
+    {
+        return coded_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "media_response_chain_invalid",
+            "Media bridge could not prepare the request",
+        );
+    }
+    if let Err(response) = enter_phase(phase, Phase::Selecting) {
+        return *response;
+    }
+
+    let outcome = execute_shared_model_turn(SharedModelTurnInput {
+        executor: Arc::clone(&executor),
+        gateway: &gw,
+        request,
+        ingress,
+        request_context: ctx,
+        inference_run,
+        phase,
+        generation: generation_chain.clone(),
+        headers: &headers,
+        projection,
+        ledger,
+        history_boundary,
+    })
+    .await;
+    *delivery_state = outcome.delivery;
+    *outcome.response
+}
+
+fn apply_user_prompt_metadata(
+    input: &mut TurnInput,
+    metadata: crate::generation_chain::UserPromptMetadata,
+) {
+    input.user_prompt_index = Some(metadata.user_prompt_index);
+    input.user_turn_index = metadata.user_turn_index;
+    input.dialogue_prompt_index = metadata.dialogue_prompt_index;
+    input.context_window_id = metadata.context_window_id;
+    input.context_window_index = metadata.context_window_index;
+    input.user_prompt_id = Some(metadata.user_prompt_id);
+    input.user_prompt_created_at_ms = Some(metadata.user_prompt_created_at_ms);
+    input.client_conversation_id = Some(metadata.client_conversation_id);
+    input.client_conversation_created_at_ms = Some(metadata.client_conversation_created_at_ms);
+}
+
+struct AcquireTurnInput<'a> {
+    executor: &'a dyn ModelTurnExecutor,
+    headers: &'a HeaderMap,
+    request: &'a Arc<AiRequest>,
+    request_context: &'a RequestContext,
+    ledger: &'a RunLedger,
+    generation: &'a mut GenerationChainRun,
+    history_boundary: Option<HistoryBoundaryInput>,
+    exposed_tools: &'a [String],
+}
+
+async fn acquire_turn(input: AcquireTurnInput<'_>) -> Result<ModelTurn, RoundOutcome> {
+    let AcquireTurnInput {
+        executor,
+        headers,
+        request,
+        request_context,
+        ledger,
+        generation,
+        history_boundary,
+        exposed_tools,
+    } = input;
+    let make_input = |effective_request: Arc<AiRequest>| {
+        let mut input = TurnInput::new(generation.principal.clone(), effective_request)
+            .with_execution(
+                request_context.cancellation.clone(),
+                request_context.deadline.clone(),
+            )
+            .with_observer(
+                request_context
+                    .extensions
+                    .get::<crate::interaction_observation::RunObserver>()
+                    .expect("admitted Inference Run observer"),
+            )
+            .with_extra_headers(forwarded_client_headers(headers));
+        if let Some(boundary) = &history_boundary {
+            input.history_boundary_source = Some(Arc::clone(&boundary.source));
+            input.history_boundary_writer_source = generation
+                .write
+                .as_ref()
+                .map(|write| write.request_snapshot());
+            input.history_boundary_gaps = Some(boundary.gaps.clone());
+            input.history_boundary_candidate = Some(boundary.candidate.clone());
+            input.history_boundary_parent_id = generation
+                .write
+                .as_ref()
+                .and_then(|write| write.parent_id().map(str::to_owned));
+            input.history_boundary_exposed_tools = exposed_tools.to_vec();
+        }
+        input.compaction_records = ledger.compaction_records.clone();
+        input.root_request = request_context
+            .extensions
+            .get::<crate::rpm::RootRequest>()
+            .expect("admitted root RPM context");
+        input.compaction_source_generation_id = generation.compaction_source_generation_id.clone();
+        input.generation_parent_target = generation.write.as_ref().map_or(
+            crate::router::GenerationParentTarget::absent(&generation.principal),
+            |write| write.parent_target(),
+        );
+        input.generation_root_id = generation
+            .write
+            .as_ref()
+            .map(|write| write.root_id().to_owned());
+        input.atomic_conversation = generation
+            .write
+            .as_ref()
+            .and_then(|write| write.atomic_conversation_context());
+        input.atomic_lease = generation
+            .write
+            .as_ref()
+            .and_then(|write| write.atomic_lease());
+        if let Some(lease) = &input.atomic_lease {
+            input.cancellation.cancel_with(&lease.cancellation());
+        }
+        if let Some(metadata) = generation
+            .write
+            .as_ref()
+            .and_then(|write| write.user_prompt_metadata())
+        {
+            apply_user_prompt_metadata(&mut input, metadata);
+        }
+        if let Some(turn) = generation
+            .write
+            .as_ref()
+            .and_then(|write| write.logical_turn())
+        {
+            input.logical_turn_id = Some(turn.id);
+            input.logical_turn_started_at_ms = Some(turn.created_at_ms);
+        }
+        if let Some(window) = generation
+            .write
+            .as_ref()
+            .and_then(|write| write.virtual_window())
+        {
+            input.context_window_id = Some(window.id);
+            input.context_window_index = Some(window.index);
+        }
+        if let Some((conversation_id, created_at_ms)) = generation
+            .write
+            .as_ref()
+            .and_then(|write| write.client_conversation())
+        {
+            input.client_conversation_id = Some(conversation_id.to_owned());
+            input.client_conversation_created_at_ms = Some(created_at_ms);
+        }
+        input
+    };
+
+    let effective_request = Arc::clone(request);
+    use tracing::Instrument as _;
+    let span = tracing::info_span!(target: "stravia::perf", "proxy.model_turn.acquire", status = tracing::field::Empty);
+    let first_attempt = executor
+        .execute(make_input(Arc::clone(&effective_request)))
+        .instrument(span.clone())
+        .await;
+    span.record(
+        "status",
+        if first_attempt.is_ok() {
+            "completed"
+        } else {
+            "error"
+        },
+    );
+    drop(span);
+    let turn = first_attempt.map_err(model_turn_execute_failure)?;
+    if let Some(write) = generation.write.as_mut() {
+        let client_view =
+            crate::history_marker::client_shaped_request(effective_request, write.request());
+        write.observe_effective(client_view);
+    }
+    Ok(turn)
+}
+
+async fn execute_shared_model_turn(input: SharedModelTurnInput<'_>) -> RoundOutcome {
+    let SharedModelTurnInput {
+        executor,
+        gateway,
+        request,
+        ingress,
+        request_context,
+        inference_run,
+        phase,
+        mut generation,
+        headers,
+        projection,
+        ledger,
+        history_boundary,
+    } = input;
+    let exposed_tools = inference_run
+        .as_ref()
+        .expect("Inference Run before Model Turn")
+        .exposed_tool_names()
+        .collect::<Vec<_>>();
+    let turn = match acquire_turn(AcquireTurnInput {
+        executor: executor.as_ref(),
+        headers,
+        request,
+        request_context,
+        ledger,
+        generation: &mut generation,
+        history_boundary,
+        exposed_tools: &exposed_tools,
+    })
+    .await
+    {
+        Ok(turn) => turn,
+        Err(outcome) => return outcome,
+    };
+    inference_run
+        .as_mut()
+        .expect("Inference Run before Model Turn output")
+        .set_route(turn.route.clone());
+    if let Err(response) = enter_phase(phase, Phase::Calling) {
+        return buffered_response(*response);
+    }
+
+    if request.stream.enabled {
+        return stream::handle_model_turn_stream(stream::ModelTurnStreamInput {
+            turn,
+            executor: Arc::clone(&executor),
+            gateway: gateway.clone(),
+            headers: headers.clone(),
+            ingress,
+            request_context: request_context.clone(),
+            request: request.clone(),
+            generation,
+            inference_run: inference_run.take().expect("live Inference Run"),
+            phase: std::mem::replace(phase, PhaseTracker::at(Phase::Finished)),
+            projection: projection.take().expect("live Client Projection session"),
+            ledger: ledger.clone(),
+        })
+        .await;
+    }
+
+    let fixed_media_plan = request.meta.media_routing.clone();
+    let observer = request_context
+        .extensions
+        .get::<crate::interaction_observation::RunObserver>()
+        .expect("admitted Inference Run observer")
+        .clone();
+    let mut turn = turn;
+    let prepared = 'legs: loop {
+        let projection_session = projection
+            .as_mut()
+            .expect("buffered Client Projection session");
+        let run = inference_run.as_mut().expect("buffered Inference Run");
+        let mut leg = ModelLegConsume::begin(
+            LegEnv {
+                gateway,
+                generation: &generation,
+                ingress,
+                observer: &observer,
+            },
+            &turn,
+            run,
+            projection_session,
+            LegPolicy {
+                emit_live: false,
+                early_platform: true,
+            },
+        );
+        let mut hook_leg = HookLegGuard::new(run);
+        let mut ops = LegOps::Buffered(BufferedLegOps { ledger });
+        let mut output = turn.output;
+        while let Some(event) = output.next().await {
+            match leg.feed(hook_leg.run_mut(), event) {
+                LegReaction::Absorbed => {}
+                LegReaction::Emit(deltas) => {
+                    match leg
+                        .perform_emit(&mut ops, hook_leg.run_mut(), projection_session, deltas)
+                        .await
+                    {
+                        LegFlow::Failed(failure) => {
+                            return render_leg_failure(
+                                failure,
+                                request,
+                                ingress,
+                                false,
+                                ClientOutputCommit::Pending,
+                            );
+                        }
+                        LegFlow::Open | LegFlow::Disrupted(_) | LegFlow::Faulted => {}
+                    }
+                }
+                LegReaction::Ended => break,
+                LegReaction::Failed(failure) => {
+                    return render_leg_failure(
+                        failure,
+                        request,
+                        ingress,
+                        false,
+                        ClientOutputCommit::Pending,
+                    );
+                }
+            }
+        }
+        match leg
+            .seal(&mut ops, projection_session, hook_leg.close().await, false)
+            .await
+        {
+            SealOutcome::Ready => {}
+            SealOutcome::Failed(failure) => {
+                return render_leg_failure(
+                    failure,
+                    request,
+                    ingress,
+                    false,
+                    ClientOutputCommit::Pending,
+                );
+            }
+            SealOutcome::Disrupted(_) | SealOutcome::Aborted => {
+                unreachable!("buffered Model Leg emit cannot disrupt")
+            }
+        }
+        match leg
+            .advance(
+                &mut ops,
+                LegParts {
+                    request: &mut *request,
+                    run: hook_leg.run_mut(),
+                    phase: &mut *phase,
+                    projection: &mut *projection_session,
+                    ledger,
+                },
+                FollowupEnv {
+                    executor: executor.as_ref(),
+                    headers,
+                    request_context,
+                    generation: &mut generation,
+                    fixed_media_plan: fixed_media_plan.as_ref(),
+                },
+            )
+            .await
+        {
+            LegAdvance::Ready(prepared) => break 'legs *prepared,
+            LegAdvance::NextLeg(next) => {
+                turn = *next;
+            }
+            LegAdvance::HookResponse(plan) => {
+                let HookResponsePlan {
+                    response,
+                    staged_delivery,
+                    pending_generation_chain,
+                } = *plan;
+                let response = match projection_session.prepare_upload_delivery(&response).await {
+                    Ok(std::borrow::Cow::Borrowed(_)) => response,
+                    Ok(std::borrow::Cow::Owned(delivered)) => delivered,
+                    Err(error) => return buffered_response(hook_failure_response(error)),
+                };
+                ledger.stage_visible_response(ingress, &response);
+                let response = render_hook_control(
+                    stravia_runtime_contract::hook::HookControl::Respond(Box::new(response)),
+                    ingress,
+                    false,
+                );
+                let projection_session = projection
+                    .take()
+                    .expect("delivered Hook Client Projection session");
+                return buffered_response(
+                    CompletionSettlement::buffered(
+                        staged_delivery,
+                        pending_generation_chain.map(|chain| *chain),
+                        MarkerExecutions::default(),
+                    )
+                    .bind_buffered(
+                        response,
+                        gateway.clone(),
+                        projection_session,
+                        ledger.clone(),
+                        observer.clone(),
+                    )
+                    .await,
+                );
+            }
+            LegAdvance::StreamError(error) => {
+                return buffered_response(buffered_stream_error_response(&error));
+            }
+            LegAdvance::Outcome(outcome) => return outcome,
+            LegAdvance::Failed(failure) => {
+                return render_leg_failure(
+                    failure,
+                    request,
+                    ingress,
+                    false,
+                    ClientOutputCommit::Pending,
+                );
+            }
+            LegAdvance::Disrupted(_) | LegAdvance::Aborted => {
+                unreachable!("buffered Model Leg emit cannot disrupt")
+            }
+        }
+    };
+    let route = turn.route.clone();
+
+    let PreparedDelivery {
+        response: prepared_response,
+        staged_delivery,
+        pending_generation_chain,
+        background_executions,
+        started_executions,
+    } = prepared;
+    let projection_session = projection
+        .as_mut()
+        .expect("buffered Client Projection session");
+    let mut delivery = if request.stream.enabled {
+        DeliveryAdapter::buffered_stream(ingress, route.egress)
+    } else {
+        DeliveryAdapter::non_stream(ingress, route.egress)
+    };
+    let client_response = match projection_session
+        .prepare_upload_delivery(&prepared_response)
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            return buffered_response(render_completion_failure(
+                CompletionFailure::hook(error, ClientOutputCommit::Pending),
+                ingress,
+                request.stream.enabled,
+            ));
+        }
+    };
+    ledger.stage_visible_response(ingress, client_response.as_ref());
+    let mut delivered = delivery.deliver_canonical(client_response.as_ref(), StatusCode::OK);
+    if delivered.progress != BufferedDeliveryProgress::Prepared {
+        return buffered_response(delivered.response);
+    }
+    {
+        let observer = request_context
+            .extensions
+            .get::<crate::interaction_observation::RunObserver>()
+            .expect("admitted Inference Run observer");
+        let projection_session = projection
+            .take()
+            .expect("delivered buffered Client Projection session");
+        delivered.response = CompletionSettlement::buffered(
+            staged_delivery,
+            pending_generation_chain,
+            MarkerExecutions::take(background_executions, started_executions, inference_run),
+        )
+        .bind_buffered(
+            delivered.response,
+            gateway.clone(),
+            projection_session,
+            ledger.clone(),
+            observer,
+        )
+        .await;
+    }
+    buffered_completion(delivered.response)
+}

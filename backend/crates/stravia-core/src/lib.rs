@@ -1,0 +1,62 @@
+pub mod admin;
+mod admission;
+pub mod agent;
+pub mod auth;
+mod compaction;
+pub mod config;
+pub mod connect_client_apply;
+mod content_store;
+mod content_upgrade;
+mod credential_mapping_upgrade;
+pub mod data_paths;
+pub mod db;
+pub mod error;
+mod gateway;
+pub(crate) mod generation_chain;
+pub mod history_marker;
+mod history_recall;
+pub(crate) mod history_retention;
+pub mod hook;
+mod interaction_observation;
+pub mod logging;
+pub mod mcp;
+pub(crate) mod media;
+pub mod media_generation;
+mod memory;
+pub mod migrations;
+pub(crate) mod model_turn;
+pub mod outbound_proxy;
+pub mod performance;
+pub mod platform_llm;
+pub mod plugin;
+pub mod policy;
+pub mod pricing;
+pub mod protocol;
+pub mod provider_catalog;
+pub mod provider_models;
+pub mod proxy;
+pub(crate) mod reversible_redaction;
+pub mod router;
+pub mod rpm;
+mod run_usage;
+mod runtime_cache;
+mod runtime_config;
+pub mod startup_progress;
+pub mod storage;
+pub(crate) mod storage_codec;
+#[cfg(feature = "test-support")]
+mod storage_test_faults;
+#[cfg(test)]
+mod test_support;
+pub mod thinking;
+pub mod token_audit;
+pub(crate) mod tool_execution;
+pub mod turn_chain;
+pub(crate) mod web_access;
+pub(crate) mod web_search;
+
+pub use gateway::{
+    Gateway, GatewayBuilder, GatewayExtensionFactory, GatewayExtensions, PreparedGateway,
+    RuntimeStorageKind,
+};
+pub(crate) use tool_execution::{PreparedMarkerExecution, StartedMarkerDelivery};

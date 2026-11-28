@@ -1,0 +1,64 @@
+{
+  "$schema": "https://raw.githubusercontent.com/nicegui-org/nicegui/main/nicegui/static/tauri/tauri.conf.json",
+  "productName": "Stravia",
+  "version": "0.7.8",
+  "identifier": "cn.stravia.agent-infra",
+  "build": {
+    "frontendDist": "../../../frontend/stravia-webui/dist",
+    "devUrl": "http://localhost:5173",
+    "beforeDevCommand": {
+      "script": "bun run dev:web",
+      "cwd": "../../../"
+    },
+    "beforeBuildCommand": {
+      "script": "bun run build:web",
+      "cwd": "../../../"
+    }
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "create": false,
+        "dragDropEnabled": false,
+        "title": "Stravia Agent infra",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 900,
+        "minHeight": 600,
+        "resizable": true,
+        "fullscreen": false
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "createUpdaterArtifacts": false,
+    "targets": ["app"],
+    "macOS": {
+      "hardenedRuntime": true,
+      "entitlements": "Entitlements.plist"
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/64x64.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png",
+      "icons/icon.ico",
+      "icons/icon.icns"
+    ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkKUldUZTdjWTc5STVFU0p2bEg5dUpib3A2ZEhoemRFQklLb3VSeTNaMmNVZHl0bDRtZ2hJZ0habFYK",
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

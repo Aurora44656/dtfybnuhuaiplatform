@@ -1,0 +1,6 @@
+{
+  "channel_devin": "Devin",
+  "channel_description": "Devin CLI OAuth 与 Connect-RPC API",
+  "manual_code": "授权码",
+  "manual_code_description": "粘贴登录 Devin 后页面显示的授权码。"
+}

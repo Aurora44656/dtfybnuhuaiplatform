@@ -1,0 +1,87 @@
+[package]
+name = "stravia-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Stravia Agent infra — Standalone Server Binary"
+default-run = "stravia-server"
+
+[lints]
+workspace = true
+
+[features]
+default = ["embed-webui"]
+embed-webui = ["dep:rust-embed"]
+bundled-vendors = ["stravia-core/bundled-vendors"]
+test-harness = ["dep:reqwest", "stravia-core/test-support"]
+
+[[bin]]
+name = "stravia-storage-test-harness"
+path = "src/storage_test_harness.rs"
+required-features = ["test-harness"]
+
+[dependencies]
+mimalloc = { workspace = true }
+stravia-core = { workspace = true }
+stravia-runtime-contract = { workspace = true }
+stravia-media = { workspace = true }
+stravia-web-search = { workspace = true }
+stravia-credential-protection = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+async-trait = { workspace = true }
+axum = { workspace = true, features = ["http1", "json", "original-uri", "query", "tokio"] }
+futures = { workspace = true }
+tower-http = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+tracing = { workspace = true }
+clap = { workspace = true }
+dotenvy = { workspace = true }
+shellexpand = { workspace = true }
+anyhow = { workspace = true }
+chrono = { workspace = true, features = ["clock"] }
+rpassword = { workspace = true }
+sqlx = { workspace = true }
+tempfile = { workspace = true }
+toml = { workspace = true }
+tower = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+rust-embed = { workspace = true, optional = true }
+reqwest = { workspace = true, features = ["json"], optional = true }
+
+# 仅对齐桌面已启用的共享依赖特性，避免切换入口重编译；不引入桌面运行时。
+bitflags = { workspace = true, features = ["serde"] }
+byteorder = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# Windows 绑定为共享依赖的特性并集，不引入 Tauri 或 WebView。
+windows-sys = { workspace = true, features = ["Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_System_LibraryLoader", "Win32_UI_Accessibility", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows = { workspace = true, features = ["Win32_Devices_HumanInterfaceDevice", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Ole", "Win32_System_Variant", "Win32_System_WinRT", "Win32_System_WindowsProgramming", "Win32_UI_Accessibility", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Input_Touch", "Win32_UI_Shell_Common", "Win32_UI_TextServices", "Win32_UI_WindowsAndMessaging"] }
+winapi = { workspace = true, features = ["handleapi", "impl-debug", "impl-default", "inaddr", "minwindef", "timezoneapi", "winerror", "winnt", "winreg"] }
+windows-core = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# 在 Linux 上用 mimalloc 接管 C 库（SQLite、zstd 等）的 malloc/free，避免 glibc 为每个
+# 工作线程创建独立 64 MiB arena 导致常驻内存膨胀；macOS/Windows 保持原生系统分配器。
+mimalloc = { workspace = true, features = ["override"] }
+# GTK 桌面依赖扩大这些已有共享库的目标特性；仅复用底层库，不引入 GTK。
+rustix = { workspace = true, features = ["pipe"] }
+toml_datetime = { workspace = true }
+toml_parser = { workspace = true }
+winnow = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# 与桌面复用已有系统绑定的特性并集，不引入 Cocoa/WebView 桌面运行时。
+objc2-core-foundation = { workspace = true, features = ["CFAttributedString", "CFCGTypes", "CFCalendar", "CFCharacterSet", "CFDate", "CFError", "CFFileSecurity", "CFLocale", "CFMachPort", "CFMessagePort", "CFSet", "CFStream", "CFUserNotification", "objc2"] }
+objc2 = { workspace = true, features = ["disable-encoding-assertions", "exception"] }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+reqwest = { workspace = true }
+tower = { workspace = true }
+stravia-core = { workspace = true, features = ["test-support"] }
+stravia-web-access-contract = { workspace = true }
+zip = { workspace = true, features = ["deflate-flate2-zlib-rs"] }

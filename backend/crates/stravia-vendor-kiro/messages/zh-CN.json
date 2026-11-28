@@ -1,0 +1,17 @@
+{
+  "channel_google": "Google 账号",
+  "channel_google_description": "在 Kiro 验证页面使用 Google 账号登录，授权此设备。",
+  "channel_github": "GitHub 账号",
+  "channel_github_description": "在 Kiro 验证页面使用 GitHub 账号登录，授权此设备。",
+  "channel_builder_id": "AWS Builder ID",
+  "channel_builder_id_description": "使用个人 AWS Builder ID 授权此设备。",
+  "channel_identity_center": "AWS IAM Identity Center",
+  "channel_identity_center_description": "通过组织的 AWS 访问门户授权此设备。",
+  "authentication": "身份验证",
+  "start_url": "起始 URL（Start URL）",
+  "start_url_description": "填写组织的 AWS 访问门户地址，例如 https://example.awsapps.com/start。",
+  "region": "AWS 区域",
+  "region_description": "填写 IAM Identity Center 实例所在的区域代码，例如 us-east-1。",
+  "system_prompt_user_injection": "通过用户消息注入系统提示词",
+  "system_prompt_user_injection_description": "默认按 Kiro CLI 3.4.0 Custom Agent 方式，将系统提示词作为首条用户消息并配对助手确认注入会话历史，不使用顶层 systemPrompt 字段。关闭后改为通过顶层 systemPrompt 字段发送。"
+}

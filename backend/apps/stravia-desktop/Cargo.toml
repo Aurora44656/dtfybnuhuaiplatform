@@ -1,0 +1,65 @@
+[package]
+name = "stravia-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Stravia Agent infra — Desktop Application"
+
+[lints]
+workspace = true
+
+[features]
+desktop-e2e = ["stravia-core/test-support", "dep:tauri-plugin-wdio", "dep:tauri-plugin-wdio-webdriver"]
+
+[dependencies]
+anyhow = { workspace = true }
+axum = { workspace = true }
+parking_lot = { workspace = true }
+listeners = { workspace = true }
+local-ip-address = { workspace = true }
+stravia-core = { workspace = true }
+stravia-runtime-contract = { workspace = true }
+stravia-media = { workspace = true }
+stravia-web-search = { workspace = true }
+stravia-server = { workspace = true }
+tauri = { workspace = true }
+tauri-plugin-autostart = { workspace = true }
+tauri-plugin-dialog = { workspace = true }
+tauri-plugin-single-instance = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+tauri-plugin-store = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync"] }
+tauri-plugin-opener = { workspace = true }
+tauri-plugin-process = { workspace = true }
+tauri-plugin-updater = { workspace = true }
+tempfile = { workspace = true }
+url = { workspace = true }
+# 只复用共享嵌入库的压缩特性；不会启用 stravia-server 的 embed-webui。
+rust-embed = { workspace = true }
+tauri-plugin-wdio = { workspace = true, optional = true }
+tauri-plugin-wdio-webdriver = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { workspace = true, features = [
+  "Wdk_System_SystemServices",
+  "Win32_System_SystemInformation",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+tauri-build = { workspace = true }
+# 与 Server 的共享宿主依赖取并集，避免反向切换重新编译过程宏依赖。
+time = { workspace = true, features = ["macros"] }
+
+[dev-dependencies]
+reqwest = { workspace = true }
+tokio = { workspace = true, features = ["macros", "time"] }
+
+[lib]
+name = "stravia_desktop_lib"
+# 桌面二进制通过 Rust 链接此库，避免增量构建额外打包 C ABI 静态库和动态库。
+crate-type = ["rlib"]

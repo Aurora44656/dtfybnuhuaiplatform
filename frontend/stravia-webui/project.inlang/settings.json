@@ -1,0 +1,7 @@
+{
+  "$schema": "https://inlang.com/schema/project-settings",
+  "baseLocale": "en-US",
+  "locales": ["en-US", "zh-CN"],
+  "modules": ["./node_modules/.stravia-inlang-message-format.js"],
+  "plugin.inlang.messageFormat": { "pathPattern": "./messages/{locale}.json" }
+}

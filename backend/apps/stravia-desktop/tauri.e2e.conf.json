@@ -1,0 +1,27 @@
+{
+  "identifier": "cn.stravia.agent-infra.desktop-e2e",
+  "build": {
+    "frontendDist": "../../../frontend/stravia-webui/dist-desktop-e2e",
+    "beforeBuildCommand": {
+      "script": "task build:web:desktop-e2e",
+      "cwd": "../../../"
+    },
+    "features": ["desktop-e2e"]
+  },
+  "app": {
+    "security": {
+      "capabilities": [
+        "main-capability",
+        {
+          "identifier": "desktop-e2e",
+          "description": "WebDriver permissions for the desktop smoke test binary.",
+          "windows": ["main"],
+          "permissions": ["wdio:default", "wdio-webdriver:default", "process:allow-exit"]
+        }
+      ]
+    }
+  },
+  "bundle": {
+    "active": false
+  }
+}

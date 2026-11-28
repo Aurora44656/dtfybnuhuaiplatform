@@ -1,0 +1,6 @@
+{
+  "default_channel": "Default",
+  "credentials_group": "Credentials",
+  "api_key": "API key",
+  "api_key_description": "Optional OpenCode Zen API key. Free-tier models are reachable without one; the key does not raise the free-tier quota."
+}

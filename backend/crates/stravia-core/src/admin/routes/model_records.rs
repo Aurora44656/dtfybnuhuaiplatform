@@ -1,0 +1,500 @@
+use super::*;
+use crate::router::TargetRuntimeState;
+use std::collections::BTreeMap;
+
+/// 一个 Target 所选 Provider Model 快照中、管理面读取 Route 时需要投影的字段。
+struct TargetModelProjection {
+    name: Option<String>,
+    context_window: Option<u64>,
+    supports_image_input: bool,
+    route_purposes: [Option<RoutePurpose>; RoutePurpose::ALL.len()],
+    supports_remote_compaction: bool,
+}
+
+/// Runtime cooldown/probe projection for one persisted Target of a Route.
+/// Read-only view of `RoutePolicyState`; never stored and never part of the
+/// configured Route/Target DTOs.
+#[derive(Debug, Clone, Serialize)]
+pub struct RouteTargetStatus {
+    pub target_id: String,
+    pub provider_id: String,
+    pub model: String,
+    pub state: TargetRuntimeState,
+    /// ADR-0073：Provider 凭据失效时置位。失效压过冷却态呈现——凭据死了
+    /// 冷却无意义；与 `state` 熔断状态机正交，不新增枚举值。
+    pub credential_invalid: bool,
+    pub allowance_suspended: bool,
+    pub cooldown_remaining_ms: Option<u64>,
+}
+
+impl AdminService {
+    pub async fn list_models(&self) -> anyhow::Result<Vec<RouteConfig>> {
+        RouteModule::new(&self.gw).list().await
+    }
+
+    pub async fn get_model(&self, route_id: &str) -> anyhow::Result<RouteConfig> {
+        RouteModule::new(&self.gw).get(route_id).await
+    }
+
+    pub async fn get_model_target_statuses(
+        &self,
+        route_id: &str,
+    ) -> anyhow::Result<Vec<RouteTargetStatus>> {
+        RouteModule::new(&self.gw).target_statuses(route_id).await
+    }
+
+    pub async fn create_model(&self, input: CreateRoute) -> anyhow::Result<RouteConfig> {
+        RouteModule::new(&self.gw).create(input).await
+    }
+
+    pub async fn update_model(
+        &self,
+        route_id: &str,
+        input: UpdateRoute,
+    ) -> anyhow::Result<RouteConfig> {
+        RouteModule::new(&self.gw).change(route_id, input).await
+    }
+
+    pub async fn delete_model(&self, route_id: &str) -> anyhow::Result<()> {
+        RouteModule::new(&self.gw).delete(route_id).await
+    }
+}
+
+impl RouteModule<'_> {
+    pub(crate) async fn list(&self) -> anyhow::Result<Vec<RouteConfig>> {
+        let mut routes = self.gw.storage.routes().list().await?;
+        self.refresh_route_target_projections(&mut routes).await?;
+        Ok(routes)
+    }
+
+    pub(crate) async fn get(&self, route_id: &str) -> anyhow::Result<RouteConfig> {
+        let route_id = normalize_name(route_id, "model ID sent by clients")?;
+        let mut route = self
+            .gw
+            .storage
+            .routes()
+            .get(&route_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Route not found: {route_id}"))?;
+        self.refresh_route_target_projections(std::slice::from_mut(&mut route))
+            .await?;
+        Ok(route)
+    }
+
+    pub(crate) async fn target_statuses(
+        &self,
+        route_id: &str,
+    ) -> anyhow::Result<Vec<RouteTargetStatus>> {
+        let route_id = normalize_name(route_id, "model ID sent by clients")?;
+        let route = self
+            .gw
+            .storage
+            .routes()
+            .get(&route_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Route not found: {route_id}"))?;
+        let credential_invalid = self
+            .gw
+            .storage
+            .providers()
+            .credential_invalid_provider_ids()
+            .await?;
+        let allowance_suspended = self
+            .gw
+            .storage
+            .providers()
+            .allowance_suspended_provider_ids()
+            .await?;
+        Ok(route
+            .targets
+            .into_iter()
+            .map(|target| {
+                let status = self
+                    .gw
+                    .route_policy_state
+                    .target_status(&crate::router::target_key(
+                        target.provider_id().as_str(),
+                        target.model().as_str(),
+                    ));
+                let credential_invalid = credential_invalid.contains(target.provider_id().as_str());
+                let allowance_suspended =
+                    allowance_suspended.contains(target.provider_id().as_str());
+                let (provider_id, model) = target.destination.into_parts();
+                RouteTargetStatus {
+                    target_id: target.id.into(),
+                    provider_id: provider_id.into(),
+                    model: model.into(),
+                    state: status.state,
+                    credential_invalid,
+                    allowance_suspended,
+                    cooldown_remaining_ms: status.cooldown_remaining_ms,
+                }
+            })
+            .collect())
+    }
+
+    pub(super) async fn create_record(&self, input: CreateRoute) -> anyhow::Result<RouteConfig> {
+        let route_id = normalize_name(&input.model_id, "model ID sent by clients")?;
+        let display_name = normalize_display_name(input.display_name.as_deref());
+        let selection_strategy = normalize_model_balance(input.balance.as_deref())?;
+        ensure_route_targets_valid(&input.targets)?;
+        if let Some(billing) = input.billing.as_ref() {
+            billing.validate(self.gw.custom_currency_snapshot().as_deref())?;
+        }
+        let route = self
+            .gw
+            .storage
+            .routes()
+            .put(PutRoute {
+                id: None,
+                model_id: route_id.into(),
+                purpose: Some(input.purpose),
+                display_name,
+                selection_strategy,
+                is_enabled: true,
+                targets: Some(input.targets),
+                default_thinking_level: input.default_thinking_level,
+                billing: Some(input.billing),
+            })
+            .await?;
+        self.after_write().await?;
+        self.get(&route.model_id).await
+    }
+
+    pub(super) async fn change_record(
+        &self,
+        route_id: &str,
+        input: UpdateRoute,
+    ) -> anyhow::Result<RouteConfig> {
+        let current = self.get(route_id).await?;
+        let next_route_id = normalize_name(
+            input.model_id.as_deref().unwrap_or(&current.model_id),
+            "model ID sent by clients",
+        )?;
+        let display_name = match input.display_name.as_ref() {
+            Some(value) => normalize_display_name(value.as_deref()),
+            None => current.display_name.clone(),
+        };
+        let selection_strategy =
+            normalize_model_balance(input.balance.as_deref().or(Some(&current.balance)))?;
+        let default_thinking_level = match input.default_thinking_level {
+            Some(level) => level,
+            None => current
+                .default_thinking_level
+                .as_deref()
+                .and_then(|value| ThinkingLevel::from_wire(value).ok()),
+        };
+        if let Some(targets) = input.targets.as_deref() {
+            ensure_route_targets_valid(targets)?;
+        }
+        if let Some(Some(billing)) = input.billing.as_ref() {
+            billing.validate(self.gw.custom_currency_snapshot().as_deref())?;
+        }
+        let route = self
+            .gw
+            .storage
+            .routes()
+            .put(PutRoute {
+                id: Some(current.id),
+                model_id: next_route_id.into(),
+                purpose: input.purpose.or(current.purpose),
+                display_name,
+                selection_strategy,
+                is_enabled: input.is_enabled.unwrap_or(current.is_enabled),
+                targets: input.targets,
+                default_thinking_level,
+                billing: input.billing,
+            })
+            .await?;
+        self.after_write().await?;
+        self.get(&route.model_id).await
+    }
+
+    pub(super) async fn delete_record(&self, route_id: &str) -> anyhow::Result<()> {
+        let route_id = normalize_name(route_id, "model ID sent by clients")?;
+        self.gw.storage.routes().delete(&route_id).await?;
+        self.after_write().await
+    }
+
+    async fn after_write(&self) -> anyhow::Result<()> {
+        self.reload_cache().await?;
+        crate::storage::bump_config_epoch(self.gw.storage.settings()).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn reload_cache(&self) -> anyhow::Result<()> {
+        // Provider 删除会级联移除价格；路由重载失败也不能保留旧定价。
+        self.gw.route_policy_state.clear_pricing();
+        let mut cache = self.gw.model_cache.write().await;
+        cache.reload(self.gw.storage.routes()).await?;
+        // Publish the new route snapshot and its admission version under the same
+        // write guard. Send admission holds a read guard through the quota debit.
+        self.gw.rpm_admission.targets_changed();
+        Ok(())
+    }
+
+    pub(super) async fn refresh_route_target_projections(
+        &self,
+        routes: &mut [RouteConfig],
+    ) -> anyhow::Result<()> {
+        self.project_route_targets(routes, true).await
+    }
+
+    /// 只投影客户端模型目录需要的 `context_window` 与 `supports_image_input`。
+    ///
+    /// 原生压缩探测要准备 Vendor 执行，客户端目录轮询不应承担这个开销；
+    /// 因此 `supports_remote_compaction` 在此路径上不是有效投影，调用方不得读取。
+    pub(crate) async fn project_client_capabilities(
+        &self,
+        routes: &mut [RouteConfig],
+    ) -> anyhow::Result<()> {
+        self.project_route_targets(routes, false).await
+    }
+
+    async fn project_route_targets(
+        &self,
+        routes: &mut [RouteConfig],
+        probe_remote_compaction: bool,
+    ) -> anyhow::Result<()> {
+        let mut projections = BTreeMap::<String, TargetModelProjection>::new();
+        let (image_route_id, search_route_id) = if probe_remote_compaction {
+            let image = crate::media_generation::config::load(self.gw)
+                .await?
+                .image
+                .route_id;
+            let search = self
+                .gw
+                .admin()
+                .get_web_search_config()
+                .await?
+                .config
+                .backend
+                .and_then(|backend| match backend {
+                    stravia_web_search::WebSearchBackendDraft::External { route_id } => route_id,
+                    _ => None,
+                });
+            (image, search)
+        } else {
+            (None, None)
+        };
+        let mut search_channels = BTreeMap::<String, bool>::new();
+        let context = crate::plugin::VendorCallContext::new(
+            self.gw.lifecycle.cancellation.clone(),
+            stravia_runtime_contract::Deadline::fixed(
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+            ),
+        );
+
+        // 压缩开关覆盖全部配置的 Target，防止重新启用 Target 后客户端配置误报支持；
+        // 图片输入和上下文窗口仍按已启用 Target 汇总。
+        for route in &mut *routes {
+            route.image_generation_bound =
+                image_route_id.as_deref() == Some(route.model_id.as_str());
+            route.web_search_bound = search_route_id.as_deref() == Some(route.model_id.as_str());
+            for target in &mut route.targets {
+                target.purpose_mismatch = true;
+                target.route_purposes.clear();
+                let model = target.model().as_str();
+                let key = format!("{}\u{0}{model}", target.provider_id());
+                if !projections.contains_key(&key) {
+                    let Some(record) = self
+                        .gw
+                        .storage
+                        .provider_models()
+                        .find(target.provider_id().as_str(), model)
+                        .await?
+                    else {
+                        continue;
+                    };
+                    let context_window = record
+                        .metadata
+                        .limit
+                        .as_ref()
+                        .and_then(|limit| limit.context);
+                    let modalities = record.metadata.effective_modalities();
+                    let search_channel = if probe_remote_compaction
+                        && record
+                            .metadata
+                            .supports_route_purpose(RoutePurpose::WebSearch)
+                    {
+                        let provider_id = target.provider_id().as_str();
+                        match search_channels.get(provider_id) {
+                            Some(&supported) => supported,
+                            None => {
+                                let supported = self
+                                    .gw
+                                    .storage
+                                    .providers()
+                                    .get(provider_id)
+                                    .await?
+                                    .is_some_and(|provider| {
+                                        provider_supports_web_search(self.gw, &provider)
+                                    });
+                                search_channels.insert(provider_id.to_owned(), supported);
+                                supported
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    let supports_remote_compaction = probe_remote_compaction
+                        && self
+                            .target_supports_remote_compaction(
+                                target.provider_id().as_str(),
+                                model,
+                                &record,
+                                &context,
+                            )
+                            .await;
+                    let mut purposes = crate::provider_models::eligible_route_purposes(
+                        &record.metadata,
+                        search_channel,
+                    );
+                    projections.insert(
+                        key.clone(),
+                        TargetModelProjection {
+                            name: normalize_display_name(record.metadata.name.as_deref()),
+                            context_window,
+                            supports_image_input: modalities
+                                .input
+                                .iter()
+                                .any(|modality| modality == "image"),
+                            route_purposes: std::array::from_fn(|_| purposes.next()),
+                            supports_remote_compaction,
+                        },
+                    );
+                }
+                if let Some(projection) = projections.get(&key) {
+                    target.model_name.clone_from(&projection.name);
+                    target
+                        .route_purposes
+                        .extend(projection.route_purposes.into_iter().flatten());
+                }
+                target.purpose_mismatch = route
+                    .purpose
+                    .is_none_or(|purpose| !target.route_purposes.contains(&purpose));
+            }
+        }
+
+        for route in routes {
+            route.context_window =
+                common_target_limit(&route.targets, &projections, |capabilities| {
+                    capabilities.context_window
+                });
+            route.supports_image_input =
+                all_targets_support_image_input(&route.targets, &projections);
+            route.supports_remote_compaction = !route.targets.is_empty()
+                && route.targets.iter().all(|target| {
+                    target_capabilities(target, &projections)
+                        .is_some_and(|projection| projection.supports_remote_compaction)
+                });
+        }
+        Ok(())
+    }
+
+    async fn target_supports_remote_compaction(
+        &self,
+        provider_id: &str,
+        model: &str,
+        record: &crate::provider_models::ProviderModelRecord,
+        context: &crate::plugin::VendorCallContext,
+    ) -> bool {
+        use stravia_runtime_contract::protocol::ids::{OPEN_RESPONSES_2026_04_24, Protocol};
+        use stravia_vendor_sdk::{Capability, Operation};
+
+        if !record.effective_available() {
+            return false;
+        }
+        // 复用实际执行的组件准入与纯协议选择，不探测上游，也不凭保存的协议猜能力。
+        let selected = async {
+            // 执行准备包含其他操作的异步分支，不能把整棵 future 布局嵌入管理读路径。
+            let mut prepared = Box::pin(self.gw.prepare_vendor_execution(
+                provider_id,
+                Some(model),
+                Operation::Compact,
+                context,
+            ))
+            .await?;
+            let channel = prepared
+                .descriptor()
+                .channels
+                .iter()
+                .find(|channel| channel.id == prepared.provider().channel)
+                .ok_or_else(|| anyhow::anyhow!("Provider channel is unavailable"))?;
+            crate::model_turn::validate_target_capability(
+                channel,
+                model,
+                Some(record),
+                Capability::Compact,
+            )?;
+            let mut request =
+                stravia_runtime_contract::protocol::ir::AiRequest::new(model, Vec::new());
+            request.meta.source_protocol = Some(OPEN_RESPONSES_2026_04_24);
+            stravia_protocol_codec::codec::compaction::prepare_responses_compaction_request(
+                &mut request,
+            );
+            self.gw
+                .select_vendor_protocol(&mut prepared, &request, context)
+                .await?;
+            Ok::<_, anyhow::Error>(
+                stravia_protocol_codec::registry::ProtocolRegistry::global()
+                    .resolve_alias(prepared.protocol())
+                    .is_some_and(|endpoint| endpoint.protocol == Protocol::OpenResponses),
+            )
+        }
+        .await;
+        match selected {
+            Ok(supported) => supported,
+            Err(error) => {
+                tracing::debug!(provider_id, model, %error, "Remote compaction capability is unavailable");
+                false
+            }
+        }
+    }
+}
+
+fn normalize_display_name(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn target_capabilities<'a>(
+    target: &TargetConfig,
+    projections: &'a BTreeMap<String, TargetModelProjection>,
+) -> Option<&'a TargetModelProjection> {
+    let model = target.model().as_str();
+    projections.get(&format!("{}\u{0}{model}", target.provider_id()))
+}
+
+fn common_target_limit(
+    targets: &[TargetConfig],
+    projections: &BTreeMap<String, TargetModelProjection>,
+    select: impl Fn(&TargetModelProjection) -> Option<u64>,
+) -> Option<u64> {
+    let mut limits = targets
+        .iter()
+        .filter(|target| target.enabled)
+        .map(|target| {
+            target_capabilities(target, projections)
+                .and_then(&select)
+                .filter(|limit| *limit > 0)
+        });
+    let first = limits.next()??;
+    limits.try_fold(first, |common, limit| Some(common.min(limit?)))
+}
+
+fn all_targets_support_image_input(
+    targets: &[TargetConfig],
+    projections: &BTreeMap<String, TargetModelProjection>,
+) -> bool {
+    targets.iter().any(|target| target.enabled)
+        && targets
+            .iter()
+            .filter(|target| target.enabled)
+            .all(|target| {
+                target_capabilities(target, projections)
+                    .is_some_and(|capabilities| capabilities.supports_image_input)
+            })
+}

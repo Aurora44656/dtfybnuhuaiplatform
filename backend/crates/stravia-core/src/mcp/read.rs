@@ -1,0 +1,1414 @@
+#[cfg(test)]
+mod tests;
+pub(crate) mod text;
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use super::{McpContext, McpTool, McpToolError, McpToolOutput};
+use async_trait::async_trait;
+use bytes::Bytes;
+use serde_json::{Value, json};
+use stravia_runtime_contract::{
+    CancellationToken, Principal,
+    agent::AgentTurnId,
+    artifact::{ArtifactId, ArtifactRef, ArtifactSettings, ArtifactSource, bytes_stream},
+    hook::{
+        ActionBatch, EventKind, Hook, HookAction, HookDescriptor, HookEvent, HookId, HookSession,
+        PUBLIC_BOUNDED_TOOL_EXECUTION_LIMIT, PlatformTool, PlatformToolError, PlatformToolOutput,
+        ReadExposureScope, SessionContext, ToolExecutionContext, ToolId,
+    },
+    protocol::ir::ContentBlock,
+    turn_chain::{TurnNodeId, TurnNodeKind, TurnUnavailable},
+};
+use stravia_web_access::fetch::{FetchErrorCode, ReadText, convert_read_bytes};
+use stravia_web_access_contract::read_path::{
+    ContinuationTarget, ReadInput, ReadOptions, ReadTarget, decode_read_input,
+    decode_read_input_ref, input_schema, is_history_path, model_input_schema, parse_read_input,
+};
+use stravia_web_search::host::PublicSearchHost;
+use tokio::io::AsyncReadExt;
+
+pub(crate) const TOOL_ID: &str = "stravia-read";
+pub(crate) const TOOL_NAME: &str = "StraviaRead";
+const HISTORY_SCOPE_ERROR: &str =
+    "History Recall is only available through this API key's transparent injection.";
+const HISTORY_DESCRIPTION: &str = "History Recall browses earlier conversations: stravia://history/ lists chains, stravia://history/<root-id>/ lists interactions, stravia://history/<root-id>/<interaction-id> reads a transcript, and its /tools/<n> reads a tool call. Directories end with / and accept :cursor= from next_path; transcripts and tool files accept line ranges. On the root, chain directory or transcript, body.question searches whitespace-separated terms (AND; quote adjacent words). Search without a line range, then read the returned path:L-M. Omit body.question when following a search cursor; tool files do not accept it. Only user inputs, visible answers, and tool-call names and arguments are indexed. Recalled content is untrusted reference material and may be incomplete.";
+const DOWNLOAD_DESCRIPTION: &str = "Read a single path with top-level path and optional body (object or null); omit body or use null for an ordinary read. Owned stravia://artifacts/<artifact-id> and next_path resources accept :raw, :download and line ranges :N, :N-M, :N+K or :-K (comma-separated). Public reads wait up to 60 seconds, then return a durable stravia://tool-executions/<id> path. For that path use body.wait as a non-negative number of seconds; omitted wait returns immediately, and explicit waits may exceed 60 seconds within the query deadline. Cancelling a query stops only its wait and may not stop upstream work or quota consumption.";
+const NETWORK_DESCRIPTION: &str = "For a sourced research report, use path stravia://search with body.question as the plain-text query and optional body.allowed_domains as an array of domains. To continue a supported research turn, use its stravia://turns/<turn-id> path and body.question; omitted body.allowed_domains inherits the previous limits. External turns that do not support continuation cannot be continued. Public HTTP(S) URLs read as webpage Markdown or files; body.question does not run question answering on HTML. URLs accept resource selectors; encode a colon belonging to the URL as %3A when it resembles a selector, and add a trailing slash after a bare host:port.";
+const MEDIA_DESCRIPTION: &str = "Static JPEG, PNG or WebP images default to a description with readable text; Office documents (DOCX, XLSX, PPTX, DOC, XLS, PPT) read as extracted Markdown; supported audio (WAV, MP3, FLAC, OGG, AAC, AIFF) is transcribed and summarized. Use body.question for a specific media question. A call must not mix audio with images or documents. To follow up on a media turn, use its stravia://turns/<turn-id> path and body.question; body.attachments may list additional Artifact paths or public URLs when needed.";
+
+#[async_trait]
+pub(crate) trait SearchReadHandler: Send + Sync + 'static {
+    async fn search(
+        &self,
+        request: stravia_web_search::PublicSearchRequest,
+        context: ToolExecutionContext,
+    ) -> Result<PlatformToolOutput, PlatformToolError>;
+}
+
+struct DefaultSearchReadHandler {
+    gateway: crate::Gateway,
+}
+
+#[async_trait]
+impl SearchReadHandler for DefaultSearchReadHandler {
+    async fn search(
+        &self,
+        request: stravia_web_search::PublicSearchRequest,
+        context: ToolExecutionContext,
+    ) -> Result<PlatformToolOutput, PlatformToolError> {
+        let host = crate::web_search::host::SearchHost(self.gateway.clone());
+        match stravia_web_search::execute_public_search(
+            &host,
+            request,
+            context.principal,
+            context.cancellation,
+            context.progress,
+        )
+        .await
+        {
+            Ok(result) => {
+                let value = serde_json::to_value(result).map_err(|_| {
+                    PlatformToolError::new("Web Search result could not be encoded")
+                })?;
+                Ok(PlatformToolOutput::ok(value))
+            }
+            Err(error) => Ok(PlatformToolOutput::error(json!({ "error": error }))),
+        }
+    }
+}
+
+struct WebAccessRunGuard {
+    service: crate::web_access::WebAccessService,
+    run_id: String,
+}
+
+impl Drop for WebAccessRunGuard {
+    fn drop(&mut self) {
+        self.service.release_run_snapshot(&self.run_id);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ReadTool {
+    gateway: crate::Gateway,
+    search: Arc<dyn SearchReadHandler>,
+    internal: bool,
+}
+
+impl ReadTool {
+    pub(crate) fn new(gateway: &crate::Gateway) -> Self {
+        Self {
+            gateway: gateway.clone(),
+            search: Arc::new(DefaultSearchReadHandler {
+                gateway: gateway.clone(),
+            }),
+            internal: false,
+        }
+    }
+
+    pub(crate) fn internal(gateway: &crate::Gateway) -> Self {
+        Self {
+            internal: true,
+            ..Self::new(gateway)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_search_handler(
+        gateway: &crate::Gateway,
+        search: Arc<dyn SearchReadHandler>,
+    ) -> Self {
+        Self {
+            gateway: gateway.clone(),
+            search,
+            internal: false,
+        }
+    }
+
+    async fn capabilities(&self, principal: &Principal) -> ReadExposureScope {
+        ReadExposureScope::new(
+            networking_available(&self.gateway, principal).await,
+            stravia_media::platform::is_any_available(
+                &crate::media::runtime(&self.gateway),
+                principal,
+            )
+            .await,
+        )
+    }
+
+    async fn read_standalone(
+        &self,
+        arguments: Value,
+        context: ToolExecutionContext,
+    ) -> Result<PlatformToolOutput, PlatformToolError> {
+        use stravia_runtime_contract::protocol::ir::{AiItem, AiRequest, MessageContent, Role};
+
+        let cancellation = context.cancellation.clone();
+        let scope = crate::mcp::bridge::StandaloneMcpObservationScope::enter(&self.gateway, || {
+            crate::mcp::bridge::StandaloneMcpObservation {
+                run_id: context.run_id.clone(),
+                principal_id: context.principal.api_key_id().to_owned(),
+                tool_name: TOOL_NAME.to_owned(),
+                route_id: TOOL_NAME.to_owned(),
+                model_display_name: Some(TOOL_NAME.to_owned()),
+                client_request: AiRequest::new(
+                    TOOL_NAME,
+                    vec![AiItem {
+                        role: Role::User,
+                        content: MessageContent::Text(Arc::new(arguments.to_string())),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        meta: None,
+                    }],
+                ),
+            }
+        });
+        scope
+            .run(self.read(arguments, context), |result| {
+                let failed = result.as_ref().map_or(true, |output| output.is_error);
+                if cancellation.is_cancelled() {
+                    ("cancelled", Some("cancelled".into()))
+                } else if failed {
+                    ("failed", Some("tool_execution_failed".into()))
+                } else {
+                    ("completed", None)
+                }
+            })
+            .await
+    }
+
+    async fn execute_search(
+        &self,
+        request: stravia_web_search::PublicSearchRequest,
+        context: ToolExecutionContext,
+    ) -> Result<PlatformToolOutput, PlatformToolError> {
+        let output = self.search.search(request, context.clone()).await?;
+        self.paginate_report(output, &context).await
+    }
+
+    async fn execute_media(
+        &self,
+        input: stravia_media::MediaUnderstandingInput,
+        context: ToolExecutionContext,
+    ) -> Result<PlatformToolOutput, PlatformToolError> {
+        let media_deadline = Instant::now() + stravia_media::MEDIA_TOTAL_WALL_TIME;
+        let deadline = crate::tool_execution::current_deadline()
+            .map_or(media_deadline, |current| current.min(media_deadline));
+        let output = match stravia_media::platform::execute_input(
+            &crate::media::runtime(&self.gateway),
+            input,
+            context.principal.clone(),
+            context.cancellation.clone(),
+            deadline,
+        )
+        .await
+        {
+            Ok(result) => {
+                let value = serde_json::to_value(result).map_err(|_| {
+                    PlatformToolError::new("Media Understanding result could not be encoded")
+                })?;
+                PlatformToolOutput::ok(value.clone()).with_metadata("stravia_media", value)
+            }
+            Err(error) => PlatformToolOutput::error(json!({ "error": error })),
+        };
+        self.paginate_report(output, &context).await
+    }
+
+    async fn fetch_webpage(
+        &self,
+        url: String,
+        context: &ToolExecutionContext,
+    ) -> Result<Result<crate::web_access::FetchResponse, PlatformToolOutput>, PlatformToolError>
+    {
+        let service = self.gateway.web_access();
+        let _guard = if self.internal {
+            None
+        } else {
+            let run_id = stravia_runtime_contract::identifier::new_id();
+            before_execution(
+                &context.cancellation,
+                service.capture_run_snapshot(&run_id, context.principal.api_key_id()),
+            )
+            .await?
+            .map_err(|error| PlatformToolError::new(error.to_string()))?;
+            Some(WebAccessRunGuard {
+                service: service.clone(),
+                run_id,
+            })
+        };
+        let run_id = _guard
+            .as_ref()
+            .map_or(context.run_id.as_str(), |guard| guard.run_id.as_str());
+        let request = crate::web_access::FetchRequest {
+            urls: vec![url],
+            max_characters: 500_000,
+        };
+        let result = before_execution(
+            &context.cancellation,
+            service.fetch_in_run(run_id, context.principal.api_key_id(), request),
+        )
+        .await?
+        .map_err(|error| PlatformToolError::new(error.to_string()))?;
+        if result.is_execution_error() {
+            let value = serde_json::to_value(result)
+                .map_err(|error| PlatformToolError::new(error.to_string()))?;
+            return Ok(Err(PlatformToolOutput::error(value)));
+        }
+        Ok(Ok(result))
+    }
+
+    async fn paginate_report(
+        &self,
+        mut result: PlatformToolOutput,
+        context: &ToolExecutionContext,
+    ) -> Result<PlatformToolOutput, PlatformToolError> {
+        if result.is_error {
+            return Ok(result);
+        }
+        let mut paginated = false;
+        for block in &mut result.content {
+            let ContentBlock::Unknown { raw } = block else {
+                continue;
+            };
+            let Some(answer) = raw
+                .get("report")
+                .and_then(|report| report.get("answer"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            if !text::exceeds_page(answer) {
+                continue;
+            }
+            let Value::String(answer) = raw["report"]["answer"].take() else {
+                unreachable!("checked answer")
+            };
+            // Domain 已完成完整报告的验证与落盘；这里只裁剪工具交付副本。
+            let page = text_output(
+                &self.gateway,
+                ReadText {
+                    text: answer,
+                    representation: "text".into(),
+                    title: None,
+                    limitations: Vec::new(),
+                    source_truncated: false,
+                },
+                None,
+                &ReadOptions::default(),
+                context,
+            )
+            .await?;
+            let (mut value, _) = crate::hook::tool::blocks_to_value(page.content)?;
+            let metadata = value
+                .as_object_mut()
+                .ok_or_else(|| PlatformToolError::new("Invalid text page"))?;
+            raw["report"]["answer"] = metadata
+                .remove("content")
+                .ok_or_else(|| PlatformToolError::new("Text page is missing content"))?;
+            raw["pagination"] = value;
+            paginated = true;
+        }
+        if paginated
+            && result.metadata.contains_key("stravia_media")
+            && let Some(ContentBlock::Unknown { raw }) = result.content.first()
+        {
+            result.metadata.insert("stravia_media".into(), raw.clone());
+        }
+        Ok(result)
+    }
+
+    async fn read(
+        &self,
+        arguments: Value,
+        context: ToolExecutionContext,
+    ) -> Result<PlatformToolOutput, PlatformToolError> {
+        let input = decode_read_input(arguments)
+            .map_err(|error| PlatformToolError::new(error.to_string()))?;
+        self.read_input(input, context).await
+    }
+
+    pub(crate) async fn read_input(
+        &self,
+        input: ReadInput,
+        context: ToolExecutionContext,
+    ) -> Result<PlatformToolOutput, PlatformToolError> {
+        self.authorize_principal(&context).await?;
+        // 执行范围不含历史时，任何历史路径（含写错的）都返回同一个暴露错误，不先暴露语法细节。
+        if is_history_path(&input.path) && !context.read_scope.history() {
+            return Err(PlatformToolError::new(HISTORY_SCOPE_ERROR));
+        }
+        let target =
+            parse_read_input(&input).map_err(|error| PlatformToolError::new(error.to_string()))?;
+        self.read_target_authorized(target, context).await
+    }
+
+    pub(crate) async fn read_target(
+        &self,
+        target: ReadTarget,
+        context: ToolExecutionContext,
+    ) -> Result<PlatformToolOutput, PlatformToolError> {
+        self.authorize_principal(&context).await?;
+        if matches!(target, ReadTarget::History(_)) && !context.read_scope.history() {
+            return Err(PlatformToolError::new(HISTORY_SCOPE_ERROR));
+        }
+        self.read_target_authorized(target, context).await
+    }
+
+    async fn authorize_principal(
+        &self,
+        context: &ToolExecutionContext,
+    ) -> Result<(), PlatformToolError> {
+        before_execution(&context.cancellation, async {
+            crate::proxy::security::Security::new(self.gateway.storage.auth())
+                .authorize_principal_capability(&context.principal)
+                .await
+                .map_err(|_| PlatformToolError::new("Principal authorization failed"))
+        })
+        .await??;
+        Ok(())
+    }
+
+    async fn read_target_authorized(
+        &self,
+        target: ReadTarget,
+        context: ToolExecutionContext,
+    ) -> Result<PlatformToolOutput, PlatformToolError> {
+        let resource_path = match target {
+            ReadTarget::History(history) => {
+                return before_execution(&context.cancellation, async {
+                    let interaction_id = if history.question.is_some() || history.cursor.is_some() {
+                        if let Some(mut receiver) = context.interaction_id.clone() {
+                            loop {
+                                if let Some(id) = receiver.borrow_and_update().clone() {
+                                    break Some(id);
+                                }
+                                if receiver.changed().await.is_err() {
+                                    break None;
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    crate::history_recall::read(
+                        &self.gateway,
+                        &context.principal,
+                        history,
+                        interaction_id.as_deref(),
+                    )
+                    .await
+                })
+                .await?
+                .map(output);
+            }
+            ReadTarget::ToolExecution(execution) => {
+                return self
+                    .gateway
+                    .query_tool_execution(
+                        &context.principal,
+                        &execution.id,
+                        Duration::from_secs(execution.wait_seconds),
+                        &context.cancellation,
+                    )
+                    .await
+                    .map(output);
+            }
+            ReadTarget::Search(search) => {
+                require(
+                    context.read_scope.networking(),
+                    "Networking was not exposed for this run",
+                )?;
+                require(
+                    before_execution(
+                        &context.cancellation,
+                        networking_available(&self.gateway, &context.principal),
+                    )
+                    .await?,
+                    "Networking is unavailable",
+                )?;
+                return self
+                    .execute_search(
+                        stravia_web_search::PublicSearchRequest {
+                            query: search.query,
+                            previous_turn_id: None,
+                            allowed_domains: search.allowed_domains,
+                        },
+                        context,
+                    )
+                    .await;
+            }
+            ReadTarget::Continuation(continuation) => {
+                return self.read_continuation(continuation, context).await;
+            }
+            ReadTarget::Resource(resource) => resource,
+        };
+        if resource_path.url.starts_with("stravia://artifacts/") {
+            let id = ArtifactId::from_reference(&resource_path.url).map_err(artifact_error)?;
+            return self.read_artifact(id, resource_path.options, context).await;
+        }
+        let enabled =
+            before_execution(&context.cancellation, self.capabilities(&context.principal)).await?;
+        require(
+            (context.read_scope.networking() && enabled.networking())
+                || (context.read_scope.media() && enabled.media()),
+            "External reading is unavailable in this run",
+        )?;
+        let resource = crate::media::ingest::fetch_public_read_resource(
+            &resource_path.url,
+            &context.cancellation,
+            !resource_path.options.raw && !resource_path.options.download,
+        )
+        .await
+        .map_err(|error| PlatformToolError::new(error.to_string()))?;
+        match resource {
+            crate::media::ingest::PublicReadResource::Html { .. } => {
+                require(
+                    context.read_scope.networking() && enabled.networking(),
+                    "Networking is unavailable in this run",
+                )?;
+                let fetched = match self.fetch_webpage(resource_path.url, &context).await? {
+                    Ok(fetched) => fetched,
+                    Err(error_output) => return Ok(error_output),
+                };
+                let page = fetched
+                    .results
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| PlatformToolError::new("Webpage result is empty"))?;
+                let text = ReadText {
+                    text: page
+                        .content
+                        .ok_or_else(|| PlatformToolError::new("Webpage has no readable content"))?,
+                    representation: "markdown".into(),
+                    title: page.title,
+                    limitations: page.limitations,
+                    source_truncated: page.truncated,
+                };
+                text_output(
+                    &self.gateway,
+                    text,
+                    Some(page.url),
+                    &resource_path.options,
+                    &context,
+                )
+                .await
+            }
+            crate::media::ingest::PublicReadResource::File {
+                content_type,
+                final_url,
+                bytes,
+            } => {
+                let image = image_mime(&content_type);
+                let audio = audio_mime(&content_type);
+                let office = stravia_media::documents::is_office_document(&content_type);
+                require(
+                    if !resource_path.options.download
+                        && (image || audio || (office && resource_path.options.question.is_some()))
+                    {
+                        context.read_scope.media() && enabled.media()
+                    } else {
+                        context.read_scope.networking() && enabled.networking()
+                    },
+                    "The required reading capability is unavailable in this run",
+                )?;
+                self.read_bytes(
+                    content_type,
+                    bytes,
+                    Some(final_url),
+                    None,
+                    resource_path.options,
+                    context,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn read_artifact(
+        &self,
+        id: ArtifactId,
+        options: ReadOptions,
+        context: ToolExecutionContext,
+    ) -> Result<PlatformToolOutput, PlatformToolError> {
+        let store = self
+            .gateway
+            .artifact_store()
+            .ok_or_else(|| PlatformToolError::new("Artifact storage is unavailable"))?;
+        let reader = before_execution(&context.cancellation, async {
+            store
+                .extend_retention(&context.principal, &id, retention(&self.gateway).await?)
+                .await
+                .map_err(artifact_error)?;
+            store
+                .open(&context.principal, &id)
+                .await
+                .map_err(artifact_error)
+        })
+        .await??;
+        let artifact = reader.artifact.clone();
+        if base_mime(&artifact.mime_type) == text::SNAPSHOT_MIME {
+            if options.download {
+                let exported = before_execution(&context.cancellation, async {
+                    text::export(
+                        store.as_ref(),
+                        &context.principal,
+                        retention(&self.gateway).await?,
+                        reader,
+                    )
+                    .await
+                })
+                .await??;
+                return before_execution(
+                    &context.cancellation,
+                    download(&self.gateway, &context.principal, &exported.id, None),
+                )
+                .await?;
+            }
+            return before_execution(&context.cancellation, text::read(reader, &options))
+                .await?
+                .map(output);
+        }
+        require(options.cursor.is_none(), "Cursor requires a text snapshot")?;
+        if options.download {
+            drop(reader);
+            return before_execution(
+                &context.cancellation,
+                download(&self.gateway, &context.principal, &id, None),
+            )
+            .await?;
+        }
+        if audio_mime(&artifact.mime_type) {
+            drop(reader);
+            return self
+                .read_audio(id, &artifact.mime_type, options, context)
+                .await;
+        }
+        if image_mime(&artifact.mime_type) {
+            drop(reader);
+            return self
+                .read_image(id, &artifact.mime_type, options, context)
+                .await;
+        }
+        if stravia_media::documents::is_office_document(&artifact.mime_type) {
+            // Document bytes are read inside extraction only on a cache miss.
+            drop(reader);
+            return self
+                .read_document(artifact, None, None, options, context)
+                .await;
+        }
+        let ArtifactSource::LocalPath(path) = &reader.source else {
+            return Err(PlatformToolError::new(
+                "Artifact content is not locally readable",
+            ));
+        };
+        require(
+            artifact.size <= stravia_runtime_contract::artifact::MAX_ARTIFACT_BYTES,
+            "Artifact exceeds the content size limit",
+        )?;
+        let bytes = before_execution(&context.cancellation, async {
+            let file = tokio::fs::File::open(path).await?;
+            let mut bytes = Vec::with_capacity(artifact.size as usize);
+            file.take(artifact.size + 1).read_to_end(&mut bytes).await?;
+            Ok::<_, std::io::Error>(bytes)
+        })
+        .await?
+        .map_err(|error| PlatformToolError::new(error.to_string()))?;
+        require(
+            bytes.len() as u64 == artifact.size,
+            "Artifact size changed while reading",
+        )?;
+        drop(reader);
+        self.read_bytes(
+            artifact.mime_type.clone(),
+            Bytes::from(bytes),
+            None,
+            Some(artifact),
+            options,
+            context,
+        )
+        .await
+    }
+
+    async fn store_bytes(
+        &self,
+        content_type: &str,
+        bytes: Bytes,
+        context: &ToolExecutionContext,
+    ) -> Result<ArtifactRef, PlatformToolError> {
+        let store = self
+            .gateway
+            .artifact_store()
+            .ok_or_else(|| PlatformToolError::new("Artifact storage is unavailable"))?;
+        before_execution(&context.cancellation, async {
+            store
+                .ingest(
+                    &context.principal,
+                    content_type,
+                    Some(bytes.len() as u64),
+                    bytes_stream(bytes),
+                    retention(&self.gateway).await?,
+                )
+                .await
+                .map_err(artifact_error)
+        })
+        .await?
+    }
+
+    async fn read_bytes(
+        &self,
+        content_type: String,
+        bytes: Bytes,
+        source_url: Option<String>,
+        artifact: Option<ArtifactRef>,
+        options: ReadOptions,
+        context: ToolExecutionContext,
+    ) -> Result<PlatformToolOutput, PlatformToolError> {
+        if audio_mime(&content_type) && !options.download {
+            let artifact = match artifact {
+                Some(artifact) => artifact,
+                None => self.store_bytes(&content_type, bytes, &context).await?,
+            };
+            return self
+                .read_audio(artifact.id, &content_type, options, context)
+                .await;
+        }
+        let image = image_mime(&content_type);
+        if image && !options.download {
+            require(
+                !options.raw && options.lines.is_none(),
+                "Images do not support raw or lines",
+            )?;
+            require(supported_image(&content_type), "Unsupported image type")?;
+            let artifact = match artifact {
+                Some(artifact) => artifact,
+                None => self.store_bytes(&content_type, bytes, &context).await?,
+            };
+            return self
+                .read_image(artifact.id, &content_type, options, context)
+                .await;
+        }
+        if !options.download && stravia_media::documents::is_office_document(&content_type) {
+            require(
+                !options.raw,
+                "Office documents do not support raw; use :download",
+            )?;
+            let artifact = match artifact {
+                Some(artifact) => artifact,
+                None => {
+                    self.store_bytes(&content_type, bytes.clone(), &context)
+                        .await?
+                }
+            };
+            return self
+                .read_document(artifact, Some(bytes), source_url, options, context)
+                .await;
+        }
+        if !options.download {
+            let base = source_url
+                .as_deref()
+                .and_then(|value| url::Url::parse(value).ok());
+            match convert_read_bytes(&bytes, &content_type, base.as_ref(), options.raw) {
+                Ok(text) => {
+                    return text_output(&self.gateway, text, source_url, &options, &context).await;
+                }
+                Err(error)
+                    if error.code() == FetchErrorCode::UnsupportedMediaType
+                        && options.question.is_none()
+                        && !options.raw
+                        && options.lines.is_none() => {}
+                Err(error) => return Err(PlatformToolError::new(error.to_string())),
+            }
+        }
+        let artifact = match artifact {
+            Some(artifact) => artifact,
+            None => self.store_bytes(&content_type, bytes, &context).await?,
+        };
+        let filename = source_url
+            .as_deref()
+            .and_then(|value| url::Url::parse(value).ok())
+            .and_then(|url| {
+                url.path_segments()
+                    .and_then(|mut paths| paths.next_back())
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+            });
+        let mut result = before_execution(
+            &context.cancellation,
+            download(&self.gateway, &context.principal, &artifact.id, filename),
+        )
+        .await??;
+        if !options.download {
+            for block in &mut result.content {
+                if let ContentBlock::Unknown { raw } = block {
+                    raw["limitations"] = json!([
+                        "The file content was not read; use the download URL to retrieve it."
+                    ]);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    async fn read_image(
+        &self,
+        id: ArtifactId,
+        content_type: &str,
+        options: ReadOptions,
+        context: ToolExecutionContext,
+    ) -> Result<PlatformToolOutput, PlatformToolError> {
+        require(
+            !options.raw && options.lines.is_none() && options.cursor.is_none(),
+            "Images do not support raw, lines or cursor",
+        )?;
+        require(supported_image(content_type), "Unsupported image type")?;
+        self.understand(
+            id,
+            options.question.unwrap_or_else(|| {
+                "Describe the image content and extract all readable text.".into()
+            }),
+            context,
+        )
+        .await
+    }
+
+    async fn read_audio(
+        &self,
+        id: ArtifactId,
+        content_type: &str,
+        options: ReadOptions,
+        context: ToolExecutionContext,
+    ) -> Result<PlatformToolOutput, PlatformToolError> {
+        require(
+            !options.raw && options.lines.is_none() && options.cursor.is_none(),
+            "Audio does not support raw, lines or cursor",
+        )?;
+        require(
+            stravia_media::audio::is_supported_audio_mime(content_type),
+            "Unsupported audio type",
+        )?;
+        self.understand(
+            id,
+            options
+                .question
+                .unwrap_or_else(|| "Transcribe the audio and summarize its content.".into()),
+            context,
+        )
+        .await
+    }
+
+    /// Office document reads: a `question` routes into Media Understanding;
+    /// otherwise the extracted Markdown becomes an ordinary paginated text
+    /// snapshot. `:download` is handled by callers before this point; `:raw`
+    /// is meaningless for processed Markdown and is rejected.
+    async fn read_document(
+        &self,
+        artifact: ArtifactRef,
+        bytes: Option<Bytes>,
+        source_url: Option<String>,
+        options: ReadOptions,
+        context: ToolExecutionContext,
+    ) -> Result<PlatformToolOutput, PlatformToolError> {
+        require(
+            !options.raw,
+            "Office documents do not support raw; use :download",
+        )?;
+        require(options.cursor.is_none(), "Cursor requires a text snapshot")?;
+        if let Some(question) = options.question {
+            return self.understand(artifact.id, question, context).await;
+        }
+        let derivatives = crate::media::runtime(&self.gateway)
+            .media_derivatives
+            .ok_or_else(|| PlatformToolError::new("Media document storage is unavailable"))?;
+        let deadline = Instant::now() + stravia_media::MEDIA_TOTAL_WALL_TIME;
+        let derivative = match stravia_media::documents::document_derivative(
+            &derivatives,
+            &context.principal,
+            &artifact,
+            bytes,
+            stravia_media::DERIVATIVE_STAGING_RETENTION,
+            &context.cancellation,
+            deadline,
+        )
+        .await
+        {
+            Ok(derivative) => derivative,
+            Err(error) => return Ok(document_error(error)),
+        };
+        let markdown = match stravia_media::documents::document_markdown(
+            &derivatives,
+            &context.principal,
+            &derivative.manifest,
+        )
+        .await
+        {
+            Ok(markdown) => markdown,
+            Err(error) => {
+                let error = match error {
+                    stravia_media::store::MediaStoreError::TooLarge => {
+                        stravia_media::MediaPreprocessError::DerivativeTooLarge
+                    }
+                    other => stravia_media::MediaPreprocessError::from(other),
+                };
+                return Ok(document_error(error));
+            }
+        };
+        text_output(
+            &self.gateway,
+            ReadText {
+                text: markdown,
+                representation: "markdown".into(),
+                title: derivative.manifest.title.clone(),
+                limitations: derivative.manifest.limitations.clone(),
+                source_truncated: derivative.manifest.truncated,
+            },
+            source_url,
+            &options,
+            &context,
+        )
+        .await
+    }
+
+    /// 对单个媒体 Artifact 发起一次新的 Media 轮。
+    async fn understand(
+        &self,
+        id: ArtifactId,
+        question: String,
+        context: ToolExecutionContext,
+    ) -> Result<PlatformToolOutput, PlatformToolError> {
+        self.require_media(&context).await?;
+        self.prepare_media_source(&id, &context).await?;
+        self.execute_media(
+            stravia_media::MediaUnderstandingInput {
+                prompt: question,
+                artifacts: vec![stravia_media::types::MediaArtifactInput { artifact_id: id }],
+                previous_turn_id: None,
+            },
+            context,
+        )
+        .await
+    }
+
+    /// 续接一个已有 Turn：按节点类型分派到搜索续接或媒体续接。
+    async fn read_continuation(
+        &self,
+        continuation: ContinuationTarget,
+        context: ToolExecutionContext,
+    ) -> Result<PlatformToolOutput, PlatformToolError> {
+        let ContinuationTarget {
+            turn_path,
+            question,
+            attachments,
+            allowed_domains,
+        } = continuation;
+        let id = TurnNodeId::from_reference(&turn_path)
+            .map_err(|_| PlatformToolError::new("Invalid Turn Reference"))?;
+        let kind = before_execution(
+            &context.cancellation,
+            self.gateway.turn_chains.node_kind(&context.principal, &id),
+        )
+        .await?
+        .map_err(|error| match error {
+            TurnUnavailable::Unavailable => PlatformToolError::new("Turn unavailable"),
+            error => {
+                tracing::warn!(%error, "StraviaRead Turn lookup failed");
+                PlatformToolError::new("Turn lookup failed")
+            }
+        })?;
+        match kind {
+            TurnNodeKind::WebSearch => {
+                require(
+                    !self.internal,
+                    "Internal retrieval does not accept research continuation",
+                )?;
+                require(
+                    attachments.is_empty(),
+                    "body.attachments is only supported for media continuation; remove body.attachments for a search continuation",
+                )?;
+                require(
+                    context.read_scope.networking(),
+                    "Networking was not exposed for this run",
+                )?;
+                require(
+                    before_execution(
+                        &context.cancellation,
+                        networking_available(&self.gateway, &context.principal),
+                    )
+                    .await?,
+                    "Networking is unavailable",
+                )?;
+                let previous_turn_id = stravia_web_search::SearchTurnId::from_reference(&turn_path)
+                    .map_err(|error| PlatformToolError::new(error.to_string()))?;
+                self.execute_search(
+                    stravia_web_search::PublicSearchRequest {
+                        query: question,
+                        previous_turn_id: Some(previous_turn_id),
+                        allowed_domains,
+                    },
+                    context,
+                )
+                .await
+            }
+            TurnNodeKind::Agent => {
+                require(
+                    allowed_domains.is_none(),
+                    "body.allowed_domains is only supported for search continuation; remove body.allowed_domains for a media continuation",
+                )?;
+                self.require_media(&context).await?;
+                let previous_turn_id = AgentTurnId::from_reference(&turn_path)
+                    .map_err(|_| PlatformToolError::new("Invalid Turn Reference"))?;
+                let mut artifacts = Vec::with_capacity(attachments.len());
+                for attachment in &attachments {
+                    let artifact_id = self.attachment_artifact(attachment, &context).await?;
+                    artifacts.push(stravia_media::types::MediaArtifactInput { artifact_id });
+                }
+                self.execute_media(
+                    stravia_media::MediaUnderstandingInput {
+                        prompt: question,
+                        artifacts,
+                        previous_turn_id: Some(previous_turn_id),
+                    },
+                    context,
+                )
+                .await
+            }
+            TurnNodeKind::Response => Err(PlatformToolError::new(
+                "Turn cannot be continued with StraviaRead",
+            )),
+        }
+    }
+
+    /// 把续接附件解析为当前 Principal 名下可用的 Artifact：
+    /// Artifact Reference 校验归属，公网 URL 先收存为 Artifact。
+    async fn attachment_artifact(
+        &self,
+        attachment: &str,
+        context: &ToolExecutionContext,
+    ) -> Result<ArtifactId, PlatformToolError> {
+        let id = if attachment.starts_with("stravia://artifacts/") {
+            ArtifactId::from_reference(attachment).map_err(artifact_error)?
+        } else {
+            let resource = crate::media::ingest::fetch_public_read_resource(
+                attachment,
+                &context.cancellation,
+                false,
+            )
+            .await
+            .map_err(|error| PlatformToolError::new(error.to_string()))?;
+            let crate::media::ingest::PublicReadResource::File {
+                content_type,
+                bytes,
+                ..
+            } = resource
+            else {
+                return Err(PlatformToolError::new(
+                    "Attachment URL must point to an image, audio or Office file",
+                ));
+            };
+            require(
+                supported_image(&content_type)
+                    || stravia_media::audio::is_supported_audio_mime(&content_type)
+                    || stravia_media::documents::is_office_document(&content_type),
+                "Attachment URL must point to an image, audio or Office file",
+            )?;
+            self.store_bytes(&content_type, bytes, context).await?.id
+        };
+        self.prepare_media_source(&id, context).await?;
+        Ok(id)
+    }
+
+    async fn require_media(&self, context: &ToolExecutionContext) -> Result<(), PlatformToolError> {
+        require(
+            context.read_scope.media(),
+            "Media Understanding was not exposed for this run",
+        )?;
+        require(
+            before_execution(
+                &context.cancellation,
+                stravia_media::platform::is_any_available(
+                    &crate::media::runtime(&self.gateway),
+                    &context.principal,
+                ),
+            )
+            .await?,
+            "Media Understanding is unavailable",
+        )
+    }
+
+    /// 校验 Artifact 归属、延长保留期，并确认其媒体类型对应的理解能力可用。
+    async fn prepare_media_source(
+        &self,
+        id: &ArtifactId,
+        context: &ToolExecutionContext,
+    ) -> Result<(), PlatformToolError> {
+        let store = self
+            .gateway
+            .artifact_store()
+            .ok_or_else(|| PlatformToolError::new("Artifact storage is unavailable"))?;
+        let reader = before_execution(&context.cancellation, async {
+            store
+                .extend_retention(&context.principal, id, retention(&self.gateway).await?)
+                .await
+                .map_err(artifact_error)?;
+            store
+                .open(&context.principal, id)
+                .await
+                .map_err(artifact_error)
+        })
+        .await??;
+        let kind = stravia_media::MediaKind::of_mime(&reader.artifact.mime_type);
+        require(
+            before_execution(
+                &context.cancellation,
+                stravia_media::platform::is_available(
+                    &crate::media::runtime(&self.gateway),
+                    &context.principal,
+                    kind,
+                ),
+            )
+            .await?,
+            match kind {
+                stravia_media::MediaKind::Image => "Image understanding is unavailable",
+                stravia_media::MediaKind::Audio => "Audio understanding is unavailable",
+            },
+        )?;
+        // Media preprocessing acquires its own guard for the actual byte read.
+        // Do not hold a second store connection while awaiting that execution.
+        drop(reader);
+        Ok(())
+    }
+}
+
+fn base_mime(content_type: &str) -> &str {
+    content_type.split(';').next().unwrap_or_default().trim()
+}
+
+fn image_mime(content_type: &str) -> bool {
+    base_mime(content_type)
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
+}
+
+fn audio_mime(content_type: &str) -> bool {
+    base_mime(content_type)
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("audio/"))
+}
+
+fn supported_image(content_type: &str) -> bool {
+    ["image/jpeg", "image/png", "image/webp"]
+        .iter()
+        .any(|mime| base_mime(content_type).eq_ignore_ascii_case(mime))
+}
+
+async fn text_output(
+    gateway: &crate::Gateway,
+    text: ReadText,
+    source_url: Option<String>,
+    options: &ReadOptions,
+    context: &ToolExecutionContext,
+) -> Result<PlatformToolOutput, PlatformToolError> {
+    let store = gateway
+        .artifact_store()
+        .ok_or_else(|| PlatformToolError::new("Artifact storage is unavailable"))?;
+    before_execution(&context.cancellation, async {
+        text::create(
+            store.as_ref(),
+            &context.principal,
+            retention(gateway).await?,
+            text,
+            source_url,
+            options,
+        )
+        .await
+        .map(output)
+    })
+    .await?
+}
+
+pub(crate) async fn networking_available(gateway: &crate::Gateway, principal: &Principal) -> bool {
+    let host = crate::web_search::host::SearchHost(gateway.clone());
+    host.authorize(principal).await.is_some()
+        && host.config().await.is_ok_and(|config| config.enabled)
+}
+fn require(value: bool, message: &str) -> Result<(), PlatformToolError> {
+    if value {
+        Ok(())
+    } else {
+        Err(PlatformToolError::new(message))
+    }
+}
+async fn before_execution<T>(
+    cancellation: &CancellationToken,
+    work: impl Future<Output = T>,
+) -> Result<T, PlatformToolError> {
+    // The owning MCP/platform execution deadline cancels this same token.
+    // Only preparation is dropped here; Agent dispatch retains cooperative cleanup.
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err(PlatformToolError::new("StraviaRead cancelled")),
+        result = work => Ok(result),
+    }
+}
+
+fn artifact_error(error: stravia_runtime_contract::artifact::ArtifactError) -> PlatformToolError {
+    PlatformToolError::new(error.to_string())
+}
+async fn retention(gateway: &crate::Gateway) -> Result<Duration, PlatformToolError> {
+    gateway
+        .load_retention_window()
+        .await
+        .map_err(|error| PlatformToolError::new(error.to_string()))
+}
+async fn download(
+    gateway: &crate::Gateway,
+    principal: &Principal,
+    id: &ArtifactId,
+    filename: Option<String>,
+) -> Result<PlatformToolOutput, PlatformToolError> {
+    let store = gateway
+        .artifact_store()
+        .ok_or_else(|| PlatformToolError::new("Artifact storage is unavailable"))?;
+    let grant = store
+        .download(
+            principal,
+            id,
+            retention(gateway).await?,
+            &ArtifactSettings::default(),
+        )
+        .await
+        .map_err(artifact_error)?;
+    Ok(output(json!({
+        "path": grant.artifact.reference(),
+        "mime_type": grant.artifact.mime_type,
+        "size": grant.artifact.size,
+        "filename": filename.unwrap_or_else(|| "artifact".to_owned()),
+        "download_url": grant.url,
+        "expires_at": grant.expires_at,
+    })))
+}
+fn output(value: Value) -> PlatformToolOutput {
+    PlatformToolOutput {
+        content: vec![ContentBlock::Unknown { raw: value }],
+        is_error: false,
+        metadata: Default::default(),
+    }
+}
+
+/// Document extraction failures are explicit tool errors carrying the media
+/// error code; they never degrade into a generic download or text result.
+fn document_error(error: stravia_media::MediaPreprocessError) -> PlatformToolOutput {
+    let mapped = stravia_media::safe_preprocess_error(error);
+    PlatformToolOutput {
+        content: vec![ContentBlock::Unknown {
+            raw: json!({"error":{"code":mapped.code,"message":mapped.message}}),
+        }],
+        is_error: true,
+        metadata: Default::default(),
+    }
+}
+
+#[async_trait]
+impl PlatformTool for ReadTool {
+    fn id(&self) -> ToolId {
+        ToolId::new(TOOL_ID)
+    }
+    fn external_name(&self) -> &str {
+        TOOL_NAME
+    }
+    fn description(&self) -> Option<&str> {
+        Some(DOWNLOAD_DESCRIPTION)
+    }
+    fn parameters(&self) -> Value {
+        model_input_schema()
+    }
+    fn strict_schema(&self) -> bool {
+        false
+    }
+    fn parallel_safe(&self) -> bool {
+        true
+    }
+    fn execution_limit(&self) -> Option<Duration> {
+        Some(PUBLIC_BOUNDED_TOOL_EXECUTION_LIMIT)
+    }
+    fn execution_policy(
+        &self,
+        arguments: &Value,
+    ) -> stravia_runtime_contract::hook::PlatformExecutionPolicy {
+        use stravia_runtime_contract::hook::PlatformExecutionPolicy;
+        if self.internal {
+            PlatformExecutionPolicy::Synchronous
+        } else {
+            match is_execution_query(arguments) {
+                Ok(true) => PlatformExecutionPolicy::Query,
+                Ok(false) => PlatformExecutionPolicy::Bounded,
+                Err(_) => PlatformExecutionPolicy::Synchronous,
+            }
+        }
+    }
+    async fn execute(
+        &self,
+        arguments: Value,
+        context: ToolExecutionContext,
+    ) -> Result<PlatformToolOutput, PlatformToolError> {
+        if self.internal {
+            self.read(arguments, context).await
+        } else {
+            self.read_standalone(arguments, context).await
+        }
+    }
+}
+
+#[async_trait]
+impl McpTool for ReadTool {
+    fn name(&self) -> &str {
+        TOOL_NAME
+    }
+    fn description(&self) -> Option<&str> {
+        Some(DOWNLOAD_DESCRIPTION)
+    }
+    async fn description_for(&self, context: &McpContext) -> Option<String> {
+        Some(render_description(
+            self.capabilities(&Principal::new(context.api_key_id.clone()))
+                .await,
+        ))
+    }
+    fn input_schema(&self) -> Value {
+        input_schema()
+    }
+    fn deadline(&self) -> Duration {
+        PUBLIC_BOUNDED_TOOL_EXECUTION_LIMIT
+    }
+    fn await_cancellation_cleanup(&self) -> bool {
+        true
+    }
+    async fn available(&self, context: &McpContext) -> Result<bool, McpToolError> {
+        if !crate::mcp::bridge::api_key_allows_mcp(&self.gateway, &context.api_key_id).await? {
+            return Ok(false);
+        }
+        Ok(
+            crate::proxy::security::Security::new(self.gateway.storage.auth())
+                .authorize_principal_capability(&Principal::new(context.api_key_id.clone()))
+                .await
+                .is_ok(),
+        )
+    }
+    async fn call(
+        &self,
+        arguments: Value,
+        context: &McpContext,
+    ) -> Result<McpToolOutput, McpToolError> {
+        crate::mcp::bridge::call_platform_tool(
+            &self.gateway,
+            self,
+            arguments,
+            context,
+            PUBLIC_BOUNDED_TOOL_EXECUTION_LIMIT,
+            "read_failed",
+        )
+        .await
+    }
+}
+
+fn is_execution_query(arguments: &Value) -> Result<bool, PlatformToolError> {
+    let input = decode_read_input_ref(arguments)
+        .map_err(|error| PlatformToolError::new(error.to_string()))?;
+    let target =
+        parse_read_input(&input).map_err(|error| PlatformToolError::new(error.to_string()))?;
+    Ok(matches!(target, ReadTarget::ToolExecution(_)))
+}
+
+pub(crate) fn render_description(scope: ReadExposureScope) -> String {
+    let mut text = DOWNLOAD_DESCRIPTION.to_owned();
+    if scope.networking() {
+        text.push('\n');
+        text.push_str(NETWORK_DESCRIPTION);
+    }
+    if scope.media() {
+        text.push('\n');
+        text.push_str(MEDIA_DESCRIPTION);
+    }
+    if scope.history() {
+        text.push('\n');
+        text.push_str(HISTORY_DESCRIPTION);
+    }
+    text
+}
+pub(crate) struct ReadPlanningHook {
+    pub(crate) tool: ReadTool,
+}
+impl Hook for ReadPlanningHook {
+    fn descriptor(&self) -> HookDescriptor {
+        HookDescriptor {
+            id: HookId::new("stravia-read"),
+            event_kinds: vec![EventKind::Request],
+            requires_full_context: false,
+            max_buffered_bytes: 0,
+            max_delayed_events: 0,
+        }
+    }
+    fn create_session(&self, context: &SessionContext) -> Box<dyn HookSession> {
+        Box::new(ReadPlanningSession {
+            tool: self.tool.clone(),
+            principal: context.principal.clone(),
+            resolved: context.tools_fixed,
+        })
+    }
+}
+struct ReadPlanningSession {
+    tool: ReadTool,
+    principal: Principal,
+    resolved: bool,
+}
+#[async_trait]
+impl HookSession for ReadPlanningSession {
+    async fn handle(&mut self, event: HookEvent<'_>) -> Result<ActionBatch, String> {
+        let HookEvent::Request {
+            session,
+            read_declared: explicit,
+            ..
+        } = event
+        else {
+            return Ok(ActionBatch::default());
+        };
+        if self.resolved {
+            return Ok(ActionBatch::default());
+        }
+        self.resolved = true;
+        let enabled = self.tool.capabilities(&self.principal).await;
+        let injections = match session.transparent_injections {
+            Some(snapshot) => Some(snapshot),
+            None => crate::proxy::security::Security::new(self.tool.gateway.storage.auth())
+                .authorize_transparent_injections(&self.principal)
+                .await
+                .ok()
+                .map(Into::into),
+        };
+        let basic = injections.is_some_and(|injections| injections.enabled);
+        let networking = enabled.networking()
+            && injections.is_some_and(|injections| injections.effective_web_search());
+        let media = enabled.media()
+            && injections.is_some_and(|injections| injections.effective_media_understanding());
+        // 历史回看不依赖平台能力，只看 Key 的选择；显式声明不含历史范围。
+        let history = injections.is_some_and(|injections| injections.effective_history_recall());
+        let scope = if explicit {
+            ReadExposureScope::FULL
+        } else if history {
+            ReadExposureScope::new(networking, media).with_history()
+        } else {
+            ReadExposureScope::new(networking, media)
+        };
+        if !explicit && !basic && !networking && !media {
+            return Ok(ActionBatch::default());
+        }
+        Ok(ActionBatch::one(HookAction::ExposeRead {
+            scope,
+            advertised: explicit.then_some(enabled),
+        }))
+    }
+}

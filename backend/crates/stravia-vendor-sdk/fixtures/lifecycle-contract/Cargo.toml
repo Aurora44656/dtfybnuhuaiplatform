@@ -1,0 +1,20 @@
+[package]
+name = "stravia-vendor-lifecycle-contract-fixture"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+semver.workspace = true
+serde_json.workspace = true
+stravia-vendor-sdk.workspace = true
+
+[build-dependencies]
+serde.workspace = true
+serde_json.workspace = true

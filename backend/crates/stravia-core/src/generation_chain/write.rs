@@ -1,0 +1,595 @@
+use super::*;
+
+fn result_ids(item: &AiItem) -> impl Iterator<Item = &str> {
+    let top_level = (item.role == stravia_runtime_contract::protocol::ir::Role::Tool)
+        .then_some(item.tool_call_id.as_deref())
+        .flatten();
+    let blocks = match &item.content {
+        MessageContent::Blocks(blocks) => blocks.as_slice(),
+        _ => &[],
+    };
+    top_level
+        .into_iter()
+        .chain(blocks.iter().filter_map(|block| match block {
+            ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
+            _ => None,
+        }))
+}
+
+pub(crate) fn apply_provider_reasoning(
+    request: &mut Arc<AiRequest>,
+    reasoning: &stravia_runtime_contract::protocol::ir::ReasoningConfig,
+) {
+    if request.reasoning.level != reasoning.level
+        || request.reasoning.target_control != reasoning.target_control
+    {
+        Arc::make_mut(request).reasoning.clone_from(reasoning);
+    }
+}
+
+impl GenerationChainWrite {
+    pub(crate) fn request(&self) -> &AiRequest {
+        &self.request
+    }
+
+    pub(crate) fn request_snapshot(&self) -> Arc<AiRequest> {
+        Arc::clone(&self.request)
+    }
+
+    pub(crate) fn request_mut(&mut self) -> &mut AiRequest {
+        Arc::make_mut(&mut self.request)
+    }
+
+    /// Share the immutable execution snapshot; edits use `request_mut` COW.
+    pub(crate) fn request_shared(&self) -> Arc<AiRequest> {
+        Arc::clone(&self.request)
+    }
+
+    pub(crate) fn request_delta(&self) -> &AiRequest {
+        &self.request_delta
+    }
+
+    pub(crate) fn processed_input_items(&self) -> usize {
+        if self.parent.replace_effective_history {
+            0
+        } else {
+            self.parent.processed_input_items
+        }
+    }
+
+    /// Observation evidence only; never changes history, execution lineage or input.
+    pub(crate) fn has_matching_pending_tool_result(&self) -> bool {
+        // 历史编辑可使父节点退回早期工具调用；后续 Assistant 之前的结果是历史，
+        // 不能把它当成本次工具续接，从而吞掉独立的新用户输入。
+        let tail_start = self
+            .request_delta
+            .items
+            .iter()
+            .rposition(|item| item.role == stravia_runtime_contract::protocol::ir::Role::Assistant)
+            .map_or(0, |index| index + 1);
+        let tail = &self.request_delta.items[tail_start..];
+        if self.parent.parent_id.is_none()
+            || !tail.iter().any(|item| result_ids(item).next().is_some())
+        {
+            return false;
+        }
+        // begin retains the original client request_delta; only the execution
+        // request is remapped. Never use hook/platform effective tool history here.
+        let mut pending = std::collections::HashSet::new();
+        for item in &self.parent.parent_client_items {
+            if item.role == stravia_runtime_contract::protocol::ir::Role::Assistant {
+                for call in item.tool_calls.iter().flatten() {
+                    if !call.id.is_empty() {
+                        pending.insert(call.id.as_str());
+                    }
+                }
+                if let MessageContent::Blocks(blocks) = &item.content {
+                    for block in blocks {
+                        if let ContentBlock::ToolUse { id, .. } = block
+                            && !id.is_empty()
+                        {
+                            pending.insert(id.as_str());
+                        }
+                    }
+                }
+            }
+            for id in result_ids(item) {
+                pending.remove(id);
+            }
+        }
+        // Gemini may return a function-name alias instead of the normalized
+        // client call ID. Use the execution path's same last-call alias rules.
+        let aliases = tool_result_id_mapping(
+            &self.parent.parent_client_items,
+            &self.parent.parent_client_items,
+        );
+        tail.iter()
+            .flat_map(result_ids)
+            .any(|id| pending.contains(aliases.get(id).copied().unwrap_or(id)))
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(crate) fn root_id(&self) -> &str {
+        self.parent.root_id.as_deref().unwrap_or(&self.id)
+    }
+
+    pub(crate) fn parent_id(&self) -> Option<&str> {
+        self.parent.parent_id.as_deref()
+    }
+
+    pub(crate) fn crosses_compaction_boundary(&self) -> bool {
+        self.parent.replacement_client_items.is_some()
+    }
+
+    pub(crate) fn record_inline_publications(
+        &mut self,
+        publications: &[crate::model_turn::CompactionPublication],
+    ) {
+        let mut publications = publications
+            .iter()
+            .filter(|publication| {
+                matches!(
+                    publication.mode,
+                    crate::interaction_observation::CompactionMode::Inline
+                )
+            })
+            .peekable();
+        if publications.peek().is_none() {
+            return;
+        }
+        let parent = Arc::make_mut(&mut self.parent);
+        for publication in publications {
+            parent.fresh_inline_states.push(publication.state.clone());
+            parent
+                .compaction_record_ids
+                .push(publication.record_id.clone());
+        }
+        parent.compaction_record_ids.sort();
+        parent.compaction_record_ids.dedup();
+        // The client projection depends on the parent's inline states; capture
+        // it again at persist time if a publication landed after staging.
+        if let Some(staged) = self.staged.as_mut() {
+            staged.projection = None;
+        }
+    }
+
+    pub(crate) fn inherited_media_turns(&self) -> &[(usize, Vec<String>)] {
+        &self.parent.media_turn_messages
+    }
+
+    pub(crate) fn observe_effective(&mut self, request: impl Into<Arc<AiRequest>>) {
+        // The restoration owner supplies the client-shaped effective view.
+        self.request = request.into();
+        self.provider_context = None;
+    }
+
+    /// 续接指纹必须来自提供方视图，不能包含交付投影新增的思考 Marker。
+    pub(crate) fn observe_provider_response(&mut self, request: &AiRequest, response: &AiResponse) {
+        let mut hash = self
+            .cached_request_items_hash(&request.items)
+            .unwrap_or_else(|| {
+                stravia_runtime_contract::protocol::ir::canonical::history_context_hash(
+                    &request.items,
+                )
+            });
+        for item in &response.items {
+            hash = stravia_runtime_contract::protocol::ir::canonical::append_history_context_hash(
+                &hash, item,
+            );
+        }
+        self.provider_context = Some(ProviderHistoryContext {
+            hash,
+            items: request.items.len() + response.items.len(),
+            reasoning: request.reasoning.clone(),
+        });
+    }
+
+    fn cached_request_items_hash(&self, items: &[AiItem]) -> Option<[u8; 32]> {
+        let cached = self.admission_hash_cache?;
+        if items.len() != self.admission_input.items.len() {
+            return None;
+        }
+        if items.as_ptr() == self.admission_input.items.as_ptr()
+            || stravia_runtime_contract::protocol::ir::canonical::history_items_equal(
+                items,
+                &self.admission_input.items,
+            )
+        {
+            Some(cached.hash)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn stage(
+        &mut self,
+        response: &mut AiResponse,
+        source: &GenerationSource,
+        upstream_response_id: Option<String>,
+    ) -> bool {
+        if !generation_node_is_legal(response)
+            || !client_projection_is_valid(
+                stravia_protocol_codec::transform::ProtocolTransform::inferred_ingress(
+                    &self.request_delta,
+                ),
+                response,
+            )
+        {
+            return false;
+        }
+        if let Some(source) = source.thinking_source() {
+            source.stamp_response(response);
+        }
+        if let Some(context) = &self.provider_context {
+            // 只采用 Target 映射出的控制；脱敏正文和平台说明不能成为本地历史。
+            apply_provider_reasoning(&mut self.request, &context.reasoning);
+        }
+        attach_persisted_profile(response, &self.request, self.parent.parent_id.as_deref());
+        let context = self.provider_context.as_ref().map(|context| (context.hash, context.items)).unwrap_or_else(|| {
+            let mut hash = self
+                .cached_request_items_hash(&self.request.items)
+                .unwrap_or_else(|| {
+                    stravia_runtime_contract::protocol::ir::canonical::history_context_hash(
+                        &self.request.items,
+                    )
+                });
+            for item in &response.items {
+                hash = stravia_runtime_contract::protocol::ir::canonical::append_history_context_hash(&hash, item);
+            }
+            (hash, self.request.items.len() + response.items.len())
+        });
+        let (effective_state, upstream_response_id) = match source {
+            GenerationSource::Target(source) => (
+                GenerationChainState::from_request_with_context(
+                    &self.request,
+                    &source.namespace,
+                    Option::<ProtocolId>::None,
+                    context,
+                )
+                .with_protocol_identity(source.protocol.as_ref())
+                .with_provider_model(&source.actual_model)
+                .with_selected_target_key(&source.target_id),
+                upstream_response_id,
+            ),
+            GenerationSource::Warmup => (
+                GenerationChainState::from_request_with_context(
+                    &self.request,
+                    RESPONSES_WARMUP_NAMESPACE,
+                    Some(stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24),
+                    context,
+                ),
+                None,
+            ),
+            GenerationSource::Hook { protocol } => (
+                GenerationChainState::from_request_with_context(
+                    &self.request,
+                    "hook",
+                    Some(*protocol),
+                    context,
+                ),
+                None,
+            ),
+        };
+        let projected = match project_client_commit_cached(
+            &self.parent,
+            &self.request_delta,
+            response,
+            self.admission_hash_cache
+                .map(|cache| (self.admission_input.as_ref(), cache)),
+        ) {
+            Ok(projected) => projected,
+            Err(error) => {
+                tracing::warn!(%error, "failed to project client generation history");
+                return false;
+            }
+        };
+        self.commit_fence = Some(self.chain.pending_commits.register(
+            self.principal.clone(),
+            self.id.clone(),
+            &projected,
+        ));
+        self.staged = Some(StagedGeneration {
+            response: response.clone(),
+            upstream_response_id,
+            effective_state,
+            projection: Some(projected),
+        });
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn persist(&mut self) -> Result<(), PersistError> {
+        let result = self.persist_holding_fence().await;
+        self.resolve_commit_fence();
+        result
+    }
+
+    #[tracing::instrument(
+        target = "stravia::perf",
+        name = "generation_chain.history.persist",
+        skip_all,
+        fields(status)
+    )]
+    pub(crate) async fn persist_holding_fence(&mut self) -> Result<(), PersistError> {
+        let result = self.persist_inner().await;
+        tracing::Span::current()
+            .record("status", if result.is_ok() { "completed" } else { "error" });
+        if result.is_err() {
+            self.resolve_commit_fence();
+        }
+        result
+    }
+
+    fn resolve_commit_fence(&mut self) {
+        if let Some(fence) = self.commit_fence.take() {
+            fence.resolve();
+        }
+    }
+
+    pub(crate) fn take_commit_fence(&mut self) -> Option<GenerationCommitFence> {
+        self.commit_fence.take()
+    }
+
+    async fn persist_inner(&mut self) -> Result<(), PersistError> {
+        let staged = self.staged.as_mut().ok_or(PersistError::NotStaged)?;
+        let projection = staged.projection.take();
+        let mut staged = staged.clone();
+        staged.effective_state.prompt_admission_id = self
+            .prompt_admission
+            .as_ref()
+            .map(|admission| admission.id.clone());
+        staged.effective_state.prompt_metadata = self.user_prompt_metadata();
+        staged.effective_state.prompt_zero_proven =
+            self.prompt_admission.as_ref().is_some_and(|admission| {
+                admission.ordinal == 0 && admission.user_turn_index == Some(0)
+            });
+        staged.effective_state.virtual_window = self.virtual_window;
+        staged.effective_state.logical_turn = self.logical_turn;
+        let mut inline_checkpoint = None;
+        let mut pending_turns_backup: Option<Vec<crate::plugin::atomic_lease::PendingModelTurn>> =
+            None;
+        if let Some(guard) = &self.atomic_guard {
+            let checkpoint = uuid::Uuid::new_v4();
+            if guard.store().is_sql_backed() && self.chain.store.has_sql_turn_chain() {
+                if let Some(failure) = guard.failure() {
+                    let error = crate::plugin::PluginStorageError::from(failure);
+                    return Err(PersistError::Store(match error {
+                        crate::plugin::PluginStorageError::StaleOperation
+                        | crate::plugin::PluginStorageError::MissingLineage => {
+                            TurnCommitError::AtomicStateUnavailable
+                        }
+                        other => TurnCommitError::Storage(other.to_string()),
+                    }));
+                }
+                let pending_model_turns = guard.take_pending_model_turns();
+                pending_turns_backup = Some(pending_model_turns.clone());
+                inline_checkpoint = Some(crate::turn_chain::InlineAtomicCheckpoint {
+                    admission_id: guard.admission_id().to_owned(),
+                    lease_id: guard.lease_id().to_string(),
+                    checkpoint_id: checkpoint.to_string(),
+                    pending_model_turns,
+                });
+            } else {
+                guard.checkpoint(checkpoint).await.map_err(|error| {
+                    PersistError::Store(match error {
+                        crate::plugin::PluginStorageError::StaleOperation
+                        | crate::plugin::PluginStorageError::MissingLineage => {
+                            TurnCommitError::AtomicStateUnavailable
+                        }
+                        other => TurnCommitError::Storage(other.to_string()),
+                    })
+                })?;
+            }
+            staged.effective_state.atomic_checkpoint_id = Some(checkpoint);
+        }
+        let redaction_references = if self.chain.records_redaction_references {
+            self.request
+                .meta
+                .redaction
+                .references()
+                .map_err(PersistError::Redaction)?
+        } else {
+            Vec::new()
+        };
+        // 客户端提交的 Marker reference 只按存在性解析，发布会话状态不再参与提交。
+        let mut marker_references =
+            crate::history_marker::history_marker_commit_references(&self.request_delta.items);
+        marker_references.extend(crate::history_marker::history_marker_commit_references(
+            &staged.response.items,
+        ));
+        marker_references.sort_unstable();
+        marker_references.dedup();
+        if let Some(store) = &self.chain.history_markers {
+            let resolved = store
+                .resolve_many(&self.principal, &marker_references)
+                .await
+                .map_err(PersistError::HistoryMarker)?;
+            for (_, marker) in marker_references.iter().zip(resolved) {
+                if let Some(turn_id) = marker
+                    .as_ref()
+                    .and_then(|marker| marker.segment.as_ref())
+                    .and_then(media_turn_id)
+                    && !staged
+                        .response
+                        .trusted_media_turn_ids
+                        .iter()
+                        .any(|existing| existing == turn_id)
+                {
+                    staged
+                        .response
+                        .trusted_media_turn_ids
+                        .push(turn_id.to_owned());
+                }
+            }
+        }
+        let projected = match projection {
+            Some(projected) => projected,
+            None => project_client_commit_cached(
+                &self.parent,
+                &self.request_delta,
+                &staged.response,
+                self.admission_hash_cache
+                    .map(|cache| (self.admission_input.as_ref(), cache)),
+            )
+            .map_err(PersistError::Store)?,
+        };
+        let result = self
+            .chain
+            .store
+            .save_projected(
+                GenerationChainCommit {
+                    principal: self.principal.clone(),
+                    id: self.id.clone(),
+                    parent: &self.parent,
+                    request_delta: &self.request_delta,
+                    effective_request: Some(&self.request),
+                    response: staged.response,
+                    upstream_response_id: staged.upstream_response_id,
+                    effective_state: staged.effective_state,
+                    marker_references,
+                    redaction_references,
+                },
+                projected,
+                inline_checkpoint,
+            )
+            .await;
+        if let Err(error) = &result
+            && let Some(guard) = &self.atomic_guard
+        {
+            if let Some(turns) = pending_turns_backup.take() {
+                guard.restore_pending_model_turns(turns);
+            }
+            if matches!(error, TurnCommitError::AtomicStateUnavailable) {
+                guard.record_external_failure(&crate::plugin::PluginStorageError::StaleOperation);
+            }
+        }
+        result.map_err(PersistError::Store)
+    }
+}
+
+#[cfg(test)]
+mod snapshot_ownership_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cloned_writes_isolate_effective_edits_from_client_delta_and_other_legs() {
+        let chain = test_chain().await;
+        let mut request = AiRequest::new("model", vec![AiItem::output_text("client input")]);
+        request.generation.temperature = Some(0.75);
+        let original = chain
+            .begin(Principal::new("owner"), request)
+            .await
+            .expect("begin generation");
+        let mut edited = original.clone();
+        edited.request_mut().items = vec![AiItem::output_text("leg-specific input")];
+        edited.request_mut().generation.temperature = Some(0.25);
+
+        assert_eq!(
+            original.request().items[0].content.to_text(),
+            "client input"
+        );
+        assert_eq!(
+            edited.request_delta().items[0].content.to_text(),
+            "client input"
+        );
+        assert_ne!(
+            original.request().generation.temperature,
+            edited.request().generation.temperature
+        );
+
+        let effective = Arc::new(AiRequest::new(
+            "model",
+            vec![AiItem::output_text("effective input")],
+        ));
+        edited.observe_effective(Arc::clone(&effective));
+        edited.request_mut().items[0] = AiItem::output_text("later leg edit");
+
+        assert_eq!(effective.items[0].content.to_text(), "effective input");
+        assert_eq!(
+            original.request().items[0].content.to_text(),
+            "client input"
+        );
+        assert_eq!(
+            edited.request_delta().items[0].content.to_text(),
+            "client input"
+        );
+        assert_eq!(
+            edited.request().items[0].content.to_text(),
+            "later leg edit"
+        );
+    }
+}
+
+fn media_turn_id(segment: &crate::history_marker::HiddenHistorySegment) -> Option<&str> {
+    let crate::history_marker::HiddenHistorySegment::Platform {
+        result:
+            ContentBlock::ToolResult {
+                content,
+                is_error: Some(false) | None,
+                ..
+            },
+        ..
+    } = segment
+    else {
+        return None;
+    };
+    content.get("artifacts")?.as_array()?;
+    let report = content.get("report")?.as_object()?;
+    report.get("answer")?.as_str()?;
+    report.get("artifacts")?.as_array()?;
+    report.get("limitations")?.as_array()?;
+    content.get("completion")?.as_str()?;
+    content
+        .get("path")?
+        .as_str()?
+        .strip_prefix("stravia://turns/")
+        .filter(|turn_id| stravia_runtime_contract::identifier::valid_id(turn_id))
+}
+
+#[cfg(test)]
+mod media_turn_tests {
+    use super::*;
+
+    fn segment(report: serde_json::Value) -> crate::history_marker::HiddenHistorySegment {
+        crate::history_marker::HiddenHistorySegment::Platform {
+            call: stravia_runtime_contract::protocol::ir::ToolCall {
+                id: "external-call".into(),
+                name: "StraviaRead".into(),
+                arguments: "{}".into(),
+            },
+            result: ContentBlock::ToolResult {
+                tool_use_id: "external-call".into(),
+                content: serde_json::json!({
+                    "path": "stravia://turns/aaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "completion": "complete",
+                    "artifacts": [],
+                    "report": report,
+                }),
+                content_kind: Some(
+                    stravia_runtime_contract::protocol::ir::ToolResultContentKind::Json,
+                ),
+                is_error: None,
+                cache_control: None,
+            },
+        }
+    }
+
+    #[test]
+    fn media_turn_identity_uses_report_schema_not_shared_tool_name() {
+        let media = segment(serde_json::json!({
+            "answer": "description",
+            "artifacts": [],
+            "limitations": [],
+        }));
+        assert_eq!(media_turn_id(&media), Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+
+        let search = segment(serde_json::json!({
+            "answer": "result",
+            "sources": [],
+        }));
+        assert_eq!(media_turn_id(&search), None);
+    }
+}

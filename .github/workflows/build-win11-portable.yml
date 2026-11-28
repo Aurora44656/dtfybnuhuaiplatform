@@ -1,0 +1,118 @@
+name: Build Win11 amd64 Portable (DeepSeek V4.1 Token Audit)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+jobs:
+  build-win11-amd64-portable:
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.99.1 + wasm32-wasip2
+        uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: wasm32-wasip2
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Cache Cargo & Bun
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.bun/install/cache
+          key: win11-portable-deps-${{ hashFiles('Cargo.toml', 'bun.lock', 'patches/*+*.patch') }}
+          restore-keys: |
+            win11-portable-deps-
+
+      - name: Prepare patched Cargo crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/patch .tmp_crates
+          for spec in "rustls:0.23.46" "rama-http-core:0.4.0" "rama-http-types:0.4.0" "TinyUFO:0.9.0"; do
+            name="${spec%%:*}"
+            ver="${spec##*:}"
+            dir="target/patch/${name}-${ver}"
+            rm -rf "$dir"
+            curl -sSfL "https://static.crates.io/crates/${name}/${name}-${ver}.crate" -o ".tmp_crates/${name}-${ver}.crate"
+            tar -xzf ".tmp_crates/${name}-${ver}.crate" -C target/patch/
+            patch -d "$dir" -p1 < "patches/${name}+${ver}.patch"
+          done
+          rm -rf .tmp_crates
+
+      - name: Build bundled base Wasm vendor component
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run -p stravia-vendor-base --bin stravia-build-vendors
+
+      - name: Build WebUI static dist
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun install
+          cd frontend/stravia-webui
+          bun ./scripts/compile-i18n.ts
+          STRAVIA_WEBUI_DIST=dist bun --bun run vite build
+
+      - name: Build Windows 11 amd64 portable binaries (Desktop + Server)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release -p stravia-server
+          (
+            cd backend/apps/stravia-desktop
+            bunx --bun @tauri-apps/cli@2.12.6 build \
+              --no-bundle \
+              --config '{"build":{"beforeBuildCommand":""}}'
+          )
+
+      - name: Package portable ZIP (ready to unzip and run)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outDir = "dist-portable/Stravia-v0.7.8-win11-amd64-portable"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          Copy-Item "target/release/stravia-desktop.exe" "$outDir/stravia-desktop.exe"
+          Copy-Item "target/release/stravia-server.exe" "$outDir/stravia-server.exe"
+          Copy-Item "MODIFICATION_GUIDE.md" "$outDir/MODIFICATION_GUIDE.md"
+          Copy-Item "LICENSE" "$outDir/LICENSE"
+
+          @"
+          @echo off
+          cd /d "%~dp0"
+          start "" "%~dp0stravia-desktop.exe" --data-dir "%~dp0data"
+          "@ | Set-Content -Encoding ASCII "$outDir/start-desktop-portable.bat"
+
+          @"
+          @echo off
+          cd /d "%~dp0"
+          "%~dp0stravia-server.exe" --data-dir "%~dp0data"
+          pause
+          "@ | Set-Content -Encoding ASCII "$outDir/start-server-portable.bat"
+
+          Compress-Archive -Path "$outDir/*" -DestinationPath "dist-portable/Stravia-v0.7.8-win11-amd64-portable.zip" -Force
+          Get-Item "dist-portable/Stravia-v0.7.8-win11-amd64-portable.zip"
+
+      - name: Upload Win11 amd64 Portable ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Stravia-v0.7.8-win11-amd64-portable
+          path: dist-portable/Stravia-v0.7.8-win11-amd64-portable.zip
+          if-no-files-found: error
+          retention-days: 30

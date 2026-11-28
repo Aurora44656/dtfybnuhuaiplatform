@@ -1,0 +1,2241 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use futures::future::{BoxFuture, FutureExt, Shared};
+use futures::stream::{self, StreamExt};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
+
+use crate::admin::AdminService;
+use crate::db::models::{OAuthCredential, Provider, ProviderCredentialVersion};
+use crate::plugin::{VendorCallContext, VendorRequest};
+use crate::runtime_cache::RuntimeCache;
+
+use super::samples::{AllowanceSample, AllowanceSampleStore, SAMPLE_RETENTION_MILLIS};
+use super::{
+    Allowance, AllowanceAmount, AllowanceCondition, AllowanceKind, ExhaustionForecast,
+    ExhaustionForecastStatus, ModelAllowance, ProviderAllowanceBilling,
+    ProviderAllowanceBillingKind, ProviderAllowanceBillingPeriod, ProviderAllowanceBillingPrice,
+    ProviderAllowanceError, ProviderAllowanceErrorCategory, ProviderAllowanceSnapshot,
+    ProviderAllowanceStatus, ProviderAllowanceTarget,
+};
+
+const SUCCESS_TTL: Duration = Duration::from_secs(180);
+const SNAPSHOT_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const CACHE_DOMAIN: &str = "provider_allowance";
+pub(crate) const SAMPLE_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const MIN_FORECAST_SPAN_MILLIS: i64 = 24 * 60 * 60 * 1000;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_PARALLEL_REFRESHES: usize = 4;
+// 9999-12-31T00:00:00Z and later are upstream "never resets" placeholders.
+const NO_RESET_SENTINEL_MILLIS: i64 = 253_402_214_400_000;
+
+type SharedFetch =
+    Shared<BoxFuture<'static, Result<Option<ProviderAllowanceSnapshot>, Arc<anyhow::Error>>>>;
+
+struct InflightAllowanceFetch {
+    fetch: SharedFetch,
+    identity: Arc<()>,
+    // A guard save may join only before this read starts observing guard keys.
+    accepts_guard_changes: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct ProviderAllowanceState {
+    inner: Arc<ProviderAllowanceStateInner>,
+}
+
+impl ProviderAllowanceState {
+    pub(crate) fn new(runtime_cache: RuntimeCache) -> Self {
+        Self {
+            inner: Arc::new(ProviderAllowanceStateInner {
+                changed: tokio::sync::Notify::new(),
+                cache: runtime_cache,
+                started_at: Instant::now(),
+                inflight: Mutex::new(HashMap::new()),
+                operations: Mutex::new(HashMap::new()),
+                reset_requests: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    async fn operation_lock(&self, provider_id: &str) -> Arc<Mutex<()>> {
+        self.inner
+            .operations
+            .lock()
+            .await
+            .entry(provider_id.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    async fn cached(&self, identity: &str) -> Option<Arc<CacheEntry>> {
+        let entry: Arc<CacheEntry> = self.inner.cache.get(CACHE_DOMAIN, identity).await?;
+        if entry
+            .last_good_expires_at_millis
+            .is_some_and(|expires_at| self.elapsed_millis() >= expires_at)
+        {
+            return None;
+        }
+        Some(entry)
+    }
+
+    fn elapsed_millis(&self) -> u64 {
+        u64::try_from(self.inner.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn is_fresh(&self, entry: &CacheEntry) -> bool {
+        entry.successful_at_millis.is_some_and(|successful_at| {
+            self.elapsed_millis()
+                .checked_sub(successful_at)
+                .is_some_and(|elapsed| elapsed < SUCCESS_TTL.as_millis() as u64)
+        })
+    }
+
+    async fn cache_snapshot(
+        &self,
+        identity: &str,
+        mut snapshot: ProviderAllowanceSnapshot,
+    ) -> ProviderAllowanceSnapshot {
+        let now = self.elapsed_millis();
+        let successful_at_millis =
+            (snapshot.status == ProviderAllowanceStatus::Fresh).then_some(now);
+        let last_good_expires_at_millis = if successful_at_millis.is_some() {
+            Some(now.saturating_add(SNAPSHOT_RETENTION.as_millis() as u64))
+        } else if snapshot.status == ProviderAllowanceStatus::Stale {
+            // Read the raw entry, not `cached`: a refresh may have held the
+            // previous snapshot while its absolute retention deadline elapsed.
+            let previous: Option<Arc<CacheEntry>> =
+                self.inner.cache.get(CACHE_DOMAIN, identity).await;
+            let expires_at = previous
+                .as_ref()
+                .and_then(|entry| entry.last_good_expires_at_millis);
+            if !expires_at.is_some_and(|expires_at| self.elapsed_millis() < expires_at) {
+                // A missing/evicted entry cannot establish a new last-good
+                // lifetime from the stale snapshot's old values.
+                self.inner.cache.remove(CACHE_DOMAIN, identity).await;
+                snapshot.status = ProviderAllowanceStatus::Error;
+                snapshot.plan_label = None;
+                snapshot.account_label = None;
+                snapshot.billing = None;
+                snapshot.resets = None;
+                snapshot.fetched_at = None;
+                snapshot.allowances.clear();
+                snapshot.models.clear();
+                return snapshot;
+            }
+            expires_at
+        } else {
+            None
+        };
+        let ttl = last_good_expires_at_millis
+            .map(|expires_at| {
+                Duration::from_millis(expires_at.saturating_sub(self.elapsed_millis()))
+            })
+            .unwrap_or(SNAPSHOT_RETENTION);
+        let entry = CacheEntry {
+            snapshot: snapshot.clone(),
+            successful_at_millis,
+            last_good_expires_at_millis,
+        };
+        let estimated_bytes = entry.estimated_bytes();
+        self.inner
+            .cache
+            .put(
+                CACHE_DOMAIN,
+                identity,
+                Arc::new(entry),
+                estimated_bytes,
+                ttl,
+            )
+            .await;
+        snapshot
+    }
+
+    pub(crate) async fn changed(&self) {
+        self.inner.changed.notified().await;
+    }
+    pub(crate) fn notify_changed(&self) {
+        self.inner.changed.notify_one();
+    }
+}
+
+struct ProviderAllowanceStateInner {
+    changed: tokio::sync::Notify,
+    cache: RuntimeCache,
+    started_at: Instant,
+    inflight: Mutex<HashMap<String, InflightAllowanceFetch>>,
+    operations: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    reset_requests: Mutex<HashMap<(String, String), ResetSubmission>>,
+}
+
+struct ResetSubmission {
+    identity: String,
+    component: String,
+    grant_id: String,
+    result: Option<super::ProviderAllowanceResetResult>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CacheEntry {
+    snapshot: ProviderAllowanceSnapshot,
+    // Process-local monotonic offset; RuntimeCache namespaces never cross restarts.
+    successful_at_millis: Option<u64>,
+    // Unlike freshness, failed refreshes retain this absolute last-good deadline.
+    last_good_expires_at_millis: Option<u64>,
+}
+
+impl CacheEntry {
+    fn estimated_bytes(&self) -> usize {
+        fn allowance_bytes(item: &Allowance) -> usize {
+            std::mem::size_of::<Allowance>()
+                + item.key.len()
+                + item.label.len()
+                + [&item.used, &item.remaining, &item.limit]
+                    .into_iter()
+                    .flatten()
+                    .map(|amount| {
+                        amount.unit.len() + amount.currency.as_ref().map_or(0, String::len)
+                    })
+                    .sum::<usize>()
+        }
+        let snapshot = &self.snapshot;
+        std::mem::size_of::<Self>()
+            + snapshot.provider_id.len()
+            + snapshot.provider_name.len()
+            + snapshot.catalog_provider_id.len()
+            + snapshot.channel.len()
+            + snapshot.plan_label.as_ref().map_or(0, String::len)
+            + snapshot.account_label.as_ref().map_or(0, String::len)
+            + snapshot.billing.as_ref().map_or(0, |billing| {
+                billing
+                    .price
+                    .as_ref()
+                    .map_or(0, |price| price.amount.len() + price.currency.len())
+            })
+            + snapshot.resets.as_ref().map_or(0, |resets| {
+                resets
+                    .grants
+                    .iter()
+                    .map(|grant| {
+                        std::mem::size_of::<super::ProviderAllowanceResetGrant>()
+                            + grant.id.len()
+                            + grant.label.as_ref().map_or(0, String::len)
+                    })
+                    .sum::<usize>()
+            })
+            + snapshot.fetched_at.as_ref().map_or(0, String::len)
+            + snapshot
+                .error
+                .as_ref()
+                .map_or(0, |error| error.message.len())
+            + snapshot
+                .allowances
+                .iter()
+                .map(allowance_bytes)
+                .sum::<usize>()
+            + snapshot
+                .models
+                .iter()
+                .map(|model| {
+                    std::mem::size_of::<ModelAllowance>()
+                        + model.model.len()
+                        + model.allowances.iter().map(allowance_bytes).sum::<usize>()
+                })
+                .sum::<usize>()
+    }
+}
+
+impl AdminService {
+    /// Redeem exactly one explicitly selected grant. Reads and redemption use
+    /// the same pinned component and credential generation, without auth replay.
+    pub async fn reset_provider_allowance(
+        &self,
+        provider_id: &str,
+        request: super::ProviderAllowanceResetRequest,
+    ) -> anyhow::Result<super::ProviderAllowanceResetResult> {
+        anyhow::ensure!(
+            !request.grant_id.trim().is_empty() && request.grant_id.trim() == request.grant_id,
+            "invalid reset grant id"
+        );
+        uuid::Uuid::parse_str(&request.request_id)
+            .map_err(|_| anyhow::anyhow!("invalid reset request id"))?;
+        let state = &self.gw.provider_allowance_state;
+        let operation_lock = state.operation_lock(provider_id).await;
+        let _operation_guard = operation_lock.lock().await;
+        if request.retry
+            && !state
+                .inner
+                .reset_requests
+                .lock()
+                .await
+                .contains_key(&(provider_id.to_owned(), request.request_id.clone()))
+        {
+            return Err(super::ProviderAllowanceResetError::UnknownRequest.into());
+        }
+        let provider = self
+            .gw
+            .storage
+            .providers()
+            .get(provider_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("provider not found"))?;
+        anyhow::ensure!(
+            provider.is_enabled
+                && !provider.credential_invalid()
+                && eligible_allowance_provider(self, &provider),
+            "provider allowance is unavailable"
+        );
+        let fingerprint = provider_configuration_digest(self, &provider)?.finalize();
+        let context = VendorCallContext::new(
+            stravia_runtime_contract::CancellationToken::new(),
+            stravia_runtime_contract::Deadline::fixed(Instant::now() + REQUEST_TIMEOUT),
+        );
+        let prepared = self
+            .gw
+            .prepare_vendor_execution(
+                provider_id,
+                None,
+                stravia_vendor_sdk::Operation::Allowance,
+                &context,
+            )
+            .await?;
+        let key = (provider_id.to_owned(), request.request_id.clone());
+        if let Some(submission) = state.inner.reset_requests.lock().await.get(&key)
+            && let Some(result) = &submission.result
+        {
+            let latest = self
+                .gw
+                .storage
+                .providers()
+                .get(provider_id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("provider changed during reset"))?;
+            let identity = successful_execution_identity(
+                self,
+                &latest,
+                fingerprint.as_slice(),
+                prepared.credential_version(),
+                prepared.oauth_connection_id(),
+            )
+            .await?;
+            anyhow::ensure!(
+                identity.as_deref() == Some(submission.identity.as_str())
+                    && submission.component == prepared.pinned_component().identity()
+                    && submission.grant_id == request.grant_id,
+                "reset request identity changed"
+            );
+            return Ok(result.clone());
+        }
+        let read = self
+            .gw
+            .execute_prepared_vendor_once(
+                prepared.clone(),
+                VendorRequest::Allowance(stravia_vendor_sdk::AllowanceRequest::default()),
+                &context,
+            )
+            .await?;
+        let version = read
+            .credential_version
+            .ok_or_else(|| anyhow::anyhow!("allowance credential version missing"))?;
+        let _publication_guard = read.publication.write_fence().await?;
+        let latest = self
+            .gw
+            .storage
+            .providers()
+            .get(provider_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("provider changed during allowance read"))?;
+        anyhow::ensure!(
+            latest.is_enabled
+                && !latest.credential_invalid()
+                && eligible_allowance_provider(self, &latest),
+            "provider changed during allowance read"
+        );
+        let identity = successful_execution_identity(
+            self,
+            &latest,
+            fingerprint.as_slice(),
+            version,
+            read.oauth_connection_id.as_deref(),
+        )
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("provider identity changed during allowance read"))?;
+        let response = match read.output {
+            stravia_vendor_sdk::OperationOutput::Allowance(response) => response,
+            _ => anyhow::bail!("vendor returned a non-allowance result"),
+        };
+        // Apply the same response validation as an ordinary fresh snapshot.
+        map_allowance_response(&latest, response.clone())?;
+        let resets = response
+            .resets
+            .ok_or_else(|| anyhow::anyhow!("provider does not support allowance resets"))?;
+        let key = (provider_id.to_owned(), request.request_id.clone());
+        let component = prepared.pinned_component().identity().to_owned();
+        let mut submissions = state.inner.reset_requests.lock().await;
+        let retry = if let Some(submission) = submissions.get(&key) {
+            anyhow::ensure!(
+                submission.identity == identity
+                    && submission.component == component
+                    && submission.grant_id == request.grant_id,
+                "reset request identity changed"
+            );
+            if let Some(result) = &submission.result {
+                return Ok(result.clone());
+            }
+            true
+        } else {
+            if request.retry {
+                return Err(super::ProviderAllowanceResetError::UnknownRequest.into());
+            }
+            anyhow::ensure!(
+                !submissions
+                    .iter()
+                    .any(|((provider, _), submission)| provider == provider_id
+                        && submission.identity == identity
+                        && submission.component == component
+                        && submission.result.is_none()),
+                "another reset request has an unknown outcome"
+            );
+            false
+        };
+        if !retry {
+            let grant = resets
+                .grants
+                .iter()
+                .find(|grant| grant.id == request.grant_id)
+                .ok_or_else(|| anyhow::anyhow!("reset grant is unavailable"))?;
+            anyhow::ensure!(
+                resets.remaining > 0
+                    && grant.remaining > 0
+                    && grant.usable
+                    && grant
+                        .expires_at_unix_ms
+                        .is_none_or(|expires| expires > chrono::Utc::now().timestamp_millis()),
+                "reset grant is unavailable"
+            );
+        }
+        read.publication.ensure_current()?;
+        drop(_publication_guard);
+        submissions
+            .entry(key.clone())
+            .or_insert_with(|| ResetSubmission {
+                identity: identity.clone(),
+                component,
+                grant_id: request.grant_id.clone(),
+                result: None,
+            });
+        drop(submissions);
+        // Remove the old snapshot before submission, including if this future
+        // is cancelled or the remote outcome is indeterminate.
+        state.inner.cache.remove(CACHE_DOMAIN, &identity).await;
+        state.notify_changed();
+        let result = self
+            .gw
+            .execute_prepared_vendor_once(
+                prepared,
+                VendorRequest::Allowance(stravia_vendor_sdk::AllowanceRequest {
+                    model: None,
+                    reset: Some(stravia_vendor_sdk::AllowanceResetRequest {
+                        grant_id: request.grant_id,
+                        request_id: request.request_id.clone(),
+                    }),
+                }),
+                &context,
+            )
+            .await;
+        state.inner.cache.remove(CACHE_DOMAIN, &identity).await;
+        state.notify_changed();
+        let execution = result?;
+        let response = match execution.output {
+            stravia_vendor_sdk::OperationOutput::Allowance(response) => response,
+            _ => anyhow::bail!("vendor returned a non-allowance result"),
+        };
+        let result = response
+            .reset_result
+            .filter(|result| result.request_id == request.request_id)
+            .ok_or_else(|| anyhow::anyhow!("vendor did not acknowledge the reset request"))?;
+        use super::ProviderAllowanceResetOutcome as D;
+        use stravia_vendor_sdk::AllowanceResetOutcome as S;
+        let outcome = match result.outcome {
+            S::Reset => D::Reset,
+            S::AlreadyUsed => D::AlreadyUsed,
+            S::NotLimited => D::NotLimited,
+            S::Cooldown => D::Cooldown,
+            S::Ineligible => D::Ineligible,
+            S::Unavailable => D::Unavailable,
+        };
+        let result = super::ProviderAllowanceResetResult { outcome };
+        if let Some(submission) = state.inner.reset_requests.lock().await.get_mut(&key) {
+            submission.result = Some(result.clone());
+        }
+        Ok(result)
+    }
+
+    pub async fn get_provider_allowance_suspension(
+        &self,
+        provider_id: &str,
+    ) -> anyhow::Result<Option<crate::db::models::AllowanceSuspension>> {
+        Ok(self
+            .gw
+            .storage
+            .providers()
+            .allowance_suspension(provider_id)
+            .await?
+            .and_then(|state| state.suspension()))
+    }
+
+    /// Commits guard keys locally and registers a coalesced forced background
+    /// read before returning; never waits for upstream allowance evidence.
+    pub async fn replace_provider_allowance_guards(
+        &self,
+        provider_id: &str,
+        mut keys: Vec<String>,
+    ) -> anyhow::Result<Option<super::ProviderAllowanceGuardUpdate>> {
+        let Some(provider) = self.gw.storage.providers().get(provider_id).await? else {
+            return Ok(None);
+        };
+        if !eligible_allowance_provider(self, &provider) {
+            return Err(super::ProviderAllowanceGuardError::Unsupported.into());
+        }
+        if keys.iter().any(|key| key.is_empty() || key.trim() != key) {
+            return Err(super::ProviderAllowanceGuardError::InvalidKey.into());
+        }
+        keys.sort();
+        keys.dedup();
+        let identity = provider_identity(self, &provider).await?;
+        let previous = self
+            .gw
+            .provider_allowance_state
+            .inner
+            .cache
+            .get::<CacheEntry>(CACHE_DOMAIN, &identity)
+            .await
+            .map(|entry| entry.snapshot.clone());
+        if previous.as_ref().is_some_and(|snapshot| {
+            keys.iter().any(|key| {
+                !snapshot.allowances.iter().any(|item| &item.key == key)
+                    && snapshot
+                        .models
+                        .iter()
+                        .any(|model| model.allowances.iter().any(|item| &item.key == key))
+            })
+        }) {
+            return Err(super::ProviderAllowanceGuardError::ModelLevelKey.into());
+        }
+        let was_suspended = self
+            .get_provider_allowance_suspension(provider_id)
+            .await?
+            .is_some();
+        self.gw
+            .storage
+            .providers()
+            .replace_guarded_allowance_keys(provider_id, &keys)
+            .await?;
+        self.gw.provider_allowance_state.notify_changed();
+        if was_suspended
+            && self
+                .get_provider_allowance_suspension(provider_id)
+                .await?
+                .is_none()
+        {
+            tracing::info!(
+                provider_id,
+                suspended = false,
+                "provider allowance suspension changed"
+            );
+        }
+        let state = &self.gw.provider_allowance_state;
+        let previous = state.cached(&identity).await;
+        let mut snapshot = previous.as_ref().map(|entry| entry.snapshot.clone());
+        let refreshing = provider.is_enabled && !provider.credential_invalid();
+        if refreshing {
+            let fetch = register_allowance_fetch(self, &provider, identity, previous, true).await;
+            spawn_registered_allowance_fetch(self, &provider.id, fetch);
+        } else if provider.credential_invalid() {
+            snapshot = Some(invalid_credential_snapshot(self, &provider, &identity).await);
+        }
+        if let Some(snapshot) = snapshot.as_mut() {
+            super::suspension::decorate(self, snapshot).await?;
+        }
+        let target = allowance_target(self, &provider, snapshot, refreshing).await?;
+        Ok(Some(super::ProviderAllowanceGuardUpdate { keys, target }))
+    }
+    pub async fn list_provider_allowances(&self) -> anyhow::Result<Vec<ProviderAllowanceSnapshot>> {
+        list_provider_allowances(self, false).await
+    }
+
+    /// Non-blocking list: returns each eligible provider's identity plus its
+    /// cached snapshot and starts a coalesced Wasm allowance read when stale.
+    pub async fn list_provider_allowance_targets(
+        &self,
+    ) -> anyhow::Result<Vec<ProviderAllowanceTarget>> {
+        let providers = eligible_allowance_providers(self).await?;
+        let mut targets = Vec::with_capacity(providers.len());
+        for provider in providers {
+            let Some(provider) = self.gw.storage.providers().get(&provider.id).await? else {
+                continue;
+            };
+            if !eligible_allowance_provider(self, &provider) {
+                continue;
+            }
+            let identity = provider_identity(self, &provider).await?;
+            if provider.credential_invalid() {
+                let snapshot = invalid_credential_snapshot(self, &provider, &identity).await;
+                targets.push(allowance_target(self, &provider, Some(snapshot), false).await?);
+                continue;
+            }
+            let state = &self.gw.provider_allowance_state;
+            let previous = state.cached(&identity).await;
+            let fresh = previous.as_ref().is_some_and(|entry| state.is_fresh(entry));
+            let mut snapshot = previous.as_ref().map(|entry| entry.snapshot.clone());
+            if let Some(snapshot) = snapshot.as_mut() {
+                super::suspension::decorate(self, snapshot).await?;
+            }
+            if !provider.is_enabled {
+                targets.push(allowance_target(self, &provider, snapshot, false).await?);
+                continue;
+            }
+            let inflight_key = format!("{}:{identity}", provider.id);
+            let pending = state
+                .inner
+                .inflight
+                .lock()
+                .await
+                .contains_key(&inflight_key);
+            if fresh || pending {
+                targets.push(allowance_target(self, &provider, snapshot, pending).await?);
+            } else {
+                let fetch =
+                    register_allowance_fetch(self, &provider, identity, previous, false).await;
+                spawn_registered_allowance_fetch(self, &provider.id, fetch);
+                targets.push(allowance_target(self, &provider, snapshot, true).await?);
+            }
+        }
+        Ok(targets)
+    }
+
+    /// Waits for a registered refresh, including a guard-save refresh, before
+    /// considering the TTL cache. A completed refresh is reused without a new read.
+    pub async fn get_provider_allowance(
+        &self,
+        provider_id: &str,
+    ) -> anyhow::Result<Option<ProviderAllowanceSnapshot>> {
+        provider_allowance(self, provider_id, false).await
+    }
+
+    pub async fn refresh_provider_allowance(
+        &self,
+        provider_id: &str,
+    ) -> anyhow::Result<Option<ProviderAllowanceSnapshot>> {
+        provider_allowance(self, provider_id, true).await
+    }
+}
+
+async fn provider_allowance(
+    admin: &AdminService,
+    provider_id: &str,
+    force: bool,
+) -> anyhow::Result<Option<ProviderAllowanceSnapshot>> {
+    let Some(provider) = admin.gw.storage.providers().get(provider_id).await? else {
+        return Ok(None);
+    };
+    if !eligible_allowance_provider(admin, &provider) {
+        return Ok(None);
+    }
+    fetch_provider_allowance(admin, provider, force).await
+}
+
+async fn eligible_allowance_providers(admin: &AdminService) -> anyhow::Result<Vec<Provider>> {
+    let mut providers = admin.gw.storage.providers().list().await?;
+    providers
+        .retain(|provider| provider.is_enabled && eligible_allowance_provider(admin, provider));
+    providers.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+
+    Ok(providers)
+}
+
+fn eligible_allowance_provider(admin: &AdminService, provider: &Provider) -> bool {
+    let Some(vendor_id) = provider
+        .vendor
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return false;
+    };
+    let Ok(descriptor) = admin.gw.vendor_plugins.descriptor(vendor_id) else {
+        return false;
+    };
+    let channel_id = provider
+        .channel
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("default");
+    descriptor.channels.iter().any(|channel| {
+        channel.id == channel_id
+            && channel
+                .capabilities
+                .contains(&stravia_vendor_sdk::Capability::Allowance)
+    })
+}
+
+async fn allowance_target(
+    admin: &AdminService,
+    provider: &Provider,
+    snapshot: Option<ProviderAllowanceSnapshot>,
+    refreshing: bool,
+) -> anyhow::Result<ProviderAllowanceTarget> {
+    let suspension = admin
+        .get_provider_allowance_suspension(&provider.id)
+        .await?;
+    Ok(ProviderAllowanceTarget {
+        guard_supported: true,
+        suspension,
+        provider_id: provider.id.clone(),
+        provider_name: provider.name.clone(),
+        catalog_provider_id: provider_type_id(provider),
+        channel: provider.channel.clone().unwrap_or_else(|| "default".into()),
+        snapshot,
+        refreshing,
+    })
+}
+
+async fn list_provider_allowances(
+    admin: &AdminService,
+    force: bool,
+) -> anyhow::Result<Vec<ProviderAllowanceSnapshot>> {
+    let providers = eligible_allowance_providers(admin).await?;
+    let results = stream::iter(providers.into_iter().map(|provider| {
+        let admin = admin.clone();
+        async move {
+            let provider_for_error = provider.clone();
+            match fetch_provider_allowance(&admin, provider, force).await {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    tracing::error!(
+                        provider_id = %provider_for_error.id,
+                        error = %error,
+                        "failed to revalidate provider allowance state"
+                    );
+                    let mut snapshot = error_snapshot(
+                        &provider_for_error,
+                        safe_error(error_category(&error)),
+                    );
+                    if let Err(error) = super::suspension::decorate(&admin, &mut snapshot).await {
+                        tracing::warn!(provider_id = %provider_for_error.id, error = ?error, "provider allowance suspension decoration failed");
+                    }
+                    Some(snapshot)
+                }
+            }
+        }
+    }))
+    .buffered(MAX_PARALLEL_REFRESHES)
+    .collect::<Vec<_>>()
+    .await;
+    Ok(results.into_iter().flatten().collect())
+}
+
+async fn fetch_provider_allowance(
+    admin: &AdminService,
+    provider: Provider,
+    force: bool,
+) -> anyhow::Result<Option<ProviderAllowanceSnapshot>> {
+    // Background tasks may hold a provider captured before its credential was
+    // rejected. Always consult persisted health before cache or inflight reuse.
+    let Some(provider) = admin.gw.storage.providers().get(&provider.id).await? else {
+        return Ok(None);
+    };
+    if !eligible_allowance_provider(admin, &provider) {
+        return Ok(None);
+    }
+    let identity = provider_identity(admin, &provider).await?;
+    if !provider.is_enabled {
+        let mut snapshot = admin
+            .gw
+            .provider_allowance_state
+            .cached(&identity)
+            .await
+            .map(|entry| {
+                let mut snapshot = entry.snapshot.clone();
+                snapshot.status = ProviderAllowanceStatus::Stale;
+                snapshot
+            })
+            .unwrap_or_else(|| {
+                error_snapshot(
+                    &provider,
+                    ProviderAllowanceError {
+                        category: ProviderAllowanceErrorCategory::UpstreamUnavailable,
+                        message: "Provider disabled; allowance fetching is paused.".into(),
+                    },
+                )
+            });
+        super::suspension::decorate(admin, &mut snapshot).await?;
+        return Ok(Some(snapshot));
+    }
+    if provider.credential_invalid() {
+        return Ok(Some(
+            invalid_credential_snapshot(admin, &provider, &identity).await,
+        ));
+    }
+    let state = &admin.gw.provider_allowance_state;
+    let inflight_key = format!("{}:{identity}", provider.id);
+    let pending = state
+        .inner
+        .inflight
+        .lock()
+        .await
+        .get(&inflight_key)
+        .map(|entry| entry.fetch.clone());
+    let shared_fetch = if let Some(fetch) = pending {
+        fetch
+    } else {
+        let previous = state.cached(&identity).await;
+        if !force
+            && let Some(entry) = previous.as_ref()
+            && state.is_fresh(entry)
+        {
+            let mut snapshot = entry.snapshot.clone();
+            super::suspension::decorate(admin, &mut snapshot).await?;
+            return Ok(Some(snapshot));
+        }
+        register_allowance_fetch(admin, &provider, identity, previous, false).await
+    };
+
+    let result = shared_fetch
+        .await
+        .map_err(|error| anyhow::anyhow!("provider allowance revalidation failed: {error:#}"));
+    if let Some(current) = admin.gw.storage.providers().get(&provider.id).await?
+        && eligible_allowance_provider(admin, &current)
+        && current.credential_invalid()
+    {
+        let identity = provider_identity(admin, &current).await?;
+        return Ok(Some(
+            invalid_credential_snapshot(admin, &current, &identity).await,
+        ));
+    }
+    match result {
+        Ok(Some(mut snapshot)) => {
+            super::suspension::decorate(admin, &mut snapshot).await?;
+            Ok(Some(snapshot))
+        }
+        other => other,
+    }
+}
+
+async fn register_allowance_fetch(
+    admin: &AdminService,
+    provider: &Provider,
+    identity: String,
+    previous: Option<Arc<CacheEntry>>,
+    needs_guard_evidence: bool,
+) -> SharedFetch {
+    let inflight_key = format!("{}:{identity}", provider.id);
+    {
+        let mut inflight = admin
+            .gw
+            .provider_allowance_state
+            .inner
+            .inflight
+            .lock()
+            .await;
+        if let Some(entry) = inflight.get(&inflight_key)
+            && (!needs_guard_evidence || entry.accepts_guard_changes)
+        {
+            entry.fetch.clone()
+        } else {
+            // The older read already observed guard keys. Queue a new forced
+            // read behind its publication so its cache tail cannot overwrite
+            // the evidence produced for this save; the caller never waits here.
+            let publication_barrier = inflight.get(&inflight_key).map(|entry| entry.fetch.clone());
+            let fetch_identity = Arc::new(());
+            let identity_for_cleanup = fetch_identity.clone();
+            let admin = admin.gw.background_clone().admin();
+            let state = admin.gw.provider_allowance_state.clone();
+            let identity_for_future = identity.clone();
+            let provider_id = provider.id.clone();
+            let inflight_key_for_future = inflight_key.clone();
+            let fetch = async move {
+                if let Some(barrier) = publication_barrier {
+                    let _ = barrier.await;
+                }
+                let operation_lock = state.operation_lock(&provider_id).await;
+                let _operation_guard = operation_lock.lock().await;
+                let result: anyhow::Result<Option<ProviderAllowanceSnapshot>> = async {
+                    let Some(current) = admin.gw.storage.providers().get(&provider_id).await?
+                    else {
+                        return Ok(None);
+                    };
+                    if eligible_allowance_provider(&admin, &current) && current.credential_invalid()
+                    {
+                        let identity = provider_identity(&admin, &current).await?;
+                        return Ok(Some(
+                            invalid_credential_snapshot(&admin, &current, &identity).await,
+                        ));
+                    }
+                    if !current.is_enabled
+                        || !eligible_allowance_provider(&admin, &current)
+                        || provider_identity(&admin, &current).await? != identity_for_future
+                    {
+                        return Ok(None);
+                    }
+
+                    // Refresh may change OAuth secrets, but never the provider
+                    // configuration or the admitted plugin descriptor.
+                    let configuration_fingerprint =
+                        provider_configuration_digest(&admin, &current)?.finalize();
+                    let context = VendorCallContext::new(
+                        stravia_runtime_contract::CancellationToken::new(),
+                        stravia_runtime_contract::Deadline::fixed(Instant::now() + REQUEST_TIMEOUT),
+                    );
+                    let prepared = admin
+                        .gw
+                        .prepare_vendor_execution(
+                            &provider_id,
+                            None,
+                            stravia_vendor_sdk::Operation::Allowance,
+                            &context,
+                        )
+                        .await;
+                    let execution = match prepared {
+                        Ok(prepared) => {
+                            let Some(latest) =
+                                admin.gw.storage.providers().get(&provider_id).await?
+                            else {
+                                return Ok(None);
+                            };
+                            if latest.credential_invalid() {
+                                let identity = provider_identity(&admin, &latest).await?;
+                                return Ok(Some(
+                                    invalid_credential_snapshot(&admin, &latest, &identity).await,
+                                ));
+                            }
+                            admin
+                                .gw
+                                .execute_prepared_vendor(
+                                    prepared,
+                                    VendorRequest::Allowance(
+                                        stravia_vendor_sdk::AllowanceRequest::default(),
+                                    ),
+                                    &context,
+                                )
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    };
+
+                    let completed_at = chrono::Utc::now().timestamp_micros();
+                    let (mut snapshot, publication, evidence_version, oauth_connection_id) =
+                        match execution {
+                            Ok(execution) => {
+                                let version = execution.credential_version.ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "persisted allowance execution has no credential version"
+                                    )
+                                })?;
+                                let response = match execution.output {
+                                    stravia_vendor_sdk::OperationOutput::Allowance(response) => {
+                                        response
+                                    }
+                                    _ => anyhow::bail!("vendor returned a non-allowance result"),
+                                };
+                                let mapped = map_allowance_response(&current, response)
+                                    .unwrap_or_else(|error| {
+                                        tracing::warn!(
+                                            provider_id = %provider_id,
+                                            error = %error,
+                                            "vendor allowance result was invalid"
+                                        );
+                                        stale_or_error_snapshot(
+                                            &current,
+                                            previous.as_ref().map(|entry| &entry.snapshot),
+                                            safe_error(
+                                                ProviderAllowanceErrorCategory::InvalidResponse,
+                                            ),
+                                        )
+                                    });
+                                (
+                                    mapped,
+                                    Some(execution.publication),
+                                    Some(version),
+                                    execution.oauth_connection_id,
+                                )
+                            }
+                            Err(error) => {
+                                if matches!(
+                                    error.downcast_ref::<stravia_vendor_runtime::RuntimeError>(),
+                                    Some(stravia_vendor_runtime::RuntimeError::Cancelled)
+                                ) || error.to_string().contains("vendor operation was cancelled")
+                                {
+                                    return Err(error);
+                                }
+                                (
+                                    stale_or_error_snapshot(
+                                        &current,
+                                        previous.as_ref().map(|entry| &entry.snapshot),
+                                        safe_error(error_category(&error)),
+                                    ),
+                                    None,
+                                    None,
+                                    None,
+                                )
+                            }
+                        };
+
+                    let Some(latest) = admin.gw.storage.providers().get(&provider_id).await? else {
+                        return Ok(None);
+                    };
+                    if eligible_allowance_provider(&admin, &latest) && latest.credential_invalid() {
+                        let identity = provider_identity(&admin, &latest).await?;
+                        return Ok(Some(
+                            invalid_credential_snapshot(&admin, &latest, &identity).await,
+                        ));
+                    }
+                    if !latest.is_enabled || !eligible_allowance_provider(&admin, &latest) {
+                        return Ok(None);
+                    }
+                    let publication_identity = if let Some(version) = evidence_version {
+                        let Some(identity) = successful_execution_identity(
+                            &admin,
+                            &latest,
+                            configuration_fingerprint.as_slice(),
+                            version,
+                            oauth_connection_id.as_deref(),
+                        )
+                        .await?
+                        else {
+                            return Ok(None);
+                        };
+                        identity
+                    } else {
+                        let identity = provider_identity(&admin, &latest).await?;
+                        if identity != identity_for_future {
+                            return Ok(None);
+                        }
+                        identity
+                    };
+
+                    // Successful guest results remain fenced until the final
+                    // sample, forecast and cache publication has completed.
+                    let _publication_guard = match publication {
+                        Some(publication) => Some(publication.write_fence().await?),
+                        None => None,
+                    };
+                    let Some(latest) = admin.gw.storage.providers().get(&provider_id).await? else {
+                        return Ok(None);
+                    };
+                    if latest.credential_invalid() {
+                        return Ok(None);
+                    }
+
+                    if !latest.is_enabled || !eligible_allowance_provider(&admin, &latest) {
+                        return Ok(None);
+                    }
+                    let fenced_identity = if let Some(version) = evidence_version {
+                        successful_execution_identity(
+                            &admin,
+                            &latest,
+                            configuration_fingerprint.as_slice(),
+                            version,
+                            oauth_connection_id.as_deref(),
+                        )
+                        .await?
+                    } else {
+                        Some(provider_identity(&admin, &latest).await?)
+                    };
+                    if fenced_identity.as_deref() != Some(publication_identity.as_str()) {
+                        return Ok(None);
+                    }
+                    if snapshot.status == ProviderAllowanceStatus::Fresh {
+                        if let Some(version) = evidence_version {
+                            // Close admission before submit reads persisted keys.
+                            // A later save must receive its own evidence, while
+                            // ordinary GETs can still join this publication.
+                            let mut inflight = state.inner.inflight.lock().await;
+                            if let Some(entry) = inflight.get_mut(&inflight_key_for_future)
+                                && Arc::ptr_eq(&entry.identity, &identity_for_cleanup)
+                            {
+                                entry.accepts_guard_changes = false;
+                            }
+                            drop(inflight);
+                            super::suspension::submit(&admin, &snapshot, version, completed_at)
+                                .await;
+                            state.notify_changed();
+                        }
+                        if let Err(error) = admin
+                            .gw
+                            .allowance_samples
+                            .record_snapshot_at(&snapshot, chrono::Utc::now().timestamp_millis())
+                            .await
+                        {
+                            tracing::warn!(
+                                provider_id = %provider_id,
+                                error = ?error,
+                                "provider allowance sample write failed"
+                            );
+                        }
+                        if let Err(error) = apply_forecasts(
+                            &mut snapshot,
+                            &admin.gw.allowance_samples,
+                            chrono::Utc::now().timestamp_millis(),
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                provider_id = %provider_id,
+                                error = ?error,
+                                "provider allowance forecast load failed"
+                            );
+                        }
+                    }
+
+                    snapshot = state.cache_snapshot(&publication_identity, snapshot).await;
+                    Ok(Some(snapshot))
+                }
+                .await;
+                let mut inflight = state.inner.inflight.lock().await;
+                if inflight
+                    .get(&inflight_key_for_future)
+                    .is_some_and(|entry| Arc::ptr_eq(&entry.identity, &identity_for_cleanup))
+                {
+                    inflight.remove(&inflight_key_for_future);
+                }
+                result.map_err(Arc::new)
+            }
+            .boxed()
+            .shared();
+            inflight.insert(
+                inflight_key.clone(),
+                InflightAllowanceFetch {
+                    fetch: fetch.clone(),
+                    identity: fetch_identity,
+                    accepts_guard_changes: true,
+                },
+            );
+            fetch
+        }
+    }
+}
+
+fn spawn_registered_allowance_fetch(admin: &AdminService, provider_id: &str, fetch: SharedFetch) {
+    let provider_id = provider_id.to_owned();
+    admin.gw.lifecycle.spawn(async move {
+        if let Err(error) = fetch.await {
+            tracing::warn!(
+                provider_id = %provider_id,
+                error = %error,
+                "background provider allowance fetch failed"
+            );
+        }
+    });
+}
+
+async fn invalid_credential_snapshot(
+    admin: &AdminService,
+    provider: &Provider,
+    identity: &str,
+) -> ProviderAllowanceSnapshot {
+    let state = &admin.gw.provider_allowance_state;
+    let previous = state.cached(identity).await;
+    let mut snapshot = stale_or_error_snapshot(
+        provider,
+        previous.as_ref().map(|entry| &entry.snapshot),
+        ProviderAllowanceError {
+            category: ProviderAllowanceErrorCategory::Authentication,
+            message:
+                "Credential invalid; allowance fetching is paused until the credential is updated."
+                    .into(),
+        },
+    );
+    snapshot = state.cache_snapshot(identity, snapshot).await;
+    if let Err(error) = super::suspension::decorate(admin, &mut snapshot).await {
+        tracing::warn!(provider_id = %provider.id, error = ?error, "provider allowance suspension decoration failed");
+    }
+    snapshot
+}
+
+fn provider_configuration_digest(
+    admin: &AdminService,
+    provider: &Provider,
+) -> anyhow::Result<Sha256> {
+    let mut digest = Sha256::new();
+    for value in [
+        provider.id.as_str(),
+        provider.name.as_str(),
+        provider.vendor.as_deref().unwrap_or_default(),
+        provider.preset_key.as_deref().unwrap_or_default(),
+        provider.channel.as_deref().unwrap_or("default"),
+        provider.base_url.as_str(),
+        provider.protocol.as_str(),
+        provider.api_key.as_str(),
+        provider.adapter_credentials.as_str(),
+        provider.vendor_options.as_str(),
+        provider.auth_mode.as_str(),
+        provider.proxy_mode.as_str(),
+        provider.updated_at.as_str(),
+    ] {
+        digest.update(value.as_bytes());
+        digest.update([0]);
+    }
+    if let Some(vendor_id) = provider.vendor.as_deref()
+        && let Ok(descriptor) = admin.gw.vendor_plugins.descriptor(vendor_id)
+    {
+        digest.update(serde_json::to_vec(&descriptor)?);
+        digest.update([0]);
+    }
+    Ok(digest)
+}
+
+fn provider_identity_with_oauth(
+    mut digest: Sha256,
+    credential: Option<&OAuthCredential>,
+) -> String {
+    if let Some(credential) = credential {
+        for value in [
+            credential.connection_id.as_str(),
+            credential.access_token.as_str(),
+            credential.refresh_token.as_deref().unwrap_or_default(),
+            credential.expires_at.as_deref().unwrap_or_default(),
+            credential.resource_url.as_deref().unwrap_or_default(),
+            credential.subject_id.as_deref().unwrap_or_default(),
+            credential.meta.as_str(),
+        ] {
+            digest.update(value.as_bytes());
+            digest.update([0]);
+        }
+    }
+    URL_SAFE_NO_PAD.encode(digest.finalize())
+}
+
+async fn provider_identity(admin: &AdminService, provider: &Provider) -> anyhow::Result<String> {
+    let digest = provider_configuration_digest(admin, provider)?;
+    let credential = if provider.auth_mode.trim() == "oauth" {
+        admin
+            .gw
+            .storage
+            .oauth_credentials()
+            .get(&provider.id)
+            .await?
+    } else {
+        None
+    };
+    Ok(provider_identity_with_oauth(digest, credential.as_ref()))
+}
+
+/// Accept refreshed credentials only when the successful attempt still owns
+/// this exact connection and generation. Identity and version use the same
+/// OAuth row read, including across delete/reinsert where versions can repeat.
+async fn successful_execution_identity(
+    admin: &AdminService,
+    provider: &Provider,
+    configuration_fingerprint: &[u8],
+    version: ProviderCredentialVersion,
+    oauth_connection_id: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    let digest = provider_configuration_digest(admin, provider)?;
+    if digest.clone().finalize().as_slice() != configuration_fingerprint
+        || provider.revision != version.provider_revision
+    {
+        return Ok(None);
+    }
+    let credential = admin
+        .gw
+        .storage
+        .oauth_credentials()
+        .get(&provider.id)
+        .await?;
+    if credential
+        .as_ref()
+        .map(|credential| credential.status_version)
+        != version.oauth_status_version
+        || credential
+            .as_ref()
+            .filter(|_| provider.auth_mode.trim() == "oauth")
+            .map(|credential| credential.connection_id.as_str())
+            != oauth_connection_id
+    {
+        return Ok(None);
+    }
+    Ok(Some(provider_identity_with_oauth(
+        digest,
+        credential
+            .as_ref()
+            .filter(|_| provider.auth_mode.trim() == "oauth"),
+    )))
+}
+
+fn map_allowance_response(
+    provider: &Provider,
+    response: stravia_vendor_sdk::AllowanceResponse,
+) -> anyhow::Result<ProviderAllowanceSnapshot> {
+    let allowances = response
+        .allowances
+        .into_iter()
+        .map(map_allowance)
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let models = response
+        .models
+        .into_iter()
+        .map(|model| {
+            let model_id = model.model.trim();
+            anyhow::ensure!(
+                !model_id.is_empty(),
+                "model allowance has an empty model id"
+            );
+            Ok(ModelAllowance {
+                model: model_id.to_owned(),
+                allowances: model
+                    .allowances
+                    .into_iter()
+                    .map(map_allowance)
+                    .collect::<anyhow::Result<Vec<_>>>()?,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    anyhow::ensure!(
+        !allowances.is_empty() || models.iter().any(|model| !model.allowances.is_empty()),
+        "allowance result is empty"
+    );
+    let billing = response.billing.map(map_billing).transpose()?;
+    let resets = response
+        .resets
+        .map(|resets| super::ProviderAllowanceResets {
+            remaining: resets.remaining,
+            grants: resets
+                .grants
+                .into_iter()
+                .map(|grant| super::ProviderAllowanceResetGrant {
+                    id: grant.id,
+                    label: grant.label,
+                    remaining: grant.remaining,
+                    expires_at: grant.expires_at_unix_ms,
+                    usable: grant.usable,
+                    unavailable_reason: grant.unavailable_reason.map(|reason| {
+                        use super::ProviderAllowanceResetUnavailableReason as D;
+                        use stravia_vendor_sdk::AllowanceResetUnavailableReason as S;
+                        match reason {
+                            S::Expired => D::Expired,
+                            S::NotStarted => D::NotStarted,
+                            S::Paused => D::Paused,
+                            S::NotLimited => D::NotLimited,
+                            S::Cooldown => D::Cooldown,
+                            S::Ineligible => D::Ineligible,
+                            S::Exhausted => D::Exhausted,
+                            S::Unavailable => D::Unavailable,
+                        }
+                    }),
+                })
+                .collect(),
+        });
+    Ok(ProviderAllowanceSnapshot {
+        guard_supported: true,
+        missing_guarded_keys: Vec::new(),
+        suspension: None,
+        provider_id: provider.id.clone(),
+        provider_name: provider.name.clone(),
+        catalog_provider_id: provider_type_id(provider),
+        channel: provider.channel.clone().unwrap_or_else(|| "default".into()),
+        plan_label: trimmed_label(response.plan_label),
+        account_label: trimmed_label(response.account_label),
+        billing,
+        resets,
+        status: ProviderAllowanceStatus::Fresh,
+        allowances,
+        models,
+        fetched_at: Some(chrono::Utc::now().to_rfc3339()),
+        error: None,
+    })
+}
+
+/// 计费建议与 Provider 成本方式同规则：按量不带周期与价格，价格必须带周期，
+/// 金额为正的十进制数，币种为 ISO 4217 字母代码。插件违约时整条额度结果无效，
+/// 不静默丢弃，避免把错误价格当作“未知”。
+fn map_billing(
+    billing: stravia_vendor_sdk::AllowanceBilling,
+) -> anyhow::Result<ProviderAllowanceBilling> {
+    use stravia_vendor_sdk::{AllowanceBillingKind, AllowanceBillingPeriod};
+    let kind = match billing.kind {
+        AllowanceBillingKind::Usage => {
+            anyhow::ensure!(
+                billing.period.is_none() && billing.price.is_none(),
+                "usage billing cannot carry a period or price"
+            );
+            ProviderAllowanceBillingKind::Usage
+        }
+        AllowanceBillingKind::Subscription => ProviderAllowanceBillingKind::Subscription,
+    };
+    anyhow::ensure!(
+        billing.price.is_none() || billing.period.is_some(),
+        "billing price requires a period"
+    );
+    let period = billing.period.map(|period| match period {
+        AllowanceBillingPeriod::Month => ProviderAllowanceBillingPeriod::Month,
+        AllowanceBillingPeriod::Year => ProviderAllowanceBillingPeriod::Year,
+    });
+    let price = billing
+        .price
+        .map(|price| {
+            let amount = price
+                .amount
+                .trim()
+                .parse::<rust_decimal::Decimal>()
+                .map_err(|_| anyhow::anyhow!("billing price is not a decimal"))?;
+            anyhow::ensure!(
+                amount > rust_decimal::Decimal::ZERO,
+                "billing price must be positive"
+            );
+            let currency = price.currency.trim().to_ascii_uppercase();
+            anyhow::ensure!(
+                currency.len() == 3 && currency.bytes().all(|byte| byte.is_ascii_uppercase()),
+                "billing currency must be an ISO 4217 code"
+            );
+            Ok(ProviderAllowanceBillingPrice {
+                amount: amount.normalize().to_string(),
+                currency,
+            })
+        })
+        .transpose()?;
+    Ok(ProviderAllowanceBilling {
+        kind,
+        period,
+        price,
+    })
+}
+
+fn trimmed_label(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// 额度页以它归类“供应商类型”：优先目录 preset；没有目录条目的 Vendor（如
+/// Antigravity）退回 vendor id，避免列表出现空前缀的 ` / oauth`。
+fn provider_type_id(provider: &Provider) -> String {
+    [provider.preset_key.as_deref(), provider.vendor.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn map_allowance(item: stravia_vendor_sdk::AllowanceItem) -> anyhow::Result<Allowance> {
+    let key = item.key.trim();
+    let label = item.label.trim();
+    anyhow::ensure!(!key.is_empty(), "allowance key is empty");
+    anyhow::ensure!(!label.is_empty(), "allowance label is empty");
+    let kind = match item.kind.as_str() {
+        "quota_window" => AllowanceKind::QuotaWindow,
+        "request_allowance" => AllowanceKind::RequestAllowance,
+        "balance" => AllowanceKind::Balance,
+        other => anyhow::bail!("unsupported allowance kind `{other}`"),
+    };
+    let used = item.used.map(map_amount).transpose()?;
+    let remaining = item.remaining.map(map_amount).transpose()?;
+    let limit = item.limit.map(map_amount).transpose()?;
+    ensure_compatible_amounts([used.as_ref(), remaining.as_ref(), limit.as_ref()])?;
+    let used_percent = item
+        .used_percent
+        .map(|value| parse_decimal(&value, "used percent"))
+        .transpose()?;
+    let derive_condition = item.condition.is_none();
+    let condition = match item.condition.as_deref() {
+        None | Some("unknown") => None,
+        Some("normal") => Some(AllowanceCondition::Normal),
+        Some("tight") => Some(AllowanceCondition::Tight),
+        Some("exhausted") => Some(AllowanceCondition::Exhausted),
+        Some(other) => anyhow::bail!("unsupported allowance condition `{other}`"),
+    };
+    let mut allowance = Allowance {
+        guarded: false,
+        key: key.to_owned(),
+        label: label.to_owned(),
+        kind,
+        used,
+        remaining,
+        limit,
+        used_percent,
+        window_seconds: item.window_seconds,
+        // Keep placeholder dates out of both the UI and reset-window forecast filtering.
+        reset_at: item
+            .resets_at_unix_ms
+            .filter(|millis| *millis > 0 && *millis < NO_RESET_SENTINEL_MILLIS),
+        condition,
+        forecast: ExhaustionForecast::default(),
+    };
+    if derive_condition {
+        allowance.condition = allowance_condition(&allowance);
+    }
+    Ok(allowance)
+}
+
+fn map_amount(amount: stravia_vendor_sdk::AllowanceAmount) -> anyhow::Result<AllowanceAmount> {
+    let unit = amount.unit.trim();
+    anyhow::ensure!(!unit.is_empty(), "allowance amount unit is empty");
+    let currency = amount
+        .currency
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    Ok(AllowanceAmount {
+        value: parse_decimal(&amount.value, "allowance amount")?,
+        unit: unit.to_owned(),
+        currency,
+    })
+}
+
+fn parse_decimal(value: &str, label: &str) -> anyhow::Result<f64> {
+    let parsed = value
+        .parse::<f64>()
+        .map_err(|_| anyhow::anyhow!("{label} is not a decimal"))?;
+    anyhow::ensure!(parsed.is_finite(), "{label} must be finite");
+    Ok(parsed)
+}
+
+fn ensure_compatible_amounts(amounts: [Option<&AllowanceAmount>; 3]) -> anyhow::Result<()> {
+    let mut identity: Option<(&str, Option<&str>)> = None;
+    for amount in amounts.into_iter().flatten() {
+        let current = (amount.unit.as_str(), amount.currency.as_deref());
+        if let Some(identity) = identity {
+            anyhow::ensure!(
+                identity == current,
+                "allowance amounts use incompatible units"
+            );
+        } else {
+            identity = Some(current);
+        }
+    }
+    Ok(())
+}
+
+fn error_category(error: &anyhow::Error) -> ProviderAllowanceErrorCategory {
+    match error.downcast_ref::<stravia_vendor_runtime::RuntimeError>() {
+        Some(stravia_vendor_runtime::RuntimeError::Plugin {
+            kind: stravia_vendor_sdk::ErrorKind::Auth,
+            ..
+        }) => ProviderAllowanceErrorCategory::Authentication,
+        Some(stravia_vendor_runtime::RuntimeError::Plugin {
+            upstream_status: Some(429),
+            ..
+        }) => ProviderAllowanceErrorCategory::RateLimited,
+        Some(stravia_vendor_runtime::RuntimeError::DeadlineExceeded) => {
+            ProviderAllowanceErrorCategory::Timeout
+        }
+        Some(stravia_vendor_runtime::RuntimeError::Plugin {
+            kind:
+                stravia_vendor_sdk::ErrorKind::Invalid | stravia_vendor_sdk::ErrorKind::Unsupported,
+            ..
+        })
+        | Some(stravia_vendor_runtime::RuntimeError::InvalidOutput) => {
+            ProviderAllowanceErrorCategory::InvalidResponse
+        }
+        _ => ProviderAllowanceErrorCategory::UpstreamUnavailable,
+    }
+}
+
+fn allowance_condition(allowance: &Allowance) -> Option<AllowanceCondition> {
+    if allowance
+        .used_percent
+        .is_some_and(|used| used.is_finite() && used >= 100.0)
+        || allowance
+            .remaining
+            .as_ref()
+            .is_some_and(|remaining| remaining.value.is_finite() && remaining.value <= 0.0)
+    {
+        return Some(AllowanceCondition::Exhausted);
+    }
+    let remaining_percent = allowance
+        .used_percent
+        .filter(|used| used.is_finite())
+        .map(|used| 100.0 - used)
+        .or_else(|| {
+            allowance
+                .remaining
+                .as_ref()
+                .zip(allowance.limit.as_ref())
+                .filter(|(remaining, limit)| {
+                    remaining.value.is_finite() && limit.value.is_finite() && limit.value > 0.0
+                })
+                .map(|(remaining, limit)| remaining.value / limit.value * 100.0)
+        })?;
+    Some(if remaining_percent < 20.0 {
+        AllowanceCondition::Tight
+    } else {
+        AllowanceCondition::Normal
+    })
+}
+
+async fn apply_forecasts(
+    snapshot: &mut ProviderAllowanceSnapshot,
+    store: &AllowanceSampleStore,
+    now: i64,
+) -> anyhow::Result<()> {
+    for allowance in &mut snapshot.allowances {
+        let since = allowance
+            .reset_at
+            .zip(allowance.window_seconds)
+            .map(|(reset_at, window_seconds)| {
+                reset_at.saturating_sub(
+                    i64::try_from(window_seconds)
+                        .unwrap_or(i64::MAX)
+                        .saturating_mul(1000),
+                )
+            })
+            .unwrap_or_else(|| now.saturating_sub(SAMPLE_RETENTION_MILLIS));
+        let samples = store
+            .list_for_item(&snapshot.provider_id, &allowance.key, since)
+            .await?;
+        allowance.forecast = forecast_allowance(allowance, &samples);
+    }
+    Ok(())
+}
+
+fn forecast_allowance(allowance: &Allowance, samples: &[AllowanceSample]) -> ExhaustionForecast {
+    if let Some(reset_at) = allowance.reset_at {
+        let Some(window_seconds) = allowance.window_seconds else {
+            return ExhaustionForecast::default();
+        };
+        let window_start = reset_at.saturating_sub(
+            i64::try_from(window_seconds)
+                .unwrap_or(i64::MAX)
+                .saturating_mul(1000),
+        );
+        let points = samples
+            .iter()
+            .filter(|sample| sample.sampled_at >= window_start)
+            .filter_map(|sample| {
+                sample_remaining_percent(sample).map(|remaining| (sample.sampled_at, remaining))
+            })
+            .collect::<Vec<_>>();
+        let Some(line) = LinearTrend::from_points(&points) else {
+            return ExhaustionForecast::default();
+        };
+        let projected = line.value_at(reset_at);
+        if line.slope < 0.0 && projected <= 0.0 {
+            return ExhaustionForecast {
+                status: ExhaustionForecastStatus::WillExhaust,
+                projected_remaining_percent: Some(0.0),
+                exhausts_at: line.zero_at().map(|value| value.round() as i64),
+            };
+        }
+        return ExhaustionForecast {
+            status: ExhaustionForecastStatus::NoRisk,
+            projected_remaining_percent: Some(projected.clamp(0.0, 100.0)),
+            exhausts_at: None,
+        };
+    }
+
+    let Some(current_amount) = allowance.remaining.as_ref() else {
+        return ExhaustionForecast::default();
+    };
+    let points = samples
+        .iter()
+        .filter(|sample| {
+            sample.amount_unit.as_deref() == Some(current_amount.unit.as_str())
+                && sample.currency.as_deref() == current_amount.currency.as_deref()
+        })
+        .filter_map(|sample| {
+            sample
+                .remaining_value
+                .filter(|value| value.is_finite())
+                .map(|remaining| (sample.sampled_at, remaining))
+        })
+        .collect::<Vec<_>>();
+    let Some(line) = LinearTrend::from_points(&points) else {
+        return ExhaustionForecast::default();
+    };
+    if current_amount.value.is_finite() && current_amount.value <= 0.0 {
+        return ExhaustionForecast {
+            status: ExhaustionForecastStatus::WillExhaust,
+            projected_remaining_percent: None,
+            exhausts_at: line
+                .zero_at()
+                .map(|value| value.round() as i64)
+                .or_else(|| {
+                    points
+                        .iter()
+                        .filter_map(|(sampled_at, remaining)| {
+                            (*remaining <= 0.0).then_some(*sampled_at)
+                        })
+                        .min()
+                }),
+        };
+    }
+    if line.slope < 0.0
+        && let Some(exhausts_at) = line.zero_at().map(|value| value.round() as i64)
+    {
+        return ExhaustionForecast {
+            status: ExhaustionForecastStatus::WillExhaust,
+            projected_remaining_percent: None,
+            exhausts_at: Some(exhausts_at),
+        };
+    }
+    ExhaustionForecast {
+        status: ExhaustionForecastStatus::NoRisk,
+        projected_remaining_percent: None,
+        exhausts_at: None,
+    }
+}
+
+fn sample_remaining_percent(sample: &AllowanceSample) -> Option<f64> {
+    sample
+        .used_percent
+        .filter(|value| value.is_finite())
+        .map(|used| 100.0 - used)
+        .or_else(|| {
+            sample
+                .remaining_value
+                .zip(sample.limit_value)
+                .filter(|(remaining, limit)| {
+                    remaining.is_finite() && limit.is_finite() && *limit > 0.0
+                })
+                .map(|(remaining, limit)| remaining / limit * 100.0)
+        })
+}
+
+struct LinearTrend {
+    origin: f64,
+    intercept: f64,
+    slope: f64,
+}
+
+impl LinearTrend {
+    fn from_points(points: &[(i64, f64)]) -> Option<Self> {
+        if points.len() < 2 {
+            return None;
+        }
+        let first = points.iter().map(|(time, _)| *time).min()?;
+        let last = points.iter().map(|(time, _)| *time).max()?;
+        if last.saturating_sub(first) < MIN_FORECAST_SPAN_MILLIS {
+            return None;
+        }
+        let origin = first as f64;
+        let count = points.len() as f64;
+        let mean_x = points
+            .iter()
+            .map(|(time, _)| *time as f64 - origin)
+            .sum::<f64>()
+            / count;
+        let mean_y = points.iter().map(|(_, value)| *value).sum::<f64>() / count;
+        let (numerator, denominator) =
+            points
+                .iter()
+                .fold((0.0, 0.0), |(numerator, denominator), (time, value)| {
+                    let centered_x = (*time as f64 - origin) - mean_x;
+                    (
+                        numerator + centered_x * (*value - mean_y),
+                        denominator + centered_x * centered_x,
+                    )
+                });
+        if denominator <= f64::EPSILON {
+            return None;
+        }
+        let slope = numerator / denominator;
+        Some(Self {
+            origin,
+            intercept: mean_y - slope * mean_x,
+            slope,
+        })
+    }
+
+    fn value_at(&self, timestamp: i64) -> f64 {
+        self.intercept + self.slope * (timestamp as f64 - self.origin)
+    }
+
+    fn zero_at(&self) -> Option<f64> {
+        (self.slope < 0.0).then_some(self.origin - self.intercept / self.slope)
+    }
+}
+
+fn safe_error(category: ProviderAllowanceErrorCategory) -> ProviderAllowanceError {
+    let message = match category {
+        ProviderAllowanceErrorCategory::Authentication => {
+            "Authentication failed. Reconnect this provider or update its credential."
+        }
+        ProviderAllowanceErrorCategory::RateLimited => {
+            "The allowance service is rate limited. Try again later."
+        }
+        ProviderAllowanceErrorCategory::Timeout => {
+            "The allowance service timed out. Try again later."
+        }
+        ProviderAllowanceErrorCategory::UpstreamUnavailable => {
+            "The allowance service is unavailable. Try again later."
+        }
+        ProviderAllowanceErrorCategory::InvalidResponse => {
+            "The allowance service returned an unsupported response."
+        }
+    };
+    ProviderAllowanceError {
+        category,
+        message: message.into(),
+    }
+}
+
+fn error_snapshot(provider: &Provider, error: ProviderAllowanceError) -> ProviderAllowanceSnapshot {
+    ProviderAllowanceSnapshot {
+        guard_supported: true,
+        missing_guarded_keys: Vec::new(),
+        suspension: None,
+        provider_id: provider.id.clone(),
+        provider_name: provider.name.clone(),
+        catalog_provider_id: provider_type_id(provider),
+        channel: provider.channel.clone().unwrap_or_else(|| "default".into()),
+        plan_label: None,
+        account_label: None,
+        billing: None,
+        resets: None,
+        status: ProviderAllowanceStatus::Error,
+        fetched_at: None,
+        allowances: Vec::new(),
+        models: Vec::new(),
+        error: Some(error),
+    }
+}
+
+fn stale_or_error_snapshot(
+    provider: &Provider,
+    previous: Option<&ProviderAllowanceSnapshot>,
+    error: ProviderAllowanceError,
+) -> ProviderAllowanceSnapshot {
+    let Some(previous) = previous.filter(|snapshot| snapshot.fetched_at.is_some()) else {
+        return error_snapshot(provider, error);
+    };
+    ProviderAllowanceSnapshot {
+        guard_supported: true,
+        missing_guarded_keys: Vec::new(),
+        suspension: None,
+        provider_id: provider.id.clone(),
+        provider_name: provider.name.clone(),
+        catalog_provider_id: provider_type_id(provider),
+        channel: provider.channel.clone().unwrap_or_else(|| "default".into()),
+        plan_label: previous.plan_label.clone(),
+        account_label: previous.account_label.clone(),
+        billing: previous.billing.clone(),
+        resets: previous.resets.clone(),
+        status: ProviderAllowanceStatus::Stale,
+        fetched_at: previous.fetched_at.clone(),
+        allowances: previous.allowances.clone(),
+        models: previous.models.clone(),
+        error: Some(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn provider_with(preset_key: Option<&str>, vendor: Option<&str>) -> Provider {
+        Provider {
+            id: "provider".into(),
+            name: "Provider".into(),
+            vendor: vendor.map(str::to_owned),
+            protocol: "openai-compatible".into(),
+            base_url: "http://localhost".into(),
+            preset_key: preset_key.map(str::to_owned),
+            channel: None,
+            models_source: None,
+            static_models: None,
+            api_key: String::new(),
+            adapter_credentials: "{}".into(),
+            vendor_options: "{}".into(),
+            auth_mode: "apikey".into(),
+            proxy_mode: "none".into(),
+            cost_basis: crate::pricing::CostBasis::Usage,
+            last_test_success: None,
+            last_test_at: None,
+            is_enabled: true,
+            credential_status: "ok".into(),
+            credential_invalid_at: None,
+            revision: 0,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn provider_type_prefers_preset_then_vendor_and_never_blank() {
+        let type_id = |preset, vendor| provider_type_id(&provider_with(preset, vendor));
+        assert_eq!(type_id(Some("openai"), Some("openai-codex")), "openai");
+        assert_eq!(type_id(None, Some("antigravity")), "antigravity");
+        assert_eq!(type_id(Some("  "), Some(" antigravity ")), "antigravity");
+        assert_eq!(type_id(None, None), "");
+    }
+
+    fn cached_snapshot(status: ProviderAllowanceStatus) -> ProviderAllowanceSnapshot {
+        ProviderAllowanceSnapshot {
+            provider_id: "provider".into(),
+            provider_name: "Provider".into(),
+            catalog_provider_id: "catalog".into(),
+            channel: "default".into(),
+            plan_label: None,
+            account_label: None,
+            billing: None,
+            resets: None,
+            status,
+            allowances: vec![map_allowance(sdk_item("USD")).expect("allowance")],
+            models: Vec::new(),
+            fetched_at: Some("2026-10-09T00:00:00Z".into()),
+            error: None,
+            guard_supported: true,
+            missing_guarded_keys: Vec::new(),
+            suspension: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_snapshots_are_shared_and_isolated_by_provider_identity() {
+        let state = ProviderAllowanceState::new(RuntimeCache::tinyufo(1024 * 1024));
+        let clone = state.clone();
+        let snapshot = cached_snapshot(ProviderAllowanceStatus::Fresh);
+        state
+            .cache_snapshot("old-identity-hash", snapshot.clone())
+            .await;
+
+        let cached = clone
+            .cached("old-identity-hash")
+            .await
+            .expect("shared snapshot");
+        assert_eq!(cached.snapshot, snapshot);
+        assert!(clone.is_fresh(&cached));
+        assert!(clone.cached("new-credential-identity-hash").await.is_none());
+        assert!(clone.cached("new-channel-identity-hash").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_refresh_does_not_extend_last_good_retention() {
+        let mut state = ProviderAllowanceState::new(RuntimeCache::tinyufo(1024 * 1024));
+        let mut stale = cached_snapshot(ProviderAllowanceStatus::Fresh);
+        state.cache_snapshot("identity-hash", stale.clone()).await;
+        Arc::get_mut(&mut state.inner)
+            .expect("sole state owner")
+            .started_at = Instant::now() - SNAPSHOT_RETENTION - Duration::from_secs(1);
+        stale.status = ProviderAllowanceStatus::Stale;
+        stale.error = Some(safe_error(
+            ProviderAllowanceErrorCategory::UpstreamUnavailable,
+        ));
+        state.cache_snapshot("identity-hash", stale).await;
+
+        assert!(state.cached("identity-hash").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn repeated_failures_retain_values_only_until_original_success_expires() {
+        let mut state = ProviderAllowanceState::new(RuntimeCache::tinyufo(1024 * 1024));
+        let fresh = cached_snapshot(ProviderAllowanceStatus::Fresh);
+        state.cache_snapshot("identity-hash", fresh.clone()).await;
+        Arc::get_mut(&mut state.inner)
+            .expect("sole state owner")
+            .started_at = Instant::now() - SNAPSHOT_RETENTION / 2;
+        let mut stale = fresh.clone();
+        stale.status = ProviderAllowanceStatus::Stale;
+        stale.error = Some(safe_error(
+            ProviderAllowanceErrorCategory::UpstreamUnavailable,
+        ));
+        let first_failure = state.cache_snapshot("identity-hash", stale).await;
+        assert_eq!(first_failure.allowances, fresh.allowances);
+        assert_eq!(first_failure.fetched_at, fresh.fetched_at);
+        assert!(state.cached("identity-hash").await.is_some());
+
+        Arc::get_mut(&mut state.inner)
+            .expect("sole state owner")
+            .started_at = Instant::now() - SNAPSHOT_RETENTION - Duration::from_secs(1);
+        assert!(state.cached("identity-hash").await.is_none());
+        let expired = state
+            .cache_snapshot("identity-hash", first_failure.clone())
+            .await;
+        assert_eq!(expired.status, ProviderAllowanceStatus::Error);
+        assert!(expired.allowances.is_empty());
+        assert!(expired.models.is_empty());
+        assert!(expired.fetched_at.is_none());
+        assert!(state.cached("identity-hash").await.is_none());
+
+        // The previous read already expired, and the cache entry is now gone.
+        // An in-flight failure holding that snapshot must not resurrect it.
+        let later_failure = state.cache_snapshot("identity-hash", first_failure).await;
+        assert_eq!(later_failure, expired);
+        assert!(state.cached("identity-hash").await.is_none());
+
+        state.cache_snapshot("identity-hash", fresh.clone()).await;
+        let recovered = state.cached("identity-hash").await.expect("new success");
+        assert_eq!(recovered.snapshot, fresh);
+        assert!(state.is_fresh(&recovered));
+    }
+
+    #[tokio::test]
+    async fn failed_refresh_keeps_last_good_values_but_is_not_fresh() {
+        let state = ProviderAllowanceState::new(RuntimeCache::tinyufo(1024 * 1024));
+        let fresh = cached_snapshot(ProviderAllowanceStatus::Fresh);
+        state.cache_snapshot("identity-hash", fresh.clone()).await;
+        let mut stale = fresh.clone();
+        stale.status = ProviderAllowanceStatus::Stale;
+        stale.error = Some(safe_error(
+            ProviderAllowanceErrorCategory::UpstreamUnavailable,
+        ));
+        state.cache_snapshot("identity-hash", stale.clone()).await;
+
+        let cached = state
+            .cached("identity-hash")
+            .await
+            .expect("stale snapshot retained");
+        assert_eq!(cached.snapshot, stale);
+        assert_eq!(cached.snapshot.allowances, fresh.allowances);
+        assert_eq!(cached.snapshot.fetched_at, fresh.fetched_at);
+        assert!(!state.is_fresh(&cached));
+        let encoded = serde_json::to_vec(cached.as_ref()).expect("cache wire value");
+        let decoded: CacheEntry = serde_json::from_slice(&encoded).expect("cache wire round trip");
+        assert_eq!(decoded.snapshot, stale);
+        assert!(!state.is_fresh(&decoded));
+    }
+
+    fn sdk_amount(value: &str, currency: Option<&str>) -> stravia_vendor_sdk::AllowanceAmount {
+        stravia_vendor_sdk::AllowanceAmount {
+            value: value.into(),
+            unit: "currency".into(),
+            currency: currency.map(str::to_owned),
+        }
+    }
+
+    fn sdk_item(currency: &str) -> stravia_vendor_sdk::AllowanceItem {
+        stravia_vendor_sdk::AllowanceItem {
+            key: format!("balance_{}", currency.to_ascii_lowercase()),
+            label: "Balance".into(),
+            kind: "balance".into(),
+            used: None,
+            remaining: Some(sdk_amount("12.25", Some(currency))),
+            limit: None,
+            used_percent: None,
+            window_seconds: None,
+            resets_at_unix_ms: None,
+            condition: Some("unknown".into()),
+        }
+    }
+
+    #[test]
+    fn sdk_allowances_keep_currency_and_unknown_state_distinct() {
+        let cny = map_allowance(sdk_item("CNY")).expect("CNY allowance");
+        let usd = map_allowance(sdk_item("USD")).expect("USD allowance");
+        assert_eq!(
+            cny.remaining
+                .as_ref()
+                .and_then(|amount| amount.currency.as_deref()),
+            Some("CNY")
+        );
+        assert_eq!(
+            usd.remaining
+                .as_ref()
+                .and_then(|amount| amount.currency.as_deref()),
+            Some("USD")
+        );
+        assert_eq!(cny.condition, None);
+        assert_eq!(usd.condition, None);
+    }
+
+    #[test]
+    fn reset_timestamps_keep_only_real_positive_dates() {
+        // Plugins have already normalized seconds/date strings to milliseconds at this seam.
+        let sentinel_seconds = 253_402_214_400_i64;
+        for raw in [
+            0,
+            -1,
+            sentinel_seconds * 1000,
+            253_402_214_400_000,
+            253_402_300_799_999,
+            i64::MAX,
+        ] {
+            let mut item = sdk_item("USD");
+            item.resets_at_unix_ms = Some(raw);
+            item.condition = Some("exhausted".into());
+            item.remaining = Some(sdk_amount("0", Some("USD")));
+            let allowance = map_allowance(item).expect("allowance");
+            assert_eq!(allowance.reset_at, None, "raw timestamp: {raw}");
+            assert_eq!(allowance.remaining.as_ref().expect("remaining").value, 0.0);
+            assert_eq!(allowance.condition, Some(AllowanceCondition::Exhausted));
+        }
+        for raw in [1, 1_790_000_000_000, 253_402_214_399_999] {
+            let mut item = sdk_item("USD");
+            item.resets_at_unix_ms = Some(raw);
+            assert_eq!(map_allowance(item).expect("allowance").reset_at, Some(raw));
+        }
+        assert_eq!(
+            map_allowance(sdk_item("USD")).expect("allowance").reset_at,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn sentinel_reset_uses_non_reset_forecast_and_records_no_reset_timeline() {
+        let first_at = 1_790_000_000_000;
+        let second_at = first_at + MIN_FORECAST_SPAN_MILLIS;
+        let mut item = sdk_item("USD");
+        item.resets_at_unix_ms = Some(253_402_214_400_000);
+        item.window_seconds = Some(24 * 60 * 60);
+        item.remaining = Some(sdk_amount("20", Some("USD")));
+        let mut snapshot = ProviderAllowanceSnapshot {
+            guard_supported: true,
+            missing_guarded_keys: Vec::new(),
+            suspension: None,
+            provider_id: "provider".into(),
+            provider_name: "Provider".into(),
+            catalog_provider_id: "vendor".into(),
+            channel: "default".into(),
+            plan_label: None,
+            account_label: None,
+            billing: None,
+            resets: None,
+            status: ProviderAllowanceStatus::Fresh,
+            allowances: vec![map_allowance(item).expect("allowance")],
+            models: Vec::new(),
+            fetched_at: None,
+            error: None,
+        };
+        let store = AllowanceSampleStore::memory();
+        store
+            .record_snapshot_at(&snapshot, first_at)
+            .await
+            .expect("first sample");
+        snapshot.allowances[0]
+            .remaining
+            .as_mut()
+            .expect("remaining")
+            .value = 10.0;
+        store
+            .record_snapshot_at(&snapshot, second_at)
+            .await
+            .expect("second sample");
+
+        let samples = store
+            .list_for_item("provider", "balance_usd", first_at)
+            .await
+            .expect("samples");
+        assert_eq!(samples.len(), 2);
+        assert!(samples.iter().all(|sample| sample.reset_at.is_none()));
+
+        apply_forecasts(&mut snapshot, &store, second_at)
+            .await
+            .expect("forecast");
+        let forecast = &snapshot.allowances[0].forecast;
+        assert_eq!(forecast.status, ExhaustionForecastStatus::WillExhaust);
+        assert_eq!(forecast.projected_remaining_percent, None);
+        assert_eq!(
+            forecast.exhausts_at,
+            Some(second_at + MIN_FORECAST_SPAN_MILLIS)
+        );
+    }
+
+    #[test]
+    fn one_allowance_cannot_merge_different_currencies() {
+        let mut item = sdk_item("USD");
+        item.used = Some(sdk_amount("1", Some("CNY")));
+        assert!(map_allowance(item).is_err());
+    }
+
+    fn sdk_billing(
+        kind: stravia_vendor_sdk::AllowanceBillingKind,
+        period: Option<stravia_vendor_sdk::AllowanceBillingPeriod>,
+        price: Option<(&str, &str)>,
+    ) -> stravia_vendor_sdk::AllowanceBilling {
+        stravia_vendor_sdk::AllowanceBilling {
+            kind,
+            period,
+            price: price.map(
+                |(amount, currency)| stravia_vendor_sdk::AllowanceBillingPrice {
+                    amount: amount.into(),
+                    currency: currency.into(),
+                },
+            ),
+        }
+    }
+
+    #[test]
+    fn subscription_billing_normalizes_amount_and_currency() {
+        use stravia_vendor_sdk::{AllowanceBillingKind, AllowanceBillingPeriod};
+        let billing = map_billing(sdk_billing(
+            AllowanceBillingKind::Subscription,
+            Some(AllowanceBillingPeriod::Month),
+            Some((" 100.00 ", "usd")),
+        ))
+        .expect("billing");
+        assert_eq!(billing.kind, ProviderAllowanceBillingKind::Subscription);
+        assert_eq!(billing.period, Some(ProviderAllowanceBillingPeriod::Month));
+        assert_eq!(
+            billing.price,
+            Some(ProviderAllowanceBillingPrice {
+                amount: "100".into(),
+                currency: "USD".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn subscription_billing_may_omit_the_price() {
+        use stravia_vendor_sdk::{AllowanceBillingKind, AllowanceBillingPeriod};
+        for period in [None, Some(AllowanceBillingPeriod::Year)] {
+            let billing = map_billing(sdk_billing(
+                AllowanceBillingKind::Subscription,
+                period,
+                None,
+            ))
+            .expect("billing");
+            assert!(billing.price.is_none());
+        }
+    }
+
+    #[test]
+    fn billing_violating_cost_plan_rules_is_rejected() {
+        use stravia_vendor_sdk::{AllowanceBillingKind, AllowanceBillingPeriod};
+        let month = Some(AllowanceBillingPeriod::Month);
+        for billing in [
+            // 按量不带周期或价格
+            sdk_billing(AllowanceBillingKind::Usage, month, None),
+            sdk_billing(AllowanceBillingKind::Usage, None, Some(("1", "USD"))),
+            // 价格必须带周期
+            sdk_billing(
+                AllowanceBillingKind::Subscription,
+                None,
+                Some(("20", "USD")),
+            ),
+            // 金额必须是正的十进制数
+            sdk_billing(
+                AllowanceBillingKind::Subscription,
+                month,
+                Some(("0", "USD")),
+            ),
+            sdk_billing(
+                AllowanceBillingKind::Subscription,
+                month,
+                Some(("-5", "USD")),
+            ),
+            sdk_billing(
+                AllowanceBillingKind::Subscription,
+                month,
+                Some(("free", "USD")),
+            ),
+            // 币种必须是三位字母代码
+            sdk_billing(AllowanceBillingKind::Subscription, month, Some(("20", "$"))),
+            sdk_billing(
+                AllowanceBillingKind::Subscription,
+                month,
+                Some(("20", "US1")),
+            ),
+        ] {
+            assert!(map_billing(billing.clone()).is_err(), "{billing:?}");
+        }
+    }
+
+    #[test]
+    fn usage_billing_maps_without_price() {
+        use stravia_vendor_sdk::AllowanceBillingKind;
+        let billing =
+            map_billing(sdk_billing(AllowanceBillingKind::Usage, None, None)).expect("billing");
+        assert_eq!(billing.kind, ProviderAllowanceBillingKind::Usage);
+        assert!(billing.period.is_none() && billing.price.is_none());
+    }
+}

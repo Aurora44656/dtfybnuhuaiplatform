@@ -1,0 +1,6 @@
+{
+  "default_channel": "默认",
+  "credentials_group": "凭据",
+  "api_key": "API 密钥",
+  "api_key_description": "可选的 OpenCode Zen API 密钥。免费模型无需密钥即可访问；密钥不会提高免费层配额。"
+}

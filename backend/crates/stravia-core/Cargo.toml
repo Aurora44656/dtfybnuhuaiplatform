@@ -1,0 +1,137 @@
+[package]
+name = "stravia-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Core library for Stravia Agent infra — model access, tool execution, built-in agents, and administration"
+
+[lints]
+workspace = true
+
+[features]
+bundled-vendors = []
+test-support = ["sqlx/sqlite-deserialize"]
+
+[dependencies]
+deepseek-recipe-core = { workspace = true }
+deepseek-recipe-encoding = { workspace = true }
+tokenizers = { workspace = true }
+stravia-runtime-contract = { workspace = true }
+stravia-protocol-codec = { workspace = true }
+stravia-vendor-sdk = { workspace = true }
+stravia-vendor-runtime = { workspace = true }
+stravia-media = { workspace = true }
+stravia-web-search = { workspace = true }
+stravia-credential-protection = { workspace = true }
+stravia-web-access = { workspace = true }
+stravia-web-access-contract = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "rt", "sync", "time"] }
+axum = { workspace = true, features = ["json", "query"] }
+rmcp = { workspace = true, features = ["client", "server", "transport-streamable-http-client-reqwest", "transport-streamable-http-server"] }
+reqwest = { workspace = true, features = ["charset", "form", "http2", "json", "rustls", "stream"] }
+rama-core = { workspace = true }
+rama-http = { workspace = true }
+rama-http-core = { workspace = true }
+rama-http-types = { workspace = true }
+rama-net = { workspace = true }
+rustls = { workspace = true }
+aws-lc-rs = { workspace = true }
+brotli-decompressor = { workspace = true }
+flate2 = { workspace = true }
+rustls-platform-verifier = { workspace = true }
+tokio-rustls = { workspace = true }
+percent-encoding = { workspace = true }
+http = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+tungstenite-deflate = { workspace = true }
+tokio-tungstenite-deflate = { workspace = true }
+async-compression = { workspace = true }
+url = { workspace = true }
+unicode-normalization = { workspace = true }
+cookie_store = { workspace = true }
+# 代理入口按 Content-Encoding / Accept-Encoding 解压请求体、压缩响应体；
+# 插件以强类型策略声明响应编码，解码始终由宿主执行。
+tower-http = { workspace = true, features = ["compression-br", "compression-deflate", "compression-gzip", "compression-zstd", "decompression-br", "decompression-deflate", "decompression-gzip", "decompression-zstd"] }
+tower = { workspace = true }
+http-body-util = { workspace = true }
+sqlx = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
+semver = { workspace = true }
+serde-saphyr = { workspace = true }
+json5 = { workspace = true }
+toml = { workspace = true }
+regex = { workspace = true }
+tracing = { workspace = true }
+tracing-appender = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+metrics = { workspace = true }
+metrics-exporter-prometheus = { workspace = true }
+sysinfo = { workspace = true }
+log = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true, features = ["clock", "serde", "std"] }
+chrono-tz = { workspace = true }
+rust_decimal = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+
+tokio-stream = { workspace = true }
+futures = { workspace = true }
+bytes = { workspace = true }
+dirs = { workspace = true }
+base64 = { workspace = true }
+rand = { workspace = true }
+sha2 = { workspace = true }
+minisign-verify = "=0.3.0"
+argon2 = { workspace = true }
+jsonwebtoken = { workspace = true, features = ["aws_lc_rs"] }
+dashmap = { workspace = true }
+aws-credential-types = { workspace = true }
+aws-sigv4 = { workspace = true }
+zip = { workspace = true, features = ["deflate-flate2-zlib-rs"] }
+zstd = { workspace = true }
+tempfile = { workspace = true }
+parking_lot = { workspace = true }
+tinyufo = { workspace = true }
+redis = { workspace = true }
+image = { workspace = true }
+
+[build-dependencies]
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["alloc", "unbounded_depth"] }
+stravia-runtime-contract = { workspace = true }
+zstd = { workspace = true }
+# 这些依赖通过 feature 合并参与构建，不由 build.rs 直接引用。
+# 保持 host/target 的基础库特性一致，避免不同 feature 组合导致重复编译；
+# Cargo 的 unused_dependencies 只检查直接使用，不能据此删除这些声明。
+base64-022 = { workspace = true }
+foldhash = { workspace = true }
+serde_core = { workspace = true }
+proc-macro2 = { workspace = true, features = ["span-locations"] }
+libc = { workspace = true }
+crc32fast = { workspace = true }
+regex = { workspace = true }
+semver = { workspace = true }
+regex-automata = { workspace = true }
+byteorder = { workspace = true }
+url = { workspace = true }
+stable_deref_trait = { workspace = true }
+
+[dev-dependencies]
+crc32fast = { workspace = true }
+reqwest-websocket = { workspace = true }
+tokio-tungstenite-deflate = { workspace = true, features = ["handshake"] }
+sqlx = { workspace = true, features = ["sqlite-deserialize"] }
+office_oxide = { workspace = true }
+stravia-media = { workspace = true, features = ["test-support"] }
+jsonschema = { workspace = true }
+
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+axum = { workspace = true, features = ["http1", "ws"] }
+tokio-rustls = { workspace = true }
+rcgen = { workspace = true }

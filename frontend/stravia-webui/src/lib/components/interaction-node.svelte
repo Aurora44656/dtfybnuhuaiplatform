@@ -1,0 +1,226 @@
+<script lang="ts">
+import * as m from '#lib/paraglide/messages.js'
+import { Handle, Position, type NodeProps } from '@xyflow/svelte'
+import InteractionPreview from './interaction-preview.svelte'
+
+import { formatCompactCount, formatLogTime } from '#lib/format.js'
+import { hasHistoricalFailure, interactionDisplayStatus } from '#lib/observation-chain-visibility.js'
+import { observationStatusLabel } from '#lib/observation-labels.js'
+import { INPUT_SEPARATOR, OUTPUT_SEPARATOR } from '#lib/observation-separators.js'
+import type { InteractionNodeData } from '#lib/types.js'
+
+type InteractionNode = import('@xyflow/svelte').Node<InteractionNodeData, 'interaction'>
+let { data, selected }: NodeProps<InteractionNode> = $props()
+
+const interaction = $derived(data.interaction)
+const title = $derived(interaction.first_model_display_name?.trim() || interaction.first_route_id)
+const displayStatus = $derived(interactionDisplayStatus(interaction))
+const statusLabel = $derived(observationStatusLabel(displayStatus))
+const historicalFailure = $derived(hasHistoricalFailure(interaction))
+const cardLabel = $derived(
+  historicalFailure
+    ? m.observation_interaction_previous_failure_label({ title, status: statusLabel })
+    : m.observation_interaction_card_label({ title, status: statusLabel }),
+)
+const contextLabel = $derived.by(() => {
+  const events = interaction.context_events ?? []
+  if (events.some((event) => event.kind === 'compaction_operation')) return m.observation_compaction_operation()
+  if (events.some((event) => event.kind === 'native_compaction_associated')) return m.observation_ancestry_native()
+  return ''
+})
+const usage = $derived([
+  [m.observation_usage_input(), interaction.usage.input_tokens],
+  [m.observation_usage_output(), interaction.usage.output_tokens],
+  [m.observation_usage_cache_read(), interaction.usage.cache_read_tokens],
+  [m.observation_usage_cache_write(), interaction.usage.cache_write_tokens],
+] as const)
+</script>
+
+<Handle type="target" position={Position.Top} class="observation-handle" aria-hidden="true" />
+<article
+  class={[
+    'interaction-card',
+    selected && 'node-selected',
+    data.onSelectedPath && 'node-spine',
+    data.subdued && 'node-subdued',
+  ]}
+  aria-label={cardLabel}>
+  <header class="flex min-w-0 items-start justify-between gap-3">
+    <div class="min-w-0">
+      <time
+        class="font-technical block text-[11px] text-muted-foreground"
+        datetime={new Date(interaction.started_at).toISOString()}>
+        {formatLogTime(interaction.started_at)}
+      </time>
+      <h3 class="font-structural mt-1 truncate text-sm font-semibold">{title}</h3>
+    </div>
+    <div class="status-group">
+      <span class="status-label" data-status={displayStatus}>
+        <span class="status-dot" aria-hidden="true"></span>{statusLabel}
+      </span>
+      {#if historicalFailure}
+        <span class="historical-failure-label">
+          <span class="historical-failure-mark" aria-hidden="true"></span>{m.observation_previous_request_failed()}
+        </span>
+      {/if}
+    </div>
+  </header>
+
+  <InteractionPreview
+    summary={interaction.input}
+    separator={INPUT_SEPARATOR}
+    label={m.observation_card_input()}
+    emptyLabel={m.observation_input_not_recorded()} />
+
+  <div class="usage-grid" aria-label={m.observation_confirmed_usage()}>
+    {#each usage as item (item[0])}
+      <span class="usage-item" title={item[0]}>
+        <span>{item[0]}</span>
+        <strong title={item[1] == null ? m.observation_usage_unknown() : undefined}>
+          {formatCompactCount(item[1])}
+        </strong>
+      </span>
+    {/each}
+  </div>
+
+  <InteractionPreview
+    summary={interaction.output}
+    separator={OUTPUT_SEPARATOR}
+    liveText={selected ? data.outputPreview?.text : undefined}
+    label={m.observation_card_output()}
+    emptyLabel={interaction.client_output_delivered
+      ? m.observation_output_delivered_no_text()
+      : m.observation_no_visible_output()}
+    {contextLabel}
+    active={selected && data.outputActive}
+    textStart={selected ? data.outputPreview?.start : 0}
+    snapshotKey={data.outputSnapshotKey}
+    tail />
+</article>
+<Handle type="source" position={Position.Bottom} class="observation-handle" aria-hidden="true" />
+
+<style>
+:global(.observation-handle) {
+  width: 1px;
+  height: 1px;
+  border: 0;
+  opacity: 0;
+}
+.interaction-card {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--card);
+  padding: 0.85rem;
+  color: var(--card-foreground);
+  box-shadow: var(--shadow-sm);
+  transition:
+    border-color 120ms ease,
+    opacity 120ms ease,
+    box-shadow 120ms ease;
+}
+.node-selected,
+.node-spine {
+  border-color: var(--primary);
+  box-shadow:
+    0 0 0 1px color-mix(in oklab, var(--primary) 28%, transparent),
+    var(--shadow);
+}
+.node-subdued {
+  opacity: 0.42;
+}
+.status-group {
+  display: flex;
+  min-width: 0;
+  flex: none;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.2rem;
+}
+.status-label {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+.status-dot {
+  width: 0.48rem;
+  height: 0.48rem;
+  border-radius: 999px;
+  background: var(--muted-foreground);
+}
+[data-status='running'] .status-dot {
+  background: var(--success);
+  animation: observation-breathe 1.8s ease-in-out infinite;
+}
+[data-status='waiting_client'] .status-dot {
+  background: var(--warning);
+}
+[data-status='failed'] .status-dot {
+  border-radius: 1px;
+  transform: rotate(45deg);
+  background: var(--destructive);
+}
+.historical-failure-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  color: var(--muted-foreground);
+  font-size: 0.65rem;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.historical-failure-mark {
+  width: 0.38rem;
+  height: 0.38rem;
+  border-radius: 1px;
+  background: var(--destructive);
+  transform: rotate(45deg);
+}
+.usage-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border-block: 1px solid var(--border);
+  padding-block: 0.4rem;
+}
+.usage-item {
+  min-width: 0;
+  border-inline-start: 1px solid var(--border);
+  padding-inline: 0.3rem;
+  text-align: center;
+  font-family: var(--font-technical);
+  font-size: 0.58rem;
+  color: var(--muted-foreground);
+}
+.usage-item:first-child {
+  border-inline-start: 0;
+}
+.usage-item strong {
+  display: block;
+  overflow: hidden;
+  color: var(--foreground);
+  font-size: 0.68rem;
+  font-weight: 500;
+  text-overflow: ellipsis;
+}
+@keyframes observation-breathe {
+  50% {
+    opacity: 0.3;
+    transform: scale(0.72);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-status='running'] .status-dot {
+    animation: none;
+  }
+  .interaction-card {
+    transition: none;
+  }
+}
+</style>
