@@ -8307,6 +8307,7 @@ dependencies = [
  "sysinfo",
  "tempfile",
  "thiserror 2.0.21",
+ "tiktoken-rs",
  "tokenizers",
  "tokio",
  "tokio-rustls",

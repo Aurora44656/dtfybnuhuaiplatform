@@ -17,6 +17,7 @@ test-support = ["sqlx/sqlite-deserialize"]
 deepseek-recipe-core = { workspace = true }
 deepseek-recipe-encoding = { workspace = true }
 tokenizers = { workspace = true }
+tiktoken-rs = { workspace = true }
 stravia-runtime-contract = { workspace = true }
 stravia-protocol-codec = { workspace = true }
 stravia-vendor-sdk = { workspace = true }

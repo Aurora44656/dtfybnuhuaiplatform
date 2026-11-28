@@ -14,7 +14,7 @@ import * as m from '#lib/paraglide/messages.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import { createQuery } from '@tanstack/svelte-query'
 import type { RowSelectionState, SortingState } from '@tanstack/svelte-table'
-import { admin, listTokenAudits, type TokenAuditRecord } from '#lib/admin-client.js'
+import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
 import {
@@ -607,36 +607,6 @@ function retryAll(): void {
   ])
 }
 
-const tokenAuditQuery = createQuery(() => ({
-  queryKey: ['token-audit'],
-  queryFn: () => listTokenAudits(),
-  refetchInterval: 10_000,
-}))
-
-function formatSignedDiff(diff: number | null): string {
-  if (diff == null) return '—'
-  if (diff > 0) return `+${diff}`
-  return `${diff}`
-}
-
-function tokenAuditStatusLabel(status: TokenAuditRecord['status']): string {
-  if (status === 'verified_ok') return '校验正常'
-  if (status === 'tamper_suspected') return '疑似篡改'
-  if (status === 'usage_missing') return '上游未返回 Usage'
-  return '缓存异常'
-}
-
-function exceedsPromptTol(rec: TokenAuditRecord): boolean {
-  if (rec.status === 'usage_missing') return false
-  const tol = Math.max(10, Math.ceil(rec.local_prompt_tokens * 0.05))
-  return Math.abs(rec.prompt_diff) > tol
-}
-
-function exceedsCompletionTol(rec: TokenAuditRecord): boolean {
-  if (rec.status === 'usage_missing') return false
-  const tol = Math.max(8, Math.ceil(rec.local_completion_tokens * 0.05))
-  return Math.abs(rec.completion_diff) > tol
-}
 </script>
 
 <svelte:head><title>{m.stats_usage()} · Stravia</title></svelte:head>
@@ -1046,93 +1016,6 @@ function exceedsCompletionTol(rec: TokenAuditRecord): boolean {
       </section>
     </div>
   {/if}
-
-
-
-  <section class="route-section mt-6" aria-labelledby="token-audit-title">
-    <div class="mb-3 flex items-center justify-between gap-3">
-      <div>
-        <h2 id="token-audit-title" class="route-section-title">本地分词实时校验（DeepSeek-V4.1-Flash-1017）</h2>
-        <p class="mt-0.5 text-xs text-muted-foreground">
-          使用官方 V4.1 分词器离线计算输入 / 输出 / 64-token 块对齐缓存前缀上界（LCP），实时与供应商返回 Usage 对比
-        </p>
-      </div>
-      <Button
-        type="button"
-        variant="outline"
-        size="sm"
-        disabled={tokenAuditQuery.isFetching}
-        onclick={() => tokenAuditQuery.refetch()}>
-        {tokenAuditQuery.isFetching ? '刷新中…' : '刷新校验记录'}
-      </Button>
-    </div>
-
-    {#if tokenAuditQuery.isError}
-      <p class="text-sm text-destructive">加载本地分词校验记录失败：{localizeBackendErrorMessage(tokenAuditQuery.error)}</p>
-    {:else if !tokenAuditQuery.data || tokenAuditQuery.data.length === 0}
-      <p class="text-sm text-muted-foreground">
-        暂无 DeepSeek-V4.1-Flash-1017（deepseek-flash）校验记录。发起请求后将自动显示本地与上游 Token 对比。
-      </p>
-    {:else}
-      <div class="overflow-x-auto rounded-md border border-border">
-        <table class="w-full text-left text-xs">
-          <thead class="border-b border-border bg-muted/40 text-muted-foreground">
-            <tr>
-              <th class="px-3 py-2 font-medium">时间</th>
-              <th class="px-3 py-2 font-medium">模型</th>
-              <th class="px-3 py-2 font-medium">输入（本地 / 上游 / 差值）</th>
-              <th class="px-3 py-2 font-medium">输出（本地 / 上游 / 差值）</th>
-              <th class="px-3 py-2 font-medium">缓存（LCP / 上游 / 差值）</th>
-              <th class="px-3 py-2 font-medium">状态与异常明细</th>
-            </tr>
-          </thead>
-          <tbody class="divide-y divide-border font-technical tabular-nums">
-            {#each tokenAuditQuery.data as rec (rec.model_turn_id + rec.timestamp)}
-              <tr class="hover:bg-muted/20">
-                <td class="whitespace-nowrap px-3 py-2 text-muted-foreground">{formatLogTime(rec.timestamp)}</td>
-                <td class="whitespace-nowrap px-3 py-2 font-medium">{rec.actual_model}</td>
-                <td class="whitespace-nowrap px-3 py-2">
-                  {rec.local_prompt_tokens} / {rec.upstream_prompt_tokens}
-                  <span class={exceedsPromptTol(rec) ? 'font-semibold text-destructive' : 'text-muted-foreground'}>
-                    ({formatSignedDiff(rec.prompt_diff)})
-                  </span>
-                </td>
-                <td class="whitespace-nowrap px-3 py-2">
-                  {rec.local_completion_tokens} / {rec.upstream_completion_tokens}
-                  <span class={exceedsCompletionTol(rec) ? 'font-semibold text-destructive' : 'text-muted-foreground'}>
-                    ({formatSignedDiff(rec.completion_diff)})
-                  </span>
-                </td>
-                <td class="whitespace-nowrap px-3 py-2">
-                  {rec.local_cache_lcp_tokens} / {rec.upstream_cache_read_tokens ?? '—'}
-                  <span class={rec.status === 'cache_anomaly' ? 'font-semibold text-amber-600' : 'text-muted-foreground'}>
-                    ({formatSignedDiff(rec.cache_vs_lcp_diff)})
-                  </span>
-                </td>
-                <td class="px-3 py-2 font-sans">
-                  <span
-                    class={rec.status === 'verified_ok'
-                      ? 'font-semibold text-emerald-600'
-                      : rec.status === 'tamper_suspected'
-                        ? 'font-semibold text-destructive'
-                        : rec.status === 'usage_missing'
-                          ? 'font-semibold text-muted-foreground'
-                          : 'font-semibold text-amber-600'}>
-                    {tokenAuditStatusLabel(rec.status)}
-                  </span>
-                  {#if rec.anomalies.length > 0}
-                    <div class="font-technical mt-0.5 text-[11px] text-muted-foreground">
-                      {rec.anomalies.join(' · ')}
-                    </div>
-                  {/if}
-                </td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
-    {/if}
-  </section>
 </div>
 
 <Dialog.Root bind:open={rangeOpen}>

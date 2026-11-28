@@ -28,3 +28,20 @@
 3. **预置全部 8 个官方供应商插件 + GitHub Actions 优化**
    - 内置 Antigravity、OpenAI Codex、Claude Code、Grok、Command Code、Devin、Kiro、OpenCode Free 与 Base 插件，解压即用免安装。
    - `.github/workflows/build-win11-portable.yml`：`timeout-minutes: 360`、先打补丁并固定 mtime 再运行 `Swatinem/rust-cache@v2`，并自动在便携压缩包内附带中文 `使用说明.txt`。
+
+## v6 更新说明（独立监控页 + 多模型分词与自动择优 + 全参数自定义）
+
+1. **独立监控页「分词校验」（`/token-audit`）**：
+   - 将原本嵌入在「用量分析（`/stats`）」底部的分词校验表独立迁移至左侧导航栏 **「监控 -> 分词校验」**。
+   - 顶部汇总指标卡：筛选命中校验数、校验正常、疑似篡改、缓存异常（含疑似吞缓存总 Token 估算）。
+   - 多维筛选栏：时间范围选择器（快捷 `1h / 6h / 24h / 7d / 全部` + 自定义起止时间）、模型名称搜索与下拉提示、供应商分组筛选（解析真实供应商名称）、状态/类型筛选，以及可展开的高级筛选（分词器、仅看异常开关、最小绝对差值、一键重置、CSV 导出、跳转规则设置）。
+   - 交互明细：点击任意一行可展开完整拆解（Turn ID、可见正文/本地思考链/工具调用/上游思考链、完整异常列表，以及「自动择优」模式下各候选分词表的对比表），并支持服务端分页。
+
+2. **多模型离线分词与自动择优（支持 GPT-6.2 Sol / GPT-5 / 4o / DeepSeek V4.1）**：
+   - 内置三套完全离线分词器：`DeepSeek V4.1`（官方词表 + 渲染模板）、`o200k_base`、`cl100k_base`（基于 `tiktoken-rs` 离线词表）。
+   - 新增 **`auto_best`（自动择优）** 模式：当模型未指定固定分词表（例如 [OpenAI GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol) 尚未公布独立离线映射表，见 [openai/tiktoken#608](https://github.com/openai/tiktoken/issues/608)）时，自动并行运行全部内置离线分词器，默认选中与上游 Usage 总绝对偏差最小的分词表，并在详情抽屉展示各候选对比。
+   - 针对 OpenAI 推理模型支持自动扣除未返回明文的隐藏 `reasoning_tokens`，并按 [OpenAI Prompt Caching](https://developers.openai.com/api/docs/guides/prompt-caching) 规则默认配置 1,024-token 缓存触发阈值与 128-token 块对齐。
+
+3. **设置页全参数自定义（`设置 -> 分词校验与隐私`）**：
+   - **全局默认配置**：未配置规则模型自动校验开关、默认分词器策略（含 `自动择优` / 手动指定 / 禁用）、输入/输出容差（最小 Token 与百分比）、缓存块大小/最低阈值/超界余量、OpenAI 隐藏思考链扣除开关。
+   - **按模型自定义规则**：支持增删、编辑及一键恢复默认规则；每条规则可指定模型匹配关键词、分词表、精确/参考模式，并可单独覆盖输入/输出容差、缓存参数与隐藏思考链选项（留空继承全局）。

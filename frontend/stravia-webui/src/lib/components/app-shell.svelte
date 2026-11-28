@@ -18,6 +18,7 @@ import PackageOpenIcon from '@lucide/svelte/icons/package-open'
 import PlugZapIcon from '@lucide/svelte/icons/plug-zap'
 import RadioTowerIcon from '@lucide/svelte/icons/radio-tower'
 import ScrollTextIcon from '@lucide/svelte/icons/scroll-text'
+import ShieldCheckIcon from '@lucide/svelte/icons/shield-check'
 import SearchCheckIcon from '@lucide/svelte/icons/search-check'
 import SignOutIcon from '@lucide/svelte/icons/log-out'
 import { userPrefersMode } from 'mode-watcher'
@@ -196,6 +197,7 @@ const builtInNavigationGroups: readonly NavigationGroup[] = [
       { href: '/stats', label: m.app_shell_nav_usage, icon: ChartNoAxesCombinedIcon },
 
       { href: '/allowances', label: m.app_shell_nav_allowances, icon: GaugeIcon },
+      { href: '/token-audit', label: () => '分词校验', icon: ShieldCheckIcon },
     ],
   },
 

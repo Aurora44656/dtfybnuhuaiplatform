@@ -523,9 +523,18 @@ use web::*;
 #[cfg(test)]
 mod tests;
 
-async fn list_token_audit_handler() -> impl IntoResponse {
-    let records = stravia_core::token_audit::global_token_audit().recent(200);
-    Json(serde_json::json!({ "data": records }))
+async fn list_token_audit_handler(
+    State(gw): State<Gateway>,
+    axum::extract::Query(query): axum::extract::Query<stravia_core::token_audit::TokenAuditQuery>,
+) -> impl IntoResponse {
+    let mut provider_names = std::collections::HashMap::new();
+    if let Ok(providers) = gw.admin().list_providers().await {
+        for p in providers {
+            provider_names.insert(p.id, p.name);
+        }
+    }
+    let page = stravia_core::token_audit::global_token_audit().query_page(&query, &provider_names);
+    Json(serde_json::json!({ "data": page }))
 }
 
 async fn get_token_audit_config_handler() -> impl IntoResponse {

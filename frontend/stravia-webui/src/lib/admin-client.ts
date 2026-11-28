@@ -714,12 +714,40 @@ export async function catalogLogoUrl(providerId: string): Promise<string> {
   return `${await apiBase()}/catalog/providers/${encodeURIComponent(providerId)}/logo`
 }
 
+export type TokenizerSelection = 'auto_best' | 'deepseek_v41' | 'o200k_base' | 'cl100k_base' | 'disabled'
+
+export interface ModelAuditRule {
+  pattern: string
+  tokenizer: TokenizerSelection
+  exact_mode: boolean
+  prompt_tol_min_tokens: number | null
+  prompt_tol_percent: number | null
+  completion_tol_min_tokens: number | null
+  completion_tol_percent: number | null
+  cache_block_size: number | null
+  cache_min_threshold: number | null
+  cache_margin_min_tokens: number | null
+  cache_margin_percent: number | null
+  deduct_hidden_reasoning: boolean | null
+}
+
+export interface TokenizerCandidateSummary {
+  tokenizer: string
+  local_prompt_tokens: number
+  local_completion_tokens: number
+  total_abs_diff: number
+}
+
 export interface TokenAuditRecord {
   timestamp: string
   model_turn_id: string
+  provider_id: string
+  provider_name: string
   logical_model: string
   actual_model: string
   tokenizer_profile: string
+  tokenizer_auto_selected: boolean
+  tokenizer_exact: boolean
   local_prompt_tokens: number
   local_completion_tokens: number
   local_visible_tokens: number
@@ -735,6 +763,40 @@ export interface TokenAuditRecord {
   cache_vs_lcp_diff: number | null
   status: 'verified_ok' | 'tamper_suspected' | 'cache_anomaly' | 'usage_missing'
   anomalies: string[]
+  candidate_comparisons: TokenizerCandidateSummary[]
+}
+
+export interface TokenAuditQuery {
+  start_at?: number
+  end_at?: number
+  model?: string
+  provider?: string
+  status?: string
+  tokenizer?: string
+  only_anomalies?: boolean
+  min_abs_diff?: number
+  page?: number
+  page_size?: number
+}
+
+export interface TokenAuditPageSummary {
+  total_count: number
+  verified_ok_count: number
+  tamper_suspected_count: number
+  cache_anomaly_count: number
+  usage_missing_count: number
+  suspected_swallowed_cache_tokens: number
+}
+
+export interface TokenAuditPage {
+  items: TokenAuditRecord[]
+  total: number
+  page: number
+  page_size: number
+  summary: TokenAuditPageSummary
+  available_models: string[]
+  available_providers: string[]
+  available_tokenizers: string[]
 }
 
 export type TokenAuditStorageMode = 'memory_only' | 'flush_on_exit' | 'persistent'
@@ -747,6 +809,18 @@ export interface TokenAuditConfig {
   ttl_minutes: number
   unlimited_records: boolean
   max_records: number
+  auto_audit_unknown_models: boolean
+  default_tokenizer: TokenizerSelection
+  prompt_tol_min_tokens: number
+  prompt_tol_percent: number
+  completion_tol_min_tokens: number
+  completion_tol_percent: number
+  cache_block_size: number
+  cache_min_threshold: number
+  cache_margin_min_tokens: number
+  cache_margin_percent: number
+  deduct_hidden_reasoning_for_openai: boolean
+  model_rules: ModelAuditRule[]
 }
 
 export interface TokenAuditStats {
@@ -758,11 +832,8 @@ export interface TokenAuditStats {
   snapshot_exists: boolean
 }
 
-export function listTokenAudits(): Promise<TokenAuditRecord[]> {
-  return request<TokenAuditRecord[]>('GET', '/token-audit')
-}
-
 export const tokenAuditApi = {
+  list: (query: TokenAuditQuery = {}) => request<TokenAuditPage>('GET', `/token-audit${queryString(query)}`),
   getConfig: () => request<TokenAuditConfig>('GET', '/token-audit/config'),
   setConfig: (config: TokenAuditConfig) => request<TokenAuditConfig>('PUT', '/token-audit/config', config),
   stats: () => request<TokenAuditStats>('GET', '/token-audit/stats'),
