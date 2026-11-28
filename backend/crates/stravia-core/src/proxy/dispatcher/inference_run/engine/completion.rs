@@ -116,6 +116,7 @@ struct GenerationChainCompletion {
 #[derive(Clone)]
 pub(super) struct CompletionContext {
     gateway: Gateway,
+    provider_id: String,
     actual_model: String,
     thinking_source: crate::history_marker::ThinkingSource,
     logical_model: String,
@@ -151,6 +152,7 @@ impl CompletionContext {
         });
         Self {
             gateway,
+            provider_id: target.provider_id.clone(),
             actual_model: target.actual_model.clone(),
             thinking_source: target.thinking_source(),
             logical_model,
@@ -536,11 +538,17 @@ pub(super) async fn complete_canonical_response(
     context.thinking_source.stamp_response(&mut response);
     fill_canonical_defaults(context, &mut response);
     let upstream_response = response.clone();
+    let audit_request = context
+        .generation_chain
+        .as_ref()
+        .map(|chain| chain.provider_request.as_ref())
+        .unwrap_or(request);
     crate::token_audit::global_token_audit().audit_completed_turn(
         &context.model_turn_id,
+        &context.provider_id,
         &context.logical_model,
         &context.actual_model,
-        request,
+        audit_request,
         &upstream_response,
     );
 

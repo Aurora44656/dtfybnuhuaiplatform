@@ -10,6 +10,7 @@ description = "Stravia Agent infra — Desktop Application"
 workspace = true
 
 [features]
+bundled-vendors = ["stravia-core/bundled-vendors", "stravia-server/bundled-vendors"]
 desktop-e2e = ["stravia-core/test-support", "dep:tauri-plugin-wdio", "dep:tauri-plugin-wdio-webdriver"]
 
 [dependencies]

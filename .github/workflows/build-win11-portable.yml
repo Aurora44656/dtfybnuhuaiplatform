@@ -1,4 +1,4 @@
-name: Build Win11 amd64 Portable (DeepSeek V4.1 Token Audit)
+name: Build Win11 amd64 Portable (DeepSeek V4.1 Token Audit + Bundled Vendors)
 
 on:
   workflow_dispatch:
@@ -26,19 +26,7 @@ jobs:
         with:
           bun-version: latest
 
-      - name: Cache Cargo & Bun
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            ~/.bun/install/cache
-          key: win11-portable-deps-${{ hashFiles('Cargo.toml', 'bun.lock', 'patches/*+*.patch') }}
-          restore-keys: |
-            win11-portable-deps-
-
-      - name: Prepare patched Cargo crates
+      - name: Prepare patched Cargo crates (must run before rust-cache cargo metadata)
         shell: bash
         run: |
           set -euo pipefail
@@ -51,14 +39,30 @@ jobs:
             curl -sSfL "https://static.crates.io/crates/${name}/${name}-${ver}.crate" -o ".tmp_crates/${name}-${ver}.crate"
             tar -xzf ".tmp_crates/${name}-${ver}.crate" -C target/patch/
             patch -d "$dir" -p1 < "patches/${name}+${ver}.patch"
+            # Deterministic mtime so rust-cache avoids unnecessary recompilation
+            find "$dir" -exec touch -d "2026-01-01T00:00:00Z" {} +
           done
           rm -rf .tmp_crates
 
-      - name: Build bundled base Wasm vendor component
+      - name: Cache Rust build artifacts (target + registry)
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: win11-portable-bundled-vendors-v3
+          cache-all-crates: true
+
+      - name: Cache Bun dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: win11-portable-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            win11-portable-bun-
+
+      - name: Build ALL official Wasm vendor plugins (Base + Antigravity + OpenAI Codex + Claude Code + Grok + Command Code + Devin + Kiro + OpenCode Free)
         shell: bash
         run: |
           set -euo pipefail
-          cargo run -p stravia-vendor-base --bin stravia-build-vendors
+          cargo run -p stravia-vendor-base --bin stravia-build-vendors -- --all
 
       - name: Build WebUI static dist
         shell: bash
@@ -69,15 +73,16 @@ jobs:
           bun ./scripts/compile-i18n.ts
           STRAVIA_WEBUI_DIST=dist bun --bun run vite build
 
-      - name: Build Windows 11 amd64 portable binaries (Desktop + Server)
+      - name: Build Windows 11 amd64 portable binaries (Desktop + Server, with all official vendor plugins bundled)
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release -p stravia-server
+          cargo build --release -p stravia-server --features bundled-vendors
           (
             cd backend/apps/stravia-desktop
             bunx --bun @tauri-apps/cli@2.12.6 build \
               --no-bundle \
+              --features bundled-vendors \
               --config '{"build":{"beforeBuildCommand":""}}'
           )
 
@@ -105,6 +110,33 @@ jobs:
           "%~dp0stravia-server.exe" --data-dir "%~dp0data"
           pause
           "@ | Set-Content -Encoding ASCII "$outDir/start-server-portable.bat"
+
+          $readme = @"
+          StraviaPlatform v0.7.8（DeepSeek-V4.1-Flash-1017 本地分词校验 + 官方插件全内置便携版）
+          ================================================================================
+
+          一、文件说明（为什么有两个 exe 和两个 bat？）
+          1. start-desktop-portable.bat -> 启动 stravia-desktop.exe（桌面图形客户端，日常推荐使用）
+             双击即可弹出桌面窗口，所有业务数据（数据库、配置、插件、日志）保存在当前目录的 data\ 文件夹内。
+          2. start-server-portable.bat  -> 启动 stravia-server.exe（纯命令行后台服务端，无桌面窗口）
+             适合后台常驻或远程浏览器访问，关闭黑框即停止服务，数据同样保存在当前目录的 data\ 文件夹内。
+
+          注意：平时请直接双击 .bat 启动，不要直接双击 .exe（直接双击 .exe 会把数据写到 C 盘 %APPDATA%）。
+
+          二、本版本已内置的功能
+          1. 预置全部 8 个官方供应商插件（免下载安装，开箱即用）：
+             Antigravity、OpenAI Codex、Claude Code、Grok、Command Code、Devin、Kiro、OpenCode Free（以及基础插件 Base）。
+          2. DeepSeek-V4.1-Flash-1017（deepseek-flash）本地分词实时校验：
+             在「统计 / Stats」页面底部可实时查看本地官方分词器计算结果与上游返回 Usage 的对比（输入 / 输出 / 64-token 缓存 LCP）。
+          3. 自动检查更新开关（默认关闭）：
+             在「设置 / Settings -> 更新」中可手动开关「自动检查更新」；默认关闭，启动和后台不会自动联网检查更新，仍可随时点击「立即检查更新」手动检查。
+
+          三、移动路径注意事项
+          - 移动文件夹前请先彻底退出程序（包括系统托盘图标右键退出）。
+          - 将整个文件夹（含 data\）一起移动到新位置，再双击 .bat 即可无缝继续使用。
+          - 如果开启过「开机自启」，移动路径后请在设置中关闭再重新开启一次。
+          "@
+          [System.IO.File]::WriteAllText("$outDir/使用说明.txt", $readme, [System.Text.UTF8Encoding]::new($true))
 
           Compress-Archive -Path "$outDir/*" -DestinationPath "dist-portable/Stravia-v0.7.8-win11-amd64-portable.zip" -Force
           Get-Item "dist-portable/Stravia-v0.7.8-win11-amd64-portable.zip"

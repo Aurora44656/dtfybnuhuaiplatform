@@ -41,10 +41,14 @@ impl TokenizerProfile {
 pub fn match_profile(model: &str) -> Option<TokenizerProfile> {
     let lower = model.trim().to_ascii_lowercase();
     let tail = lower.rsplit('/').next().unwrap_or(&lower);
-    if tail == "deepseek-flash"
-        || tail.contains("v4.1-flash")
-        || tail.contains("v4.1flash")
-        || tail.contains("v41-flash")
+    let norm: String = tail
+        .chars()
+        .map(|c| if c == '_' || c.is_whitespace() { '-' } else { c })
+        .collect();
+    if norm == "deepseek-flash"
+        || norm.contains("v4.1-flash")
+        || norm.contains("v4.1flash")
+        || norm.contains("v41-flash")
     {
         Some(TokenizerProfile::DeepseekV41Flash1017)
     } else {
@@ -58,6 +62,7 @@ pub enum TokenAuditStatus {
     VerifiedOk,
     TamperSuspected,
     CacheAnomaly,
+    UsageMissing,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -133,6 +138,7 @@ impl TokenAuditStore {
     pub fn audit_completed_turn(
         &self,
         model_turn_id: &str,
+        provider_id: &str,
         logical_model: &str,
         actual_model: &str,
         request: &AiRequest,
@@ -146,6 +152,7 @@ impl TokenAuditStore {
             TokenizerProfile::DeepseekV41Flash1017 => self.audit_deepseek_v41(
                 profile,
                 model_turn_id,
+                provider_id,
                 logical_model,
                 actual_model,
                 request,
@@ -213,13 +220,17 @@ impl TokenAuditStore {
         &self,
         profile: TokenizerProfile,
         model_turn_id: &str,
+        provider_id: &str,
         logical_model: &str,
         actual_model: &str,
         request: &AiRequest,
         response: &AiResponse,
     ) -> Result<TokenAuditRecord, String> {
         let rt = deepseek_v41_runtime().map_err(str::to_owned)?;
-        let conversation = convert_request_to_deepseek_v41(request);
+        let (visible_text, reasoning_text, tool_call_text) = extract_response_texts(response);
+        let response_has_reasoning = !reasoning_text.is_empty()
+            || response.usage.reasoning_tokens.unwrap_or(0) > 0;
+        let conversation = convert_request_to_deepseek_v41(request, response_has_reasoning);
         let input_ids = rt
             .encoding
             .encode(&conversation)
@@ -227,7 +238,7 @@ impl TokenAuditStore {
         let local_prompt_tokens = input_ids.len() as u32;
 
         // Compute longest common prefix against recent requests for the same model, aligned to 64-token blocks.
-        let history_key = actual_model.to_ascii_lowercase();
+        let history_key = format!("{}::{}", provider_id.to_ascii_lowercase(), actual_model.to_ascii_lowercase());
         let local_cache_lcp_tokens = {
             let mut hist_map = self.prompt_history.lock();
             let queue = hist_map.entry(history_key).or_default();
@@ -244,7 +255,6 @@ impl TokenAuditStore {
         };
 
         // Tokenize assistant output (visible text + reasoning + tool calls).
-        let (visible_text, reasoning_text, tool_call_text) = extract_response_texts(response);
         let local_visible_tokens = count_plain_tokens(&rt.tokenizer, &visible_text)?;
         let local_reasoning_tokens = count_plain_tokens(&rt.tokenizer, &reasoning_text)?;
         let local_tool_call_tokens = count_plain_tokens(&rt.tokenizer, &tool_call_text)?;
@@ -265,46 +275,53 @@ impl TokenAuditStore {
         let mut anomalies = Vec::new();
         let mut tamper = false;
         let mut cache_anom = false;
+        let usage_missing = upstream_prompt_tokens == 0 && upstream_completion_tokens == 0;
 
-        // Tolerance: max(10 tokens, 5% of local count) for prompt; max(8 tokens, 5% of local count) for completion.
-        let prompt_tol = std::cmp::max(10_i64, ((local_prompt_tokens as f64) * 0.05).ceil() as i64);
-        let completion_tol =
-            std::cmp::max(8_i64, ((local_completion_tokens as f64) * 0.05).ceil() as i64);
+        if usage_missing {
+            anomalies.push("UPSTREAM_USAGE_MISSING(upstream_prompt=0,upstream_completion=0)".into());
+        } else {
+            // Tolerance: max(10 tokens, 5% of local count) for prompt; max(8 tokens, 5% of local count) for completion.
+            let prompt_tol = std::cmp::max(10_i64, ((local_prompt_tokens as f64) * 0.05).ceil() as i64);
+            let completion_tol =
+                std::cmp::max(8_i64, ((local_completion_tokens as f64) * 0.05).ceil() as i64);
 
-        if prompt_diff.abs() > prompt_tol {
-            tamper = true;
-            anomalies.push(format!(
-                "PROMPT_COUNT_MISMATCH(local={local_prompt_tokens},upstream={upstream_prompt_tokens},diff={prompt_diff:+})"
-            ));
-        }
-
-        if completion_diff.abs() > completion_tol {
-            tamper = true;
-            anomalies.push(format!(
-                "COMPLETION_COUNT_MISMATCH(local={local_completion_tokens},upstream={upstream_completion_tokens},diff={completion_diff:+})"
-            ));
-        }
-
-        if let Some(cache_read) = upstream_cache_read_tokens {
-            if cache_read > upstream_prompt_tokens {
+            if prompt_diff.abs() > prompt_tol {
                 tamper = true;
                 anomalies.push(format!(
-                    "CACHE_EXCEEDS_PROMPT(cache_read={cache_read},upstream_prompt={upstream_prompt_tokens})"
+                    "PROMPT_COUNT_MISMATCH(local={local_prompt_tokens},upstream={upstream_prompt_tokens},diff={prompt_diff:+})"
                 ));
-            } else if cache_read > local_cache_lcp_tokens.saturating_add(64) {
-                cache_anom = true;
+            }
+
+            if completion_diff.abs() > completion_tol {
+                tamper = true;
                 anomalies.push(format!(
-                    "CACHE_EXCEEDS_LOCAL_LCP(cache_read={cache_read},local_lcp={local_cache_lcp_tokens})"
+                    "COMPLETION_COUNT_MISMATCH(local={local_completion_tokens},upstream={upstream_completion_tokens},diff={completion_diff:+})"
                 ));
-            } else if local_cache_lcp_tokens >= 64 && cache_read == 0 {
-                cache_anom = true;
-                anomalies.push(format!(
-                    "CACHE_SUSPECTED_SWALLOWED(local_lcp={local_cache_lcp_tokens},upstream_cache_read=0)"
-                ));
+            }
+
+            if let Some(cache_read) = upstream_cache_read_tokens {
+                if cache_read > upstream_prompt_tokens {
+                    tamper = true;
+                    anomalies.push(format!(
+                        "CACHE_EXCEEDS_PROMPT(cache_read={cache_read},upstream_prompt={upstream_prompt_tokens})"
+                    ));
+                } else if cache_read > local_cache_lcp_tokens.saturating_add(64) {
+                    cache_anom = true;
+                    anomalies.push(format!(
+                        "CACHE_EXCEEDS_LOCAL_LCP(cache_read={cache_read},local_lcp={local_cache_lcp_tokens})"
+                    ));
+                } else if local_cache_lcp_tokens >= 64 && cache_read == 0 {
+                    cache_anom = true;
+                    anomalies.push(format!(
+                        "CACHE_SUSPECTED_SWALLOWED(local_lcp={local_cache_lcp_tokens},upstream_cache_read=0)"
+                    ));
+                }
             }
         }
 
-        let status = if tamper {
+        let status = if usage_missing {
+            TokenAuditStatus::UsageMissing
+        } else if tamper {
             TokenAuditStatus::TamperSuspected
         } else if cache_anom {
             TokenAuditStatus::CacheAnomaly
@@ -355,6 +372,7 @@ fn extract_response_texts(response: &AiResponse) -> (String, String, String) {
     let mut tool_calls_buf = String::new();
 
     for item in &response.items {
+        let mut saw_tool_use_block = false;
         match &item.content {
             MessageContent::Text(s) => visible.push_str(s),
             MessageContent::Blocks(blocks) => {
@@ -375,6 +393,7 @@ fn extract_response_texts(response: &AiResponse) -> (String, String, String) {
                             }
                         }
                         ContentBlock::ToolUse { name, input, .. } => {
+                            saw_tool_use_block = true;
                             tool_calls_buf.push_str(name);
                             tool_calls_buf.push_str(&input.to_string());
                         }
@@ -383,10 +402,12 @@ fn extract_response_texts(response: &AiResponse) -> (String, String, String) {
                 }
             }
         }
-        if let Some(calls) = &item.tool_calls {
-            for c in calls {
-                tool_calls_buf.push_str(&c.name);
-                tool_calls_buf.push_str(&c.arguments);
+        if !saw_tool_use_block {
+            if let Some(calls) = &item.tool_calls {
+                for c in calls {
+                    tool_calls_buf.push_str(&c.name);
+                    tool_calls_buf.push_str(&c.arguments);
+                }
             }
         }
     }
@@ -394,7 +415,7 @@ fn extract_response_texts(response: &AiResponse) -> (String, String, String) {
     (visible, reasoning, tool_calls_buf)
 }
 
-fn convert_request_to_deepseek_v41(request: &AiRequest) -> Conversation {
+fn convert_request_to_deepseek_v41(request: &AiRequest, response_has_reasoning: bool) -> Conversation {
     let mut messages = Vec::new();
 
     if let Some(inst) = &request.instructions {
@@ -421,15 +442,62 @@ fn convert_request_to_deepseek_v41(request: &AiRequest) -> Conversation {
                     tools: None,
                 });
             }
-            Role::User => {
-                let text = flatten_item_text(&item.content);
-                let mut prompt = Prompt::new();
-                prompt.push_plain(text);
-                messages.push(InputMessage::User {
-                    content: prompt,
-                    image_sources: Vec::new(),
-                });
-            }
+            Role::User => match &item.content {
+                MessageContent::Text(s) => {
+                    let mut prompt = Prompt::new();
+                    prompt.push_plain(s.as_str());
+                    messages.push(InputMessage::User {
+                        content: prompt,
+                        image_sources: Vec::new(),
+                    });
+                }
+                MessageContent::Blocks(blocks) => {
+                    let mut user_text = String::new();
+                    let mut emitted_any = false;
+                    for block in blocks {
+                        match block {
+                            ContentBlock::Text { text, .. } => user_text.push_str(text),
+                            ContentBlock::ToolResult {
+                                tool_use_id,
+                                content,
+                                ..
+                            }
+                            | ContentBlock::ServerToolResult {
+                                tool_use_id,
+                                content,
+                                ..
+                            } => {
+                                if !user_text.is_empty() {
+                                    let mut prompt = Prompt::new();
+                                    prompt.push_plain(std::mem::take(&mut user_text));
+                                    messages.push(InputMessage::User {
+                                        content: prompt,
+                                        image_sources: Vec::new(),
+                                    });
+                                }
+                                let tool_text = extract_tool_result_value_text(content);
+                                let mut prompt = Prompt::new();
+                                prompt.push_plain(tool_text);
+                                messages.push(InputMessage::Tool {
+                                    content: prompt,
+                                    image_sources: Vec::new(),
+                                    tool_call_id: Some(tool_use_id.to_string()),
+                                });
+                                emitted_any = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !user_text.is_empty() || !emitted_any {
+                        let mut prompt = Prompt::new();
+                        prompt.push_plain(user_text);
+                        messages.push(InputMessage::User {
+                            content: prompt,
+                            image_sources: Vec::new(),
+                        });
+                    }
+                }
+            },
             Role::Assistant => {
                 let mut content = String::new();
                 let mut reasoning = String::new();
@@ -472,13 +540,15 @@ fn convert_request_to_deepseek_v41(request: &AiRequest) -> Conversation {
                         }
                     }
                 }
-                if let Some(calls) = &item.tool_calls {
-                    for c in calls {
-                        ds_tool_calls.push(DsToolCall {
-                            id: c.id.to_string(),
-                            name: c.name.clone(),
-                            arguments: c.arguments.clone(),
-                        });
+                if ds_tool_calls.is_empty() {
+                    if let Some(calls) = &item.tool_calls {
+                        for c in calls {
+                            ds_tool_calls.push(DsToolCall {
+                                id: c.id.to_string(),
+                                name: c.name.clone(),
+                                arguments: c.arguments.clone(),
+                            });
+                        }
                     }
                 }
 
@@ -530,7 +600,7 @@ fn convert_request_to_deepseek_v41(request: &AiRequest) -> Conversation {
         Some(ThinkingLevel::Medium | ThinkingLevel::High) => (true, Some(ReasoningEffort::High)),
         Some(ThinkingLevel::Xhigh) => (true, Some(ReasoningEffort::Xhigh)),
         Some(ThinkingLevel::Max) => (true, Some(ReasoningEffort::Max)),
-        None => (false, None),
+        None => (response_has_reasoning, None),
     };
 
     let response_format = match request.response_format.as_ref() {
@@ -549,6 +619,26 @@ fn convert_request_to_deepseek_v41(request: &AiRequest) -> Conversation {
         reasoning_effort,
         response_format,
     }
+}
+
+fn extract_tool_result_value_text(content: &serde_json::Value) -> String {
+    if let Some(s) = content.as_str() {
+        return s.to_owned();
+    }
+    if let Some(arr) = content.as_array() {
+        let mut combined = String::new();
+        let mut found_text = false;
+        for elem in arr {
+            if let Some(text) = elem.get("text").and_then(|v| v.as_str()) {
+                combined.push_str(text);
+                found_text = true;
+            }
+        }
+        if found_text {
+            return combined;
+        }
+    }
+    content.to_string()
 }
 
 fn flatten_item_text(content: &MessageContent) -> String {
@@ -576,11 +666,7 @@ fn flatten_tool_result_text(content: &MessageContent) -> String {
                     ContentBlock::Text { text, .. } => out.push_str(text),
                     ContentBlock::ToolResult { content, .. }
                     | ContentBlock::ServerToolResult { content, .. } => {
-                        if let Some(s) = content.as_str() {
-                            out.push_str(s);
-                        } else {
-                            out.push_str(&content.to_string());
-                        }
+                        out.push_str(&extract_tool_result_value_text(content));
                     }
                     _ => {}
                 }
@@ -592,6 +678,7 @@ fn flatten_tool_result_text(content: &MessageContent) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use super::*;
     use stravia_runtime_contract::protocol::ir::{AiItem, Usage};
 
@@ -646,7 +733,7 @@ mod tests {
             ..Usage::default()
         };
         let tampered = store
-            .audit_completed_turn("turn-1", "deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1017", &req, &resp_ok)
+            .audit_completed_turn("turn-1", "prov-a", "deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1017", &req, &resp_ok)
             .expect("should audit deepseek v4.1");
         assert_eq!(tampered.status, TokenAuditStatus::TamperSuspected);
         assert!(tampered.anomalies.iter().any(|a| a.contains("PROMPT_COUNT_MISMATCH")));
@@ -660,10 +747,66 @@ mod tests {
             ..Usage::default()
         };
         let ok = store
-            .audit_completed_turn("turn-2", "deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1017", &req, &resp_ok)
+            .audit_completed_turn("turn-2", "prov-a", "deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1017", &req, &resp_ok)
             .expect("should audit deepseek v4.1");
         assert_eq!(ok.status, TokenAuditStatus::VerifiedOk);
         assert_eq!(ok.prompt_diff, 0);
         assert_eq!(ok.completion_diff, 0);
+    }
+
+    #[test]
+    fn counts_anthropic_user_tool_result_and_handles_missing_usage_and_provider_isolation() {
+        let store = TokenAuditStore::new();
+        let mut req = AiRequest::default();
+        req.model = "deepseek-flash".into();
+        let long_tool_output = "tool output line with enough tokens to matter ".repeat(20);
+        req.items.push(AiItem {
+            role: Role::User,
+            content: MessageContent::Blocks(vec![
+                ContentBlock::ToolResult {
+                    tool_use_id: "call_1".into(),
+                    content: serde_json::Value::String(long_tool_output),
+                    content_kind: None,
+                    is_error: false,
+                    cache_control: None,
+                },
+                ContentBlock::Text {
+                    text: std::sync::Arc::new("Summarize the tool result.".into()),
+                    cache_control: None,
+                },
+            ]),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        });
+
+        let mut resp = AiResponse::new("resp-missing", "deepseek-flash");
+        resp.items.push(AiItem {
+            role: Role::Assistant,
+            content: MessageContent::Text(std::sync::Arc::new("Done.".into())),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        });
+        // Zero usage -> UsageMissing, NOT TamperSuspected
+        resp.usage = Usage::default();
+        let rec_a = store
+            .audit_completed_turn("t1", "prov-a", "deepseek-flash", "deepseek-flash", &req, &resp)
+            .expect("should audit");
+        assert_eq!(rec_a.status, TokenAuditStatus::UsageMissing);
+        assert!(rec_a.local_prompt_tokens > 100, "ToolResult must be counted");
+
+        // Same prompt on prov-b should have local_cache_lcp_tokens == 0 (isolated from prov-a)
+        resp.usage = Usage {
+            prompt_tokens: rec_a.local_prompt_tokens,
+            completion_tokens: rec_a.local_completion_tokens,
+            cache_read_tokens: Some(0),
+            ..Usage::default()
+        };
+        let rec_b = store
+            .audit_completed_turn("t2", "prov-b", "deepseek-flash", "deepseek-flash", &req, &resp)
+            .expect("should audit");
+        assert_eq!(rec_b.local_cache_lcp_tokens, 0);
+        assert_eq!(rec_b.status, TokenAuditStatus::VerifiedOk);
     }
 }

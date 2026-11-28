@@ -622,7 +622,20 @@ function formatSignedDiff(diff: number | null): string {
 function tokenAuditStatusLabel(status: TokenAuditRecord['status']): string {
   if (status === 'verified_ok') return '校验正常'
   if (status === 'tamper_suspected') return '疑似篡改'
+  if (status === 'usage_missing') return '上游未返回 Usage'
   return '缓存异常'
+}
+
+function exceedsPromptTol(rec: TokenAuditRecord): boolean {
+  if (rec.status === 'usage_missing') return false
+  const tol = Math.max(10, Math.ceil(rec.local_prompt_tokens * 0.05))
+  return Math.abs(rec.prompt_diff) > tol
+}
+
+function exceedsCompletionTol(rec: TokenAuditRecord): boolean {
+  if (rec.status === 'usage_missing') return false
+  const tol = Math.max(8, Math.ceil(rec.local_completion_tokens * 0.05))
+  return Math.abs(rec.completion_diff) > tol
 }
 </script>
 
@@ -1055,7 +1068,7 @@ function tokenAuditStatusLabel(status: TokenAuditRecord['status']): string {
     </div>
 
     {#if tokenAuditQuery.isError}
-      <p class="text-sm text-destructive">加载本地分词校验记录失败</p>
+      <p class="text-sm text-destructive">加载本地分词校验记录失败：{localizeBackendErrorMessage(tokenAuditQuery.error)}</p>
     {:else if !tokenAuditQuery.data || tokenAuditQuery.data.length === 0}
       <p class="text-sm text-muted-foreground">
         暂无 DeepSeek-V4.1-Flash-1017（deepseek-flash）校验记录。发起请求后将自动显示本地与上游 Token 对比。
@@ -1080,13 +1093,13 @@ function tokenAuditStatusLabel(status: TokenAuditRecord['status']): string {
                 <td class="whitespace-nowrap px-3 py-2 font-medium">{rec.actual_model}</td>
                 <td class="whitespace-nowrap px-3 py-2">
                   {rec.local_prompt_tokens} / {rec.upstream_prompt_tokens}
-                  <span class={Math.abs(rec.prompt_diff) > 10 ? 'font-semibold text-destructive' : 'text-muted-foreground'}>
+                  <span class={exceedsPromptTol(rec) ? 'font-semibold text-destructive' : 'text-muted-foreground'}>
                     ({formatSignedDiff(rec.prompt_diff)})
                   </span>
                 </td>
                 <td class="whitespace-nowrap px-3 py-2">
                   {rec.local_completion_tokens} / {rec.upstream_completion_tokens}
-                  <span class={Math.abs(rec.completion_diff) > 8 ? 'font-semibold text-destructive' : 'text-muted-foreground'}>
+                  <span class={exceedsCompletionTol(rec) ? 'font-semibold text-destructive' : 'text-muted-foreground'}>
                     ({formatSignedDiff(rec.completion_diff)})
                   </span>
                 </td>
@@ -1102,7 +1115,9 @@ function tokenAuditStatusLabel(status: TokenAuditRecord['status']): string {
                       ? 'font-semibold text-emerald-600'
                       : rec.status === 'tamper_suspected'
                         ? 'font-semibold text-destructive'
-                        : 'font-semibold text-amber-600'}>
+                        : rec.status === 'usage_missing'
+                          ? 'font-semibold text-muted-foreground'
+                          : 'font-semibold text-amber-600'}>
                     {tokenAuditStatusLabel(rec.status)}
                   </span>
                   {#if rec.anomalies.length > 0}

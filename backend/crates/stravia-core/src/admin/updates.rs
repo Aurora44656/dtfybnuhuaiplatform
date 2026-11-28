@@ -20,6 +20,7 @@ use crate::storage::DynStorage;
 const UPDATE_STATE_KEY: &str = "product_update_state";
 const SKIPPED_VERSION_KEY: &str = "product_update_skipped_version";
 pub const UPDATE_CHANNEL_KEY: &str = "product_update_channel";
+pub const AUTO_UPDATE_CHECK_ENABLED_KEY: &str = "product_update_auto_check_enabled";
 const UPDATE_SOURCE_ENV: &str = "STRAVIA_UPDATER_URL";
 const DEFAULT_UPDATE_SOURCE_URL: &str = "https://updater.stravia.cn";
 const MANIFEST_ASSET_NAME: &str = "stravia-updater.json";
@@ -603,10 +604,24 @@ impl UpdateService {
         result
     }
 
+    async fn is_auto_check_enabled(&self) -> anyhow::Result<bool> {
+        let raw = self
+            .storage
+            .settings()
+            .get(AUTO_UPDATE_CHECK_ENABLED_KEY)
+            .await?;
+        Ok(raw
+            .as_deref()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true")))
+    }
+
     async fn check_exclusive(&self, mode: UpdateCheckMode) -> anyhow::Result<UpdateStatus> {
         let now = self.clock.now();
         let channel = self.current_channel().await?;
         let mut state = self.load_state().await?;
+        if mode == UpdateCheckMode::Automatic && !self.is_auto_check_enabled().await? {
+            return self.view(state, channel).await;
+        }
         let cached_channel_matches = match state.channel {
             Some(cached) => cached == channel,
             None => state

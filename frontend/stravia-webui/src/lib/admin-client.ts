@@ -733,7 +733,7 @@ export interface TokenAuditRecord {
   prompt_diff: number
   completion_diff: number
   cache_vs_lcp_diff: number | null
-  status: 'verified_ok' | 'tamper_suspected' | 'cache_anomaly'
+  status: 'verified_ok' | 'tamper_suspected' | 'cache_anomaly' | 'usage_missing'
   anomalies: string[]
 }
 

@@ -23,11 +23,40 @@ import { Progress } from '#lib/components/ui/progress/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { SegmentedControl, type SegmentedControlOption } from '#lib/components/ui/segmented-control/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
+import { Switch } from '#lib/components/ui/switch/index.js'
 import { openExternalUrl } from '#lib/open-external.js'
 import { isPrereleaseVersion, supportsInAppInstallProgress, type UpdateChannel } from '#lib/product-update.js'
 import { getProductUpdateCoordinator } from '#lib/product-update.svelte.js'
 
 const queryClient = useQueryClient()
+
+const AUTO_UPDATE_CHECK_KEY = 'product_update_auto_check_enabled'
+
+const autoUpdateCheckQuery = createQuery(() => ({
+  queryKey: ['setting', AUTO_UPDATE_CHECK_KEY],
+  queryFn: () => admin.settings.get(AUTO_UPDATE_CHECK_KEY),
+}))
+
+const autoUpdateCheckEnabled = $derived(
+  (autoUpdateCheckQuery.data ?? '').trim().toLowerCase() === 'true',
+)
+let savingAutoCheck = $state(false)
+let autoCheckError = $state('')
+
+async function toggleAutoUpdateCheck(nextEnabled: boolean): Promise<void> {
+  if (savingAutoCheck) return
+  savingAutoCheck = true
+  autoCheckError = ''
+  const serialized = nextEnabled ? 'true' : 'false'
+  try {
+    await admin.settings.set(AUTO_UPDATE_CHECK_KEY, serialized)
+    queryClient.setQueryData(['setting', AUTO_UPDATE_CHECK_KEY], serialized)
+  } catch (error) {
+    autoCheckError = localizeBackendErrorMessage(error)
+  } finally {
+    savingAutoCheck = false
+  }
+}
 
 const proxyPreferenceQuery = createQuery(() => ({
   queryKey: ['setting', 'update_proxy_mode'],
@@ -303,10 +332,33 @@ async function checkNow(): Promise<void> {
   <!-- 开发版不检查也不下载更新，更新通道与更新代理偏好与之无关；已保存的偏好值保留。 -->
   {#if !checkUnavailable}
     <SettingRow
+      title="自动检查更新"
+      description="默认关闭；关闭后启动与后台不再自动联网检查软件更新，仍可随时点击上方按钮手动检查。"
+      labelFor="update-auto-check"
+      layout="inline"
+      class={hasVersionNotice ? 'border-t border-border/60' : undefined}>
+      {#if savingAutoCheck}<Spinner class="shrink-0" aria-label={m.settings_saving()} />{/if}
+      <Switch
+        id="update-auto-check"
+        bind:checked={
+          () => autoUpdateCheckEnabled,
+          (checked: boolean) => void toggleAutoUpdateCheck(checked)
+        }
+        disabled={savingAutoCheck || autoUpdateCheckQuery.isPending} />
+    </SettingRow>
+    {#if autoCheckError}
+      <div class="px-4 pb-3">
+        <RequestFailure
+          title="保存自动检查更新设置失败"
+          message={autoCheckError}
+          retry={() => void toggleAutoUpdateCheck(!autoUpdateCheckEnabled)}
+          retrying={savingAutoCheck} />
+      </div>
+    {/if}
+    <SettingRow
       title={m.settings_update_channel()}
       hint={m.settings_update_channel_hint()}
-      description={showPrereleaseFallbackNote ? m.settings_update_channel_prerelease_note() : undefined}
-      class={hasVersionNotice ? 'border-t border-border/60' : undefined}>
+      description={showPrereleaseFallbackNote ? m.settings_update_channel_prerelease_note() : undefined}>
       {#snippet children({ descriptionId })}
         {#if savingChannel}<Spinner class="shrink-0" aria-label={m.settings_saving()} />{/if}
         <SegmentedControl
