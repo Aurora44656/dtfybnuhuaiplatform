@@ -304,6 +304,7 @@ impl Gateway {
         self.lifecycle.shutdown().await;
         self.observation.shutdown().await;
         self.runtime_cache.shutdown().await;
+        crate::token_audit::global_token_audit().flush_on_shutdown();
     }
 
     pub async fn new(config: GatewayConfig) -> anyhow::Result<Self> {
@@ -792,19 +793,47 @@ impl Gateway {
             Vec::new(),
         )
         .await?;
+        // Initialize local token audit persistence from persisted config (default: flush_on_exit).
+        {
+            let raw_cfg = gw
+                .storage
+                .settings()
+                .get(crate::token_audit::TOKEN_AUDIT_CONFIG_KEY)
+                .await
+                .ok()
+                .flatten();
+            let audit_cfg = crate::token_audit::TokenAuditConfig::from_setting(raw_cfg.as_deref());
+            crate::token_audit::global_token_audit().init_storage(&gw.config.data_dir, audit_cfg);
+        }
+
         // 两类周期任务共用起点，避免各自首次轮询的延迟改变错峰相位。
         let maintenance_started_at = tokio::time::Instant::now();
         gw.start_provider_model_sync(maintenance_started_at).await?;
         if gw.config.catalog_background_refresh {
             let catalog_sync = gw.catalog_sync.clone();
+            let storage = gw.storage.clone();
             let cancellation = gw.lifecycle.cancellation.clone();
             gw.lifecycle.spawn(async move {
-                let initial_refresh = tokio::select! {
-                    _ = cancellation.cancelled() => return,
-                    result = catalog_sync.refresh() => result,
+                let is_enabled = |storage: &DynStorage| {
+                    let storage = storage.clone();
+                    async move {
+                        storage
+                            .settings()
+                            .get(crate::token_audit::BG_CATALOG_REFRESH_KEY)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+                    }
                 };
-                if let Err(error) = initial_refresh {
-                    tracing::warn!(error = ?error, "provider catalog startup refresh failed");
+                if is_enabled(&storage).await {
+                    let initial_refresh = tokio::select! {
+                        _ = cancellation.cancelled() => return,
+                        result = catalog_sync.refresh() => result,
+                    };
+                    if let Err(error) = initial_refresh {
+                        tracing::warn!(error = ?error, "provider catalog startup refresh failed");
+                    }
                 }
 
                 let mut interval = tokio::time::interval(provider_catalog::REFRESH_INTERVAL);
@@ -816,6 +845,9 @@ impl Gateway {
                     tokio::select! {
                         _ = cancellation.cancelled() => return,
                         _ = interval.tick() => {}
+                    }
+                    if !is_enabled(&storage).await {
+                        continue;
                     }
                     let refresh = tokio::select! {
                         _ = cancellation.cancelled() => return,
@@ -845,12 +877,22 @@ impl Gateway {
                     if let Err(error) = check {
                         tracing::warn!(error = ?error, "background product update check failed");
                     }
-                    let refresh = tokio::select! {
-                        _ = cancellation.cancelled() => return,
-                        result = gw_refresh.marketplace.refresh_due(&gw_refresh) => result,
-                    };
-                    if let Err(error) = refresh {
-                        tracing::warn!(error = ?error, "plugin marketplace refresh failed");
+                    let marketplace_auto_enabled = gw_refresh
+                        .storage
+                        .settings()
+                        .get(crate::token_audit::BG_MARKETPLACE_REFRESH_KEY)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+                    if marketplace_auto_enabled {
+                        let refresh = tokio::select! {
+                            _ = cancellation.cancelled() => return,
+                            result = gw_refresh.marketplace.refresh_due(&gw_refresh) => result,
+                        };
+                        if let Err(error) = refresh {
+                            tracing::warn!(error = ?error, "plugin marketplace refresh failed");
+                        }
                     }
                 }
             });
@@ -900,8 +942,19 @@ impl Gateway {
                     admin::provider_allowance::SAMPLE_INTERVAL,
                     move || {
                         let admin = gw_sample.admin();
+                        let storage = gw_sample.storage.clone();
                         let samples = gw_sample.allowance_samples.clone();
                         async move {
+                            let auto_sync_enabled = storage
+                                .settings()
+                                .get(crate::token_audit::BG_PROVIDER_SYNC_KEY)
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+                            if !auto_sync_enabled {
+                                return Ok(());
+                            }
                             let refresh =
                                 admin.list_provider_allowances().await.map(|_snapshots| ());
                             samples

@@ -737,6 +737,35 @@ export interface TokenAuditRecord {
   anomalies: string[]
 }
 
+export type TokenAuditStorageMode = 'memory_only' | 'flush_on_exit' | 'persistent'
+
+export interface TokenAuditConfig {
+  storage_mode: TokenAuditStorageMode
+  unlimited_memory: boolean
+  max_memory_mb: number
+  enable_ttl: boolean
+  ttl_minutes: number
+  unlimited_records: boolean
+  max_records: number
+}
+
+export interface TokenAuditStats {
+  storage_mode: TokenAuditStorageMode
+  record_count: number
+  block_count: number
+  estimated_memory_bytes: number
+  last_flushed_at: string | null
+  snapshot_exists: boolean
+}
+
 export function listTokenAudits(): Promise<TokenAuditRecord[]> {
   return request<TokenAuditRecord[]>('GET', '/token-audit')
+}
+
+export const tokenAuditApi = {
+  getConfig: () => request<TokenAuditConfig>('GET', '/token-audit/config'),
+  setConfig: (config: TokenAuditConfig) => request<TokenAuditConfig>('PUT', '/token-audit/config', config),
+  stats: () => request<TokenAuditStats>('GET', '/token-audit/stats'),
+  flush: () => request<TokenAuditStats>('POST', '/token-audit/flush'),
+  clear: () => request<TokenAuditStats>('POST', '/token-audit/clear'),
 }

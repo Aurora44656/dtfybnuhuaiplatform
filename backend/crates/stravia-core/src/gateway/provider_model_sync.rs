@@ -146,6 +146,17 @@ impl Gateway {
                     _ = gw.lifecycle.cancellation.cancelled() => return,
                     _ = interval.tick() => {}
                 }
+                let auto_sync_enabled = gw
+                    .storage
+                    .settings()
+                    .get(crate::token_audit::BG_PROVIDER_SYNC_KEY)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+                if !auto_sync_enabled {
+                    continue;
+                }
                 let cutoff = (chrono::Utc::now() - chrono::Duration::days(90)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
                 if let Err(error) = gw.storage.provider_models().prune_changes(&cutoff).await {
                     tracing::warn!(error = ?error, "model change retention cleanup failed");

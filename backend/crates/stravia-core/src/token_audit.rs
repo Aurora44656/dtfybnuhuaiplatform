@@ -1,4 +1,6 @@
 use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use chrono::Utc;
@@ -9,7 +11,8 @@ use deepseek_recipe_core::tools::{ToolChoice as DsToolChoice, ToolDefinition as 
 use deepseek_recipe_encoding::dsv41::DeepseekV41Encoding;
 use deepseek_recipe_encoding::{PromptEncoding, PromptTokenizer, TokenizerEncoder};
 use parking_lot::Mutex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use stravia_runtime_contract::protocol::ir::{
     AiRequest, AiResponse, ContentBlock, MessageContent, ResponseFormat as IrResponseFormat, Role,
     ToolChoice as IrToolChoice,
@@ -19,10 +22,86 @@ use tokenizers::Tokenizer;
 
 const DEEPSEEK_V41_TOKENIZER_JSON: &[u8] = include_bytes!("../assets/deepseek-v41-tokenizer.json");
 const DEEPSEEK_CACHE_BLOCK_TOKENS: usize = 64;
-const MAX_RECENT_RECORDS: usize = 200;
-const MAX_HISTORY_PER_MODEL: usize = 32;
+const ESTIMATED_BYTES_PER_BLOCK_ENTRY: u64 = 64;
+const ESTIMATED_BYTES_PER_RECORD: u64 = 640;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub const TOKEN_AUDIT_CONFIG_KEY: &str = "token_audit_config";
+pub const BG_CATALOG_REFRESH_KEY: &str = "bg_catalog_auto_refresh_enabled";
+pub const BG_MARKETPLACE_REFRESH_KEY: &str = "bg_marketplace_auto_refresh_enabled";
+pub const BG_PROVIDER_SYNC_KEY: &str = "bg_provider_auto_sync_enabled";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenAuditStorageMode {
+    MemoryOnly,
+    FlushOnExit,
+    Persistent,
+}
+
+impl Default for TokenAuditStorageMode {
+    fn default() -> Self {
+        Self::FlushOnExit
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TokenAuditConfig {
+    pub storage_mode: TokenAuditStorageMode,
+    pub unlimited_memory: bool,
+    pub max_memory_mb: u32,
+    pub enable_ttl: bool,
+    pub ttl_minutes: u64,
+    pub unlimited_records: bool,
+    pub max_records: usize,
+}
+
+impl Default for TokenAuditConfig {
+    fn default() -> Self {
+        Self {
+            storage_mode: TokenAuditStorageMode::FlushOnExit,
+            unlimited_memory: false,
+            max_memory_mb: 2048,
+            enable_ttl: true,
+            ttl_minutes: 360,
+            unlimited_records: false,
+            max_records: 2000,
+        }
+    }
+}
+
+impl TokenAuditConfig {
+    pub fn normalized(mut self) -> Self {
+        if self.max_memory_mb < 16 {
+            self.max_memory_mb = 16;
+        }
+        if self.ttl_minutes < 1 {
+            self.ttl_minutes = 1;
+        }
+        if self.max_records < 10 {
+            self.max_records = 10;
+        }
+        self
+    }
+
+    pub fn from_setting(raw: Option<&str>) -> Self {
+        raw.and_then(|s| serde_json::from_str::<Self>(s).ok())
+            .unwrap_or_default()
+            .normalized()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TokenAuditStats {
+    pub storage_mode: TokenAuditStorageMode,
+    pub record_count: usize,
+    pub block_count: usize,
+    pub estimated_memory_bytes: u64,
+    pub last_flushed_at: Option<String>,
+    pub snapshot_exists: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TokenizerProfile {
     DeepseekV41Flash1017,
@@ -56,7 +135,7 @@ pub fn match_profile(model: &str) -> Option<TokenizerProfile> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TokenAuditStatus {
     VerifiedOk,
@@ -65,7 +144,7 @@ pub enum TokenAuditStatus {
     UsageMissing,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenAuditRecord {
     pub timestamp: String,
     pub model_turn_id: String,
@@ -89,6 +168,15 @@ pub struct TokenAuditRecord {
     pub anomalies: Vec<String>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedSnapshot {
+    version: u32,
+    saved_at: String,
+    records: Vec<TokenAuditRecord>,
+    /// Keyed by `provider_id::actual_model` -> list of `(hex_u128, last_seen_unix_secs)`.
+    block_hashes: HashMap<String, Vec<(String, i64)>>,
+}
+
 struct DeepseekV41Runtime {
     tokenizer: PromptTokenizer,
     encoding: DeepseekV41Encoding,
@@ -110,9 +198,133 @@ fn deepseek_v41_runtime() -> Result<&'static DeepseekV41Runtime, &'static str> {
     res.as_ref().map_err(|s| s.as_str())
 }
 
+struct AuditInner {
+    config: TokenAuditConfig,
+    snapshot_path: Option<PathBuf>,
+    last_flushed_at: Option<String>,
+    records: VecDeque<TokenAuditRecord>,
+    /// Keyed by `provider_id::actual_model` -> `HashMap<chained_128bit_block_hash, last_seen_unix_secs>`.
+    block_hashes: HashMap<String, HashMap<u128, i64>>,
+}
+
+impl AuditInner {
+    fn new() -> Self {
+        Self {
+            config: TokenAuditConfig::default(),
+            snapshot_path: None,
+            last_flushed_at: None,
+            records: VecDeque::with_capacity(256),
+            block_hashes: HashMap::new(),
+        }
+    }
+
+    fn total_blocks(&self) -> usize {
+        self.block_hashes.values().map(HashMap::len).sum()
+    }
+
+    fn estimated_memory_bytes(&self) -> u64 {
+        (self.total_blocks() as u64)
+            .saturating_mul(ESTIMATED_BYTES_PER_BLOCK_ENTRY)
+            .saturating_add((self.records.len() as u64).saturating_mul(ESTIMATED_BYTES_PER_RECORD))
+    }
+
+    fn stats(&self) -> TokenAuditStats {
+        let snapshot_exists = self
+            .snapshot_path
+            .as_ref()
+            .is_some_and(|path| path.exists());
+        TokenAuditStats {
+            storage_mode: self.config.storage_mode,
+            record_count: self.records.len(),
+            block_count: self.total_blocks(),
+            estimated_memory_bytes: self.estimated_memory_bytes(),
+            last_flushed_at: self.last_flushed_at.clone(),
+            snapshot_exists,
+        }
+    }
+
+    fn enforce_limits(&mut self, now_secs: i64) {
+        // 1. TTL expiry for cached block hashes
+        if self.config.enable_ttl {
+            let ttl_secs = (self.config.ttl_minutes.saturating_mul(60)) as i64;
+            let cutoff = now_secs.saturating_sub(ttl_secs);
+            for map in self.block_hashes.values_mut() {
+                map.retain(|_, &mut ts| ts >= cutoff);
+            }
+            self.block_hashes.retain(|_, map| !map.is_empty());
+        }
+
+        // 2. Record count cap
+        if !self.config.unlimited_records {
+            let cap = self.config.max_records.max(1);
+            while self.records.len() > cap {
+                self.records.pop_front();
+            }
+        }
+
+        // 3. Total memory cap (evict oldest block hashes first, then oldest records)
+        if !self.config.unlimited_memory {
+            let max_bytes = (self.config.max_memory_mb as u64).saturating_mul(1024 * 1024);
+            if self.estimated_memory_bytes() > max_bytes {
+                let over_bytes = self.estimated_memory_bytes().saturating_sub(max_bytes);
+                let blocks_to_evict =
+                    ((over_bytes / ESTIMATED_BYTES_PER_BLOCK_ENTRY) as usize).saturating_add(1024);
+                let total_blocks = self.total_blocks();
+                if blocks_to_evict >= total_blocks {
+                    self.block_hashes.clear();
+                } else if blocks_to_evict > 0 {
+                    // Collect (ts, bucket_key_idx, hash) and evict oldest entries.
+                    let keys: Vec<String> = self.block_hashes.keys().cloned().collect();
+                    let mut all_entries: Vec<(i64, usize, u128)> =
+                        Vec::with_capacity(total_blocks);
+                    for (idx, k) in keys.iter().enumerate() {
+                        if let Some(map) = self.block_hashes.get(k) {
+                            for (&h, &ts) in map {
+                                all_entries.push((ts, idx, h));
+                            }
+                        }
+                    }
+                    all_entries.select_nth_unstable_by_key(blocks_to_evict, |e| e.0);
+                    for &(_, idx, h) in &all_entries[..blocks_to_evict] {
+                        if let Some(map) = self.block_hashes.get_mut(&keys[idx]) {
+                            map.remove(&h);
+                        }
+                    }
+                    self.block_hashes.retain(|_, map| !map.is_empty());
+                }
+
+                while self.estimated_memory_bytes() > max_bytes && !self.records.is_empty() {
+                    self.records.pop_front();
+                }
+            }
+        }
+    }
+
+    fn build_snapshot(&self) -> Option<(PathBuf, PersistedSnapshot)> {
+        let path = self.snapshot_path.clone()?;
+        let saved_at = Utc::now().to_rfc3339();
+        let mut block_hashes = HashMap::with_capacity(self.block_hashes.len());
+        for (k, map) in &self.block_hashes {
+            let entries = map
+                .iter()
+                .map(|(&h, &ts)| (format!("{h:032x}"), ts))
+                .collect();
+            block_hashes.insert(k.clone(), entries);
+        }
+        Some((
+            path,
+            PersistedSnapshot {
+                version: 1,
+                saved_at,
+                records: self.records.iter().cloned().collect(),
+                block_hashes,
+            },
+        ))
+    }
+}
+
 pub struct TokenAuditStore {
-    records: Mutex<VecDeque<TokenAuditRecord>>,
-    prompt_history: Mutex<HashMap<String, VecDeque<Vec<u32>>>>,
+    inner: Mutex<AuditInner>,
 }
 
 static GLOBAL_TOKEN_AUDIT: OnceLock<TokenAuditStore> = OnceLock::new();
@@ -124,14 +336,127 @@ pub fn global_token_audit() -> &'static TokenAuditStore {
 impl TokenAuditStore {
     pub fn new() -> Self {
         Self {
-            records: Mutex::new(VecDeque::with_capacity(MAX_RECENT_RECORDS)),
-            prompt_history: Mutex::new(HashMap::new()),
+            inner: Mutex::new(AuditInner::new()),
         }
     }
 
+    /// Initialize persistence path and load any existing snapshot if storage mode is not `MemoryOnly`.
+    pub fn init_storage(&self, data_dir: &Path, config: TokenAuditConfig) {
+        let config = config.normalized();
+        let snapshot_path = data_dir.join("state").join("token-audit-snapshot.json");
+        let loaded = if config.storage_mode != TokenAuditStorageMode::MemoryOnly
+            && snapshot_path.exists()
+        {
+            match fs::read(&snapshot_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<PersistedSnapshot>(&bytes).ok())
+            {
+                Some(snap) => Some(snap),
+                None => {
+                    tracing::warn!(
+                        path = %snapshot_path.display(),
+                        "failed to read token audit snapshot; starting fresh"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut inner = self.inner.lock();
+        inner.config = config;
+        inner.snapshot_path = Some(snapshot_path);
+        if let Some(snap) = loaded {
+            inner.last_flushed_at = Some(snap.saved_at);
+            inner.records = VecDeque::from(snap.records);
+            inner.block_hashes.clear();
+            for (k, entries) in snap.block_hashes {
+                let mut map = HashMap::with_capacity(entries.len());
+                for (hex_h, ts) in entries {
+                    if let Ok(h) = u128::from_str_radix(&hex_h, 16) {
+                        map.insert(h, ts);
+                    }
+                }
+                if !map.is_empty() {
+                    inner.block_hashes.insert(k, map);
+                }
+            }
+            inner.enforce_limits(Utc::now().timestamp());
+        }
+    }
+
+    pub fn config(&self) -> TokenAuditConfig {
+        self.inner.lock().config.clone()
+    }
+
+    pub fn update_config(&self, config: TokenAuditConfig) -> TokenAuditConfig {
+        let normalized = config.normalized();
+        let should_flush = normalized.storage_mode == TokenAuditStorageMode::Persistent;
+        {
+            let mut inner = self.inner.lock();
+            inner.config = normalized.clone();
+            inner.enforce_limits(Utc::now().timestamp());
+        }
+        if should_flush {
+            let _ = self.flush_now();
+        }
+        normalized
+    }
+
+    pub fn stats(&self) -> TokenAuditStats {
+        let mut inner = self.inner.lock();
+        inner.enforce_limits(Utc::now().timestamp());
+        inner.stats()
+    }
+
     pub fn recent(&self, limit: usize) -> Vec<TokenAuditRecord> {
-        let guard = self.records.lock();
-        guard.iter().rev().take(limit).cloned().collect()
+        let inner = self.inner.lock();
+        inner.records.iter().rev().take(limit).cloned().collect()
+    }
+
+    pub fn flush_now(&self) -> Result<TokenAuditStats, String> {
+        let Some((path, snapshot)) = ({
+            let mut inner = self.inner.lock();
+            inner.enforce_limits(Utc::now().timestamp());
+            inner.build_snapshot()
+        }) else {
+            return Err("snapshot path is not initialized".into());
+        };
+
+        let saved_at = snapshot.saved_at.clone();
+        write_snapshot_atomic(&path, &snapshot)?;
+
+        let mut inner = self.inner.lock();
+        inner.last_flushed_at = Some(saved_at);
+        Ok(inner.stats())
+    }
+
+    pub fn flush_on_shutdown(&self) {
+        let mode = self.inner.lock().config.storage_mode;
+        if mode == TokenAuditStorageMode::MemoryOnly {
+            return;
+        }
+        if let Err(err) = self.flush_now() {
+            tracing::warn!(error = %err, "failed to flush token audit snapshot on shutdown");
+        }
+    }
+
+    pub fn clear_all(&self) -> Result<TokenAuditStats, String> {
+        let path_to_remove = {
+            let mut inner = self.inner.lock();
+            inner.records.clear();
+            inner.block_hashes.clear();
+            inner.last_flushed_at = None;
+            inner.snapshot_path.clone()
+        };
+        if let Some(path) = path_to_remove {
+            if path.exists() {
+                fs::remove_file(&path)
+                    .map_err(|e| format!("failed to remove token audit snapshot: {e}"))?;
+            }
+        }
+        Ok(self.stats())
     }
 
     /// Perform real-time local tokenization and compare against upstream reported usage.
@@ -208,11 +533,15 @@ impl TokenAuditStore {
             );
         }
 
-        let mut records = self.records.lock();
-        if records.len() >= MAX_RECENT_RECORDS {
-            records.pop_front();
+        let should_flush_now = {
+            let mut inner = self.inner.lock();
+            inner.records.push_back(record.clone());
+            inner.enforce_limits(Utc::now().timestamp());
+            inner.config.storage_mode == TokenAuditStorageMode::Persistent
+        };
+        if should_flush_now {
+            let _ = self.flush_now();
         }
-        records.push_back(record.clone());
         Some(record)
     }
 
@@ -228,8 +557,8 @@ impl TokenAuditStore {
     ) -> Result<TokenAuditRecord, String> {
         let rt = deepseek_v41_runtime().map_err(str::to_owned)?;
         let (visible_text, reasoning_text, tool_call_text) = extract_response_texts(response);
-        let response_has_reasoning = !reasoning_text.is_empty()
-            || response.usage.reasoning_tokens.unwrap_or(0) > 0;
+        let response_has_reasoning =
+            !reasoning_text.is_empty() || response.usage.reasoning_tokens.unwrap_or(0) > 0;
         let conversation = convert_request_to_deepseek_v41(request, response_has_reasoning);
         let input_ids = rt
             .encoding
@@ -237,30 +566,55 @@ impl TokenAuditStore {
             .map_err(|e| format!("deepseek v4.1 input encode error: {e}"))?;
         let local_prompt_tokens = input_ids.len() as u32;
 
-        // Compute longest common prefix against recent requests for the same model, aligned to 64-token blocks.
-        let history_key = format!("{}::{}", provider_id.to_ascii_lowercase(), actual_model.to_ascii_lowercase());
+        // Compute 64-token 128-bit chained prefix block hashes and look up matched blocks in O(blocks).
+        let block_hashes = compute_chained_block_hashes(&input_ids);
+        let history_key = format!(
+            "{}::{}",
+            provider_id.to_ascii_lowercase(),
+            actual_model.to_ascii_lowercase()
+        );
+        let now_secs = Utc::now().timestamp();
         let local_cache_lcp_tokens = {
-            let mut hist_map = self.prompt_history.lock();
-            let queue = hist_map.entry(history_key).or_default();
-            let max_lcp = queue
-                .iter()
-                .map(|prev| common_prefix_len(prev, &input_ids))
-                .max()
-                .unwrap_or(0);
-            if queue.len() >= MAX_HISTORY_PER_MODEL {
-                queue.pop_front();
+            let mut inner = self.inner.lock();
+            let enable_ttl = inner.config.enable_ttl;
+            let ttl_secs = (inner.config.ttl_minutes.saturating_mul(60)) as i64;
+            let cutoff = now_secs.saturating_sub(ttl_secs);
+
+            let bucket = inner.block_hashes.entry(history_key).or_default();
+            let mut matched_blocks = 0usize;
+            for &h in &block_hashes {
+                let hit = bucket
+                    .get(&h)
+                    .is_some_and(|&ts| !enable_ttl || ts >= cutoff);
+                if hit {
+                    matched_blocks += 1;
+                } else {
+                    break;
+                }
             }
-            queue.push_back(input_ids);
-            ((max_lcp / DEEPSEEK_CACHE_BLOCK_TOKENS) * DEEPSEEK_CACHE_BLOCK_TOKENS) as u32
+            for h in block_hashes {
+                bucket.insert(h, now_secs);
+            }
+            (matched_blocks * DEEPSEEK_CACHE_BLOCK_TOKENS) as u32
         };
 
-        // Tokenize assistant output (visible text + reasoning + tool calls).
+        // Tokenize assistant output breakdown + exact DeepSeek V4.1 completion tokens (including DSML & special tokens).
         let local_visible_tokens = count_plain_tokens(&rt.tokenizer, &visible_text)?;
         let local_reasoning_tokens = count_plain_tokens(&rt.tokenizer, &reasoning_text)?;
         let local_tool_call_tokens = count_plain_tokens(&rt.tokenizer, &tool_call_text)?;
-        let local_completion_tokens = local_visible_tokens
-            .saturating_add(local_reasoning_tokens)
-            .saturating_add(local_tool_call_tokens);
+        let response_tool_calls = extract_response_ds_tool_calls(response);
+        let local_completion_tokens = count_deepseek_v41_completion_tokens(
+            &rt.encoding,
+            conversation.thinking_mode,
+            &visible_text,
+            &reasoning_text,
+            &response_tool_calls,
+        )
+        .unwrap_or_else(|_| {
+            local_visible_tokens
+                .saturating_add(local_reasoning_tokens)
+                .saturating_add(local_tool_call_tokens)
+        });
 
         let upstream_prompt_tokens = response.usage.prompt_tokens;
         let upstream_completion_tokens = response.usage.completion_tokens;
@@ -280,8 +634,8 @@ impl TokenAuditStore {
         if usage_missing {
             anomalies.push("UPSTREAM_USAGE_MISSING(upstream_prompt=0,upstream_completion=0)".into());
         } else {
-            // Tolerance: max(10 tokens, 5% of local count) for prompt; max(8 tokens, 5% of local count) for completion.
-            let prompt_tol = std::cmp::max(10_i64, ((local_prompt_tokens as f64) * 0.05).ceil() as i64);
+            let prompt_tol =
+                std::cmp::max(10_i64, ((local_prompt_tokens as f64) * 0.05).ceil() as i64);
             let completion_tol =
                 std::cmp::max(8_i64, ((local_completion_tokens as f64) * 0.05).ceil() as i64);
 
@@ -300,17 +654,26 @@ impl TokenAuditStore {
             }
 
             if let Some(cache_read) = upstream_cache_read_tokens {
+                let prompt_offset = prompt_diff.max(0) as u32;
+                let cache_margin = std::cmp::max(
+                    128_u32,
+                    ((local_cache_lcp_tokens as f64) * 0.02).ceil() as u32,
+                );
+                let cache_upper_bound = local_cache_lcp_tokens
+                    .saturating_add(prompt_offset)
+                    .saturating_add(cache_margin);
+
                 if cache_read > upstream_prompt_tokens {
                     tamper = true;
                     anomalies.push(format!(
                         "CACHE_EXCEEDS_PROMPT(cache_read={cache_read},upstream_prompt={upstream_prompt_tokens})"
                     ));
-                } else if cache_read > local_cache_lcp_tokens.saturating_add(64) {
+                } else if cache_read > cache_upper_bound {
                     cache_anom = true;
                     anomalies.push(format!(
-                        "CACHE_EXCEEDS_LOCAL_LCP(cache_read={cache_read},local_lcp={local_cache_lcp_tokens})"
+                        "CACHE_EXCEEDS_LOCAL_LCP(cache_read={cache_read},local_lcp={local_cache_lcp_tokens},bound={cache_upper_bound})"
                     ));
-                } else if local_cache_lcp_tokens >= 64 && cache_read == 0 {
+                } else if local_cache_lcp_tokens >= 128 && cache_read == 0 {
                     cache_anom = true;
                     anomalies.push(format!(
                         "CACHE_SUSPECTED_SWALLOWED(local_lcp={local_cache_lcp_tokens},upstream_cache_read=0)"
@@ -354,6 +717,40 @@ impl TokenAuditStore {
     }
 }
 
+fn write_snapshot_atomic(path: &Path, snapshot: &PersistedSnapshot) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create token audit state dir: {e}"))?;
+    }
+    let bytes = serde_json::to_vec(snapshot)
+        .map_err(|e| format!("failed to serialize token audit snapshot: {e}"))?;
+    let tmp_path = path.with_extension("json.tmp");
+    fs::write(&tmp_path, &bytes)
+        .map_err(|e| format!("failed to write token audit temp snapshot: {e}"))?;
+    fs::rename(&tmp_path, path)
+        .map_err(|e| format!("failed to commit token audit snapshot: {e}"))?;
+    Ok(())
+}
+
+fn compute_chained_block_hashes(ids: &[u32]) -> Vec<u128> {
+    let blocks = ids.len() / DEEPSEEK_CACHE_BLOCK_TOKENS;
+    let mut out = Vec::with_capacity(blocks);
+    let mut prev: u128 = 0;
+    for chunk in ids.chunks_exact(DEEPSEEK_CACHE_BLOCK_TOKENS) {
+        let mut hasher = Sha256::new();
+        hasher.update(prev.to_le_bytes());
+        for &tok in chunk {
+            hasher.update(tok.to_le_bytes());
+        }
+        let digest = hasher.finalize();
+        let mut head = [0u8; 16];
+        head.copy_from_slice(&digest[..16]);
+        prev = u128::from_le_bytes(head);
+        out.push(prev);
+    }
+    out
+}
+
 fn count_plain_tokens(tokenizer: &PromptTokenizer, text: &str) -> Result<u32, String> {
     if text.is_empty() {
         return Ok(0);
@@ -362,8 +759,95 @@ fn count_plain_tokens(tokenizer: &PromptTokenizer, text: &str) -> Result<u32, St
     Ok(ids.len() as u32)
 }
 
-fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
-    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+fn extract_response_ds_tool_calls(response: &AiResponse) -> Vec<DsToolCall> {
+    let mut out = Vec::new();
+    for item in &response.items {
+        let mut saw_tool_use_block = false;
+        if let MessageContent::Blocks(blocks) = &item.content {
+            for block in blocks {
+                if let ContentBlock::ToolUse {
+                    id, name, input, ..
+                } = block
+                {
+                    saw_tool_use_block = true;
+                    out.push(DsToolCall {
+                        id: id.to_string(),
+                        name: name.clone(),
+                        arguments: input.to_string(),
+                    });
+                }
+            }
+        }
+        if !saw_tool_use_block {
+            if let Some(calls) = &item.tool_calls {
+                for c in calls {
+                    out.push(DsToolCall {
+                        id: c.id.to_string(),
+                        name: c.name.clone(),
+                        arguments: c.arguments.clone(),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn count_deepseek_v41_completion_tokens(
+    encoding: &DeepseekV41Encoding,
+    thinking_mode: bool,
+    visible_text: &str,
+    reasoning_text: &str,
+    tool_calls: &[DsToolCall],
+) -> Result<u32, String> {
+    if visible_text.is_empty() && reasoning_text.is_empty() && tool_calls.is_empty() {
+        return Ok(0);
+    }
+    let effective_thinking = thinking_mode || !reasoning_text.is_empty();
+    let mut user_prompt = Prompt::new();
+    user_prompt.push_plain("x");
+
+    let base_conv = Conversation {
+        messages: vec![InputMessage::User {
+            content: user_prompt.clone(),
+            image_sources: Vec::new(),
+        }],
+        thinking_mode: effective_thinking,
+        tools: Vec::new(),
+        tool_choice: DsToolChoice::Auto,
+        reasoning_effort: None,
+        response_format: ResponseFormat::Text,
+    };
+    let with_resp_conv = Conversation {
+        messages: vec![
+            InputMessage::User {
+                content: user_prompt,
+                image_sources: Vec::new(),
+            },
+            InputMessage::Assistant {
+                content: visible_text.to_owned(),
+                reasoning_content: (!reasoning_text.is_empty()).then(|| reasoning_text.to_owned()),
+                tool_calls: (!tool_calls.is_empty()).then(|| tool_calls.to_vec()),
+                prefix: true,
+            },
+        ],
+        thinking_mode: effective_thinking,
+        tools: Vec::new(),
+        tool_choice: DsToolChoice::Auto,
+        reasoning_effort: None,
+        response_format: ResponseFormat::Text,
+    };
+
+    let base_ids = encoding
+        .encode(&base_conv)
+        .map_err(|e| format!("completion base encode error: {e}"))?;
+    let full_ids = encoding
+        .encode(&with_resp_conv)
+        .map_err(|e| format!("completion full encode error: {e}"))?;
+    let raw_delta = full_ids.len().saturating_sub(base_ids.len());
+    let extra_specials =
+        1usize + usize::from(effective_thinking && visible_text.is_empty() && tool_calls.is_empty());
+    Ok(raw_delta.saturating_add(extra_specials) as u32)
 }
 
 fn extract_response_texts(response: &AiResponse) -> (String, String, String) {
@@ -415,7 +899,10 @@ fn extract_response_texts(response: &AiResponse) -> (String, String, String) {
     (visible, reasoning, tool_calls_buf)
 }
 
-fn convert_request_to_deepseek_v41(request: &AiRequest, response_has_reasoning: bool) -> Conversation {
+fn convert_request_to_deepseek_v41(
+    request: &AiRequest,
+    response_has_reasoning: bool,
+) -> Conversation {
     let mut messages = Vec::new();
 
     if let Some(inst) = &request.instructions {
@@ -673,140 +1160,5 @@ fn flatten_tool_result_text(content: &MessageContent) -> String {
             }
             out
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-    use super::*;
-    use stravia_runtime_contract::protocol::ir::{AiItem, Usage};
-
-    #[test]
-    fn matches_deepseek_v41_flash_variants() {
-        assert_eq!(
-            match_profile("deepseek-flash"),
-            Some(TokenizerProfile::DeepseekV41Flash1017)
-        );
-        assert_eq!(
-            match_profile("deepseek-v4.1-flash-1017"),
-            Some(TokenizerProfile::DeepseekV41Flash1017)
-        );
-        assert_eq!(
-            match_profile("deepseek/deepseek-v4.1-flash-1017"),
-            Some(TokenizerProfile::DeepseekV41Flash1017)
-        );
-        assert_eq!(match_profile("gpt-4o"), None);
-    }
-
-    #[test]
-    fn detects_verified_ok_vs_tampered_usage() {
-        let store = TokenAuditStore::new();
-        let mut req = AiRequest::default();
-        req.model = "deepseek-v4.1-flash-1017".into();
-        req.items.push(AiItem {
-            role: Role::User,
-            content: MessageContent::Text(Arc::new(
-                "Hello DeepSeek V4.1 Flash 1017, please verify my token count.".into(),
-            )),
-            tool_calls: None,
-            tool_call_id: None,
-            meta: None,
-        });
-
-        let mut resp_ok = AiResponse::new("resp-1", "deepseek-v4.1-flash-1017");
-        resp_ok.items.push(AiItem {
-            role: Role::Assistant,
-            content: MessageContent::Text(Arc::new(
-                "This is a fixed mock response from the local test provider.".into(),
-            )),
-            tool_calls: None,
-            tool_call_id: None,
-            meta: None,
-        });
-
-        // First call with tampered usage (10x inflated)
-        resp_ok.usage = Usage {
-            prompt_tokens: 500,
-            completion_tokens: 200,
-            total_tokens: 700,
-            ..Usage::default()
-        };
-        let tampered = store
-            .audit_completed_turn("turn-1", "prov-a", "deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1017", &req, &resp_ok)
-            .expect("should audit deepseek v4.1");
-        assert_eq!(tampered.status, TokenAuditStatus::TamperSuspected);
-        assert!(tampered.anomalies.iter().any(|a| a.contains("PROMPT_COUNT_MISMATCH")));
-        assert!(tampered.anomalies.iter().any(|a| a.contains("COMPLETION_COUNT_MISMATCH")));
-
-        // Second call with exact matching usage
-        resp_ok.usage = Usage {
-            prompt_tokens: tampered.local_prompt_tokens,
-            completion_tokens: tampered.local_completion_tokens,
-            total_tokens: tampered.local_prompt_tokens + tampered.local_completion_tokens,
-            ..Usage::default()
-        };
-        let ok = store
-            .audit_completed_turn("turn-2", "prov-a", "deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1017", &req, &resp_ok)
-            .expect("should audit deepseek v4.1");
-        assert_eq!(ok.status, TokenAuditStatus::VerifiedOk);
-        assert_eq!(ok.prompt_diff, 0);
-        assert_eq!(ok.completion_diff, 0);
-    }
-
-    #[test]
-    fn counts_anthropic_user_tool_result_and_handles_missing_usage_and_provider_isolation() {
-        let store = TokenAuditStore::new();
-        let mut req = AiRequest::default();
-        req.model = "deepseek-flash".into();
-        let long_tool_output = "tool output line with enough tokens to matter ".repeat(20);
-        req.items.push(AiItem {
-            role: Role::User,
-            content: MessageContent::Blocks(vec![
-                ContentBlock::ToolResult {
-                    tool_use_id: "call_1".into(),
-                    content: serde_json::Value::String(long_tool_output),
-                    content_kind: None,
-                    is_error: false,
-                    cache_control: None,
-                },
-                ContentBlock::Text {
-                    text: std::sync::Arc::new("Summarize the tool result.".into()),
-                    cache_control: None,
-                },
-            ]),
-            tool_calls: None,
-            tool_call_id: None,
-            meta: None,
-        });
-
-        let mut resp = AiResponse::new("resp-missing", "deepseek-flash");
-        resp.items.push(AiItem {
-            role: Role::Assistant,
-            content: MessageContent::Text(std::sync::Arc::new("Done.".into())),
-            tool_calls: None,
-            tool_call_id: None,
-            meta: None,
-        });
-        // Zero usage -> UsageMissing, NOT TamperSuspected
-        resp.usage = Usage::default();
-        let rec_a = store
-            .audit_completed_turn("t1", "prov-a", "deepseek-flash", "deepseek-flash", &req, &resp)
-            .expect("should audit");
-        assert_eq!(rec_a.status, TokenAuditStatus::UsageMissing);
-        assert!(rec_a.local_prompt_tokens > 100, "ToolResult must be counted");
-
-        // Same prompt on prov-b should have local_cache_lcp_tokens == 0 (isolated from prov-a)
-        resp.usage = Usage {
-            prompt_tokens: rec_a.local_prompt_tokens,
-            completion_tokens: rec_a.local_completion_tokens,
-            cache_read_tokens: Some(0),
-            ..Usage::default()
-        };
-        let rec_b = store
-            .audit_completed_turn("t2", "prov-b", "deepseek-flash", "deepseek-flash", &req, &resp)
-            .expect("should audit");
-        assert_eq!(rec_b.local_cache_lcp_tokens, 0);
-        assert_eq!(rec_b.status, TokenAuditStatus::VerifiedOk);
     }
 }

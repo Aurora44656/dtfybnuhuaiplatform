@@ -88,6 +88,13 @@ fn create_router_inner(
     let mut api = Router::new()
         .route("/system/extensions", get(list_loaded_extensions))
         .route("/token-audit", get(list_token_audit_handler))
+        .route(
+            "/token-audit/config",
+            get(get_token_audit_config_handler).put(set_token_audit_config_handler),
+        )
+        .route("/token-audit/stats", get(get_token_audit_stats_handler))
+        .route("/token-audit/flush", post(flush_token_audit_handler))
+        .route("/token-audit/clear", post(clear_token_audit_handler))
         .merge(vendor_plugins::routes())
         .route(
             "/connect-clients/preview",
@@ -517,6 +524,50 @@ use web::*;
 mod tests;
 
 async fn list_token_audit_handler() -> impl IntoResponse {
-    let records = stravia_core::token_audit::global_token_audit().recent(50);
+    let records = stravia_core::token_audit::global_token_audit().recent(200);
     Json(serde_json::json!({ "data": records }))
+}
+
+async fn get_token_audit_config_handler() -> impl IntoResponse {
+    let cfg = stravia_core::token_audit::global_token_audit().config();
+    Json(serde_json::json!({ "data": cfg }))
+}
+
+async fn set_token_audit_config_handler(
+    State(gw): State<Gateway>,
+    Json(body): Json<stravia_core::token_audit::TokenAuditConfig>,
+) -> impl IntoResponse {
+    let normalized = stravia_core::token_audit::global_token_audit().update_config(body);
+    match serde_json::to_string(&normalized) {
+        Ok(serialized) => {
+            if let Err(e) = gw
+                .admin()
+                .set_setting(stravia_core::token_audit::TOKEN_AUDIT_CONFIG_KEY, &serialized)
+                .await
+            {
+                return err(e);
+            }
+            Json(serde_json::json!({ "data": normalized })).into_response()
+        }
+        Err(e) => err(anyhow::anyhow!(e)),
+    }
+}
+
+async fn get_token_audit_stats_handler() -> impl IntoResponse {
+    let stats = stravia_core::token_audit::global_token_audit().stats();
+    Json(serde_json::json!({ "data": stats }))
+}
+
+async fn flush_token_audit_handler() -> impl IntoResponse {
+    match stravia_core::token_audit::global_token_audit().flush_now() {
+        Ok(stats) => Json(serde_json::json!({ "data": stats })).into_response(),
+        Err(e) => err(anyhow::anyhow!(e)),
+    }
+}
+
+async fn clear_token_audit_handler() -> impl IntoResponse {
+    match stravia_core::token_audit::global_token_audit().clear_all() {
+        Ok(stats) => Json(serde_json::json!({ "data": stats })).into_response(),
+        Err(e) => err(anyhow::anyhow!(e)),
+    }
 }
