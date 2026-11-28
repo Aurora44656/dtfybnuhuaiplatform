@@ -737,8 +737,6 @@ export interface TokenAuditRecord {
   anomalies: string[]
 }
 
-export async function listTokenAudits(): Promise<TokenAuditRecord[]> {
-  const response = await authenticatedFetch(`${await apiBase()}/token-audit`)
-  const payload = await decodeAdmin<{ data: TokenAuditRecord[] }>(response)
-  return payload.data
+export function listTokenAudits(): Promise<TokenAuditRecord[]> {
+  return request<TokenAuditRecord[]>('GET', '/token-audit')
 }
