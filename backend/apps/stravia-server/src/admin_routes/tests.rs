@@ -446,8 +446,17 @@ async fn update_routes_expose_instance_state_and_exact_skip_version() -> anyhow:
     assert_eq!(initial.status(), StatusCode::OK);
     let body = to_bytes(initial.into_body(), usize::MAX).await?;
     let json: serde_json::Value = serde_json::from_slice(&body)?;
+    let expected_default_channel = if env!("CARGO_PKG_VERSION")
+        .split('+')
+        .next()
+        .is_some_and(|version| version.contains('-'))
+    {
+        "beta"
+    } else {
+        "release"
+    };
     assert_eq!(json["data"]["check_status"], "idle");
-    assert_eq!(json["data"]["channel"], "release");
+    assert_eq!(json["data"]["channel"], expected_default_channel);
     assert_eq!(json["data"]["download_supported"], false);
 
     let channel_changed = app
@@ -991,11 +1000,162 @@ async fn provider_list_reports_model_inventory_with_the_effective_availability_r
     };
     assert_eq!(
         inventory(&stocked.id),
-        serde_json::json!({ "total": 6, "available": 3, "in_progress": false, "last_check": null })
+        serde_json::json!({
+            "total": 6,
+            "available": 3,
+            "route_purposes": [],
+            "in_progress": false,
+            "last_check": null
+        })
     );
     assert_eq!(
         inventory(&empty.id),
-        serde_json::json!({ "total": 0, "available": 0, "in_progress": false, "last_check": null })
+        serde_json::json!({
+            "total": 0,
+            "available": 0,
+            "route_purposes": [],
+            "in_progress": false,
+            "last_check": null
+        })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_list_reports_supported_route_purposes_by_available_models_and_channel()
+-> anyhow::Result<()> {
+    use stravia_core::provider_models::{
+        ModelModalities, NewProviderModelRecord, ProviderModelMetadata, ProviderModelPresence,
+        ProviderModelSelectionPolicy, ProviderModelSourceKind, SnapshotState,
+    };
+
+    let data_dir = tempfile::tempdir()?;
+    let gateway = memory_gateway(data_dir.path()).await?;
+    stravia_core::plugin::test_support::install_distributed_vendor(&gateway, "antigravity").await?;
+    let create_provider = |name: &str, vendor: &str, channel: &str| CreateProviderRecord {
+        name: name.into(),
+        vendor: Some(vendor.into()),
+        protocol: "openai-compatible".into(),
+        base_url: "https://api.example.com/v1".into(),
+        preset_key: Some(vendor.into()),
+        channel: Some(channel.into()),
+        models_source: Some("catalog".into()),
+        static_models: None,
+        api_key: String::new(),
+        adapter_credentials: "{}".into(),
+        vendor_options: "{}".into(),
+        auth_mode: "apikey".into(),
+        proxy_mode: "none".into(),
+    };
+    let inference_only = gateway
+        .storage
+        .providers()
+        .create(create_provider("Devin-like", "openai", "default"))
+        .await?;
+    let search_capable = gateway
+        .storage
+        .providers()
+        .create(create_provider("Antigravity", "antigravity", "oauth"))
+        .await?;
+    let image_only = gateway
+        .storage
+        .providers()
+        .create(create_provider("Image", "openai", "default"))
+        .await?;
+
+    let add_model = |provider_id: &str,
+                     model_id: &str,
+                     selection_policy: ProviderModelSelectionPolicy,
+                     output: Vec<&str>,
+                     capabilities: Option<Vec<&str>>| {
+        let mut metadata = ProviderModelMetadata::bare(model_id);
+        metadata.modalities = Some(ModelModalities {
+            input: vec!["text".into()],
+            output: output.into_iter().map(str::to_owned).collect(),
+        });
+        if let Some(values) = capabilities {
+            metadata
+                .extensions
+                .insert("capabilities".into(), serde_json::json!(values));
+        }
+        NewProviderModelRecord {
+            provider_id: provider_id.into(),
+            model_id: model_id.into(),
+            source_kind: ProviderModelSourceKind::Discovered,
+            snapshot_state: SnapshotState::Unregistered,
+            source_metadata: None,
+            metadata_source_provider_id: None,
+            presence: ProviderModelPresence::Present,
+            selection_policy,
+            metadata,
+        }
+    };
+    for record in [
+        // Non-search provider: available text model + disabled image model -> only inference.
+        add_model(
+            &inference_only.id,
+            "chat",
+            ProviderModelSelectionPolicy::Auto,
+            vec!["text"],
+            None,
+        ),
+        add_model(
+            &inference_only.id,
+            "disabled-img",
+            ProviderModelSelectionPolicy::ForceDisabled,
+            vec!["image"],
+            None,
+        ),
+        // Search-capable channel with search-only model -> only web_search.
+        add_model(
+            &search_capable.id,
+            "grounding",
+            ProviderModelSelectionPolicy::Auto,
+            vec!["text"],
+            Some(vec!["search"]),
+        ),
+        // Image-only model -> only image_generation.
+        add_model(
+            &image_only.id,
+            "painter",
+            ProviderModelSelectionPolicy::Auto,
+            vec!["image"],
+            None,
+        ),
+    ] {
+        gateway
+            .storage
+            .provider_models()
+            .create(record, None)
+            .await?;
+    }
+
+    let app = create_unprotected_router(gateway);
+    let response = app
+        .oneshot(Request::get("/api/v1/providers").body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await?;
+    let json: serde_json::Value = serde_json::from_slice(&body)?;
+    let providers = json["data"].as_array().expect("provider list");
+    let purposes = |id: &str| {
+        providers
+            .iter()
+            .find(|provider| provider["id"] == id)
+            .expect("provider listed")["model_inventory"]["route_purposes"]
+            .clone()
+    };
+    assert_eq!(
+        purposes(&inference_only.id),
+        serde_json::json!(["inference"])
+    );
+    assert_eq!(
+        purposes(&search_capable.id),
+        serde_json::json!(["web_search"])
+    );
+    assert_eq!(
+        purposes(&image_only.id),
+        serde_json::json!(["image_generation"])
     );
     Ok(())
 }
@@ -1551,6 +1711,7 @@ async fn model_target_statuses_stay_behind_admin_auth() -> anyhow::Result<()> {
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
             default_thinking_level: None,
@@ -2845,6 +3006,191 @@ async fn observation_sse_streams_close_promptly_on_request_shutdown() -> anyhow:
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), live.text())
         .await
         .expect("interaction live SSE must reach EOF")?;
+
+    gateway.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn target_group_thinking_map_endpoints_update_shared_members_and_preserve_custom()
+-> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let gateway = Gateway::new(GatewayConfig {
+        data_dir: directory.path().to_path_buf(),
+        ..Default::default()
+    })
+    .await?;
+    let auth = AdminAuth::new(gateway.storage.clone());
+    auth.ensure_native_admin().await?;
+    let tokens = auth.login_native().await?;
+    let app = desktop_admin_router(gateway.clone(), auth);
+
+    let admin = gateway.admin();
+    let mut provider_ids = Vec::new();
+    for name in ["Pool 1", "Pool 2"] {
+        let provider = admin
+            .create_provider(stravia_core::db::models::CreateProvider {
+                name: Some(name.into()),
+                source: stravia_core::db::models::ProviderSourceInput::Custom {
+                    vendor: "custom".into(),
+                    channel: "default".into(),
+                    protocol: Some("anthropic-messages".into()),
+                    base_url: "http://127.0.0.1:9".into(),
+                    models_source: None,
+                    static_models: None,
+                },
+                credential: stravia_core::db::models::ProviderCredentialInput::None,
+                vendor_options: Default::default(),
+                proxy_mode: "none".into(),
+            })
+            .await?;
+        admin
+            .create_manual_provider_model(
+                &provider.id,
+                "shared-model",
+                stravia_core::provider_models::CreateManualProviderModel {
+                    template_id: None,
+                    metadata: serde_json::json!({
+                        "id": "shared-model",
+                        "modalities": { "input": ["text"], "output": ["text"] },
+                        "reasoning_efforts": ["none", "medium", "high"]
+                    }),
+                },
+            )
+            .await?;
+        provider_ids.push(provider.id);
+    }
+
+    let hidden_all = [
+        "off", "minimal", "low", "medium", "high", "xhigh", "max",
+    ]
+    .into_iter()
+    .map(|level| serde_json::json!({ "level": level, "control": { "type": "hidden" }, "source": "overridden" }))
+    .collect::<Vec<_>>();
+
+    let create_response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/models")
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model_id": "group-route",
+                        "purpose": "inference",
+                        "targets": [
+                            {
+                                "provider_id": provider_ids[0],
+                                "model": "shared-model",
+                                "enabled": true,
+                                "priority": 0,
+                                "first_token_timeout_ms": 300000,
+                                "config_mode": "shared",
+                                "thinking_level_map": hidden_all,
+                            },
+                            {
+                                "provider_id": provider_ids[1],
+                                "model": "shared-model",
+                                "enabled": true,
+                                "priority": 0,
+                                "first_token_timeout_ms": 60000,
+                                "config_mode": "custom",
+                                "thinking_level_map": hidden_all,
+                            }
+                        ]
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(create_response.status(), StatusCode::OK);
+
+    let regen_response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/models/group-route/target-groups/thinking-map/regenerate")
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "enabled": true,
+                        "priority": 0,
+                        "model": "shared-model",
+                        "include_custom": false
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(regen_response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(regen_response.into_body(), usize::MAX).await?)?;
+    let targets = body["data"]["targets"].as_array().expect("targets array");
+    let shared = targets
+        .iter()
+        .find(|t| t["provider_id"] == provider_ids[0])
+        .expect("shared target");
+    let custom = targets
+        .iter()
+        .find(|t| t["provider_id"] == provider_ids[1])
+        .expect("custom target");
+    assert_eq!(shared["config_mode"], "shared");
+    assert_eq!(custom["config_mode"], "custom");
+    assert_eq!(
+        shared["thinking_level_map"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["level"] == "high")
+            .unwrap()["control"]["value"],
+        "high"
+    );
+    assert_eq!(
+        custom["thinking_level_map"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["level"] == "high")
+            .unwrap()["control"]["type"],
+        "hidden"
+    );
+
+    let reset_response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/models/group-route/target-groups/thinking-map/reset")
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "enabled": true,
+                        "priority": 0,
+                        "model": "shared-model",
+                        "level": "high",
+                        "include_custom": true
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(reset_response.status(), StatusCode::OK);
+    let reset_body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(reset_response.into_body(), usize::MAX).await?)?;
+    let custom_after = reset_body["data"]["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["provider_id"] == provider_ids[1])
+        .unwrap();
+    assert_eq!(
+        custom_after["thinking_level_map"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["level"] == "high")
+            .unwrap()["control"]["value"],
+        "high"
+    );
 
     gateway.shutdown().await;
     Ok(())

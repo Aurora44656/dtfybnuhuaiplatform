@@ -223,13 +223,16 @@ State 资源的 key、payload 和 journal 正文有明确配额；超限失败�
 
 ## 专属 Vendor 的接入边界
 
+以下 8 个独立分发的专属供应商插件适用根目录 [`LICENSE-PLUGINS`](../../LICENSE-PLUGINS)（社区版仅供个人研究与学习、禁止任何商业用途，按现状提供且第三方条款与账号风险由使用者自行承担）。
+
 配置、身份版本及逐字段 wire 以相应 crate 为准；私有订阅协议不承诺账号资格、模型可用性或未来兼容。客户端形态一致不等于实际运行官方客户端，也不改变上游条款。
 
 ### Codex · `openai-codex`
 
-[Codex 插件](../../backend/crates/stravia-vendor-codex)使用订阅 Responses wire，推理与独立压缩固定流式；非流式客户端由宿主汇总。独立压缩走末尾带 trigger 的流式 Responses，不调用公共 `/responses/compact`。
+[Codex 插件](../../backend/crates/stravia-vendor-codex)使用订阅 Responses wire，推理与独立压缩固定流式；非流式客户端由宿主汇总。独立压缩走末尾带 trigger 的流式 Responses，不调用公共 `/responses/compact`。版本对齐与隔离捕获记录见 [Codex 0.172.0 对齐调研](../research/codex-cli-0-172-alignment.md)。
 
-- 官方模型 metadata 决定 Responses Lite 或普通形态；Lite 的前缀及原生偏移由会话 journal 和可信 gap 投影，WS 增量不重复前缀。
+- 官方模型 metadata 决定 Responses Lite 或普通形态；Lite 的前缀及原生偏移由会话 journal 和可信 gap 投影，WS 增量不重复前缀。托管 `web_search` 保留在顶层 `tools`，不进入 `input` 的 `additional_tools`。
+- 模型目录声明的本地 CLI 推理别名（`ultra`、`persistent`）不作为公开 wire 档位暴露，若请求显式传入则按模型元数据（`multi_agent_reasoning_effort` 与支持列表）在出站前解析为真实 wire 档位。
 - thread、逻辑轮、window 和 installation 由宿主证明提供。HTTP 不发 WS-only 续接 ID；若拿到仅有增量的输入，先向宿主报告不可用，不删 ID 后照发增量。
 - Fast 按连接配置，仅覆盖普通 HTTP/WS 推理的服务档位，不改变发现、额度、搜索、生图或独立压缩；官方 hosted 搜索和生图使用各自操作，见[媒体生成](media-generation.md)。
 - 额度 credits 保留原单位和小数，不换算成 USD；重置按上文权益规则。
@@ -249,8 +252,8 @@ State 资源的 key、payload 和 journal 正文有明确配额；超限失败�
 
 - 推理目录只选登录账号 Agent 列表，依据真实重定向、家族和档位生成目标 selector；不按显示名或型号 enum 盲合并。显式档位须有真实映射，不构造模型名或降档。见[模型映射](../research/antigravity-model-mapping.md)。
 - `system_prompt_prefix` 默认开启；仅改变本次上游推理副本的身份前缀与系统／developer 指令位置（含顶层指令与独立的 system／developer 消息），不改本地历史，也不作用于搜索、生图、发现或额度。
-- 会话累计计数基于宿主持久 Model Turn 事实与 CAS，分支独立；遇到历史缺口或跨 Provider 不补造步数。任何归属信息都不能当作上游已执行的证明。
-- 完整搜索用已登记的搜索身份，不猜其他工具或降级文本答案，不提供外部续接。协议证据见[搜索捕获](../research/antigravity-cli-web-search.md)；生图映射见[媒体生成](media-generation.md)。
+- 会话累计计数基于宿主持久 Model Turn 事实与 CAS，分支独立；checkpoint 再次分叉时在分叉首轮轮换 `trajectory_id`（保留 `cascade_id` 与回滚计数，同轮重试不重复轮换）。每条 Antigravity trajectory 始终使用 5 段式派发 `requestId` 与单调递增的 `labels.request_id` / `last_step_index`（不再退回 2 段 `agent/<uuid>`），冷启动多轮历史按可见步数校准初始步号与保守标志，出站前拦截末条 `model` 轮并净化非法或被篡改的 `thoughtSignature`，遇到历史缺口或跨 Provider 时清除未决工具基线并标记保守模型使用标志。任何归属信息都不能当作上游已执行的证明。
+- 完整搜索与生图按 CLI 1.5.19 实测对齐非流式 `generateContent` 外层形态（均携带 `userAgent: "antigravity"`；`web_search` 无 `requestId`，`image_gen` 使用 4 段 `image_gen/<ms>/<uuid>/1`）；搜索用已登记身份，不猜其他工具或降级文本答案，不提供外部续接。协议证据见[搜索捕获](../research/antigravity-cli-web-search.md)；生图映射见[媒体生成](media-generation.md)。
 
 ### Kiro · `kiro`
 

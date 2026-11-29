@@ -77,6 +77,8 @@ import type {
   ProviderStats,
   StatsOverview,
   StatsSeries,
+  TargetGroupThinkingRegenerateInput,
+  TargetGroupThinkingResetInput,
   TargetRuntimeStatus,
   TestResult,
   UpdateApiKey,
@@ -320,8 +322,15 @@ export const admin = {
   },
   pluginMarketplace: {
     get: () => request<MarketplaceView>('GET', '/plugin-marketplace'),
-    refresh: (input: { source_id?: string | null }) =>
-      request<MarketplaceView>('POST', '/plugin-marketplace/refresh', input),
+    refresh: async (input: { source_id?: string | null }, signal?: AbortSignal) => {
+      const response = await authenticatedFetch('/plugin-marketplace/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Stravia-CSRF': '1' },
+        body: JSON.stringify(input),
+        signal,
+      })
+      return decodeAdmin<MarketplaceView>(response)
+    },
     previewInstall: (input: MarketplaceInstallInput) =>
       request<PluginPreview>('POST', '/plugin-marketplace/preview-install', input),
     prepareInstall: prepareMarketplaceInstall,
@@ -529,6 +538,10 @@ export const admin = {
       }),
     regenerateThinkingMap: (routeId: string, targetId: string) =>
       request<Route>('POST', `/models/${encodeURIComponent(routeId)}/targets/${targetId}/thinking-map/regenerate`),
+    resetGroupThinkingMapping: (routeId: string, input: TargetGroupThinkingResetInput) =>
+      request<Route>('POST', `/models/${encodeURIComponent(routeId)}/target-groups/thinking-map/reset`, input),
+    regenerateGroupThinkingMap: (routeId: string, input: TargetGroupThinkingRegenerateInput) =>
+      request<Route>('POST', `/models/${encodeURIComponent(routeId)}/target-groups/thinking-map/regenerate`, input),
     targetStatuses: (routeId: string) =>
       request<TargetRuntimeStatus[]>('GET', `/models/${encodeURIComponent(routeId)}/target-statuses`),
   },

@@ -135,15 +135,24 @@ let prepareError = $state<string>()
 let refreshError = $state<string>()
 let refreshing = $state(false)
 let abort: AbortController | undefined
+let refreshAbort: AbortController | undefined
 let destroyed = false
 const progressToastId = 'plugin-install-progress'
 
 onMount(() => {
-  void refreshMarket()
+  void admin.settings
+    .get('vendor_plugins_page_auto_refresh_enabled')
+    .then((raw) => {
+      if (!destroyed && (raw ?? '').trim().toLowerCase() === 'true') {
+        void refreshMarket()
+      }
+    })
+    .catch(() => {})
 })
 onDestroy(() => {
   destroyed = true
   abort?.abort()
+  refreshAbort?.abort()
   toast.dismiss(progressToastId)
 })
 
@@ -262,17 +271,26 @@ function actionLabel(row: MarketRow): string {
 }
 async function refreshMarket(): Promise<void> {
   if (refreshing) return
+  const controller = new AbortController()
+  refreshAbort = controller
   refreshing = true
   refreshError = undefined
   try {
-    await admin.pluginMarketplace.refresh({})
+    await admin.pluginMarketplace.refresh({}, controller.signal)
   } catch (error) {
-    refreshError = localizeMarketplaceError(error)
+    if (!controller.signal.aborted) {
+      refreshError = localizeMarketplaceError(error)
+    }
   } finally {
+    if (refreshAbort === controller) refreshAbort = undefined
     try {
-      await queryClient.invalidateQueries({ queryKey: ['plugin-marketplace'] })
+      if (!destroyed) {
+        await queryClient.invalidateQueries({ queryKey: ['plugin-marketplace'] })
+      }
     } catch (error) {
-      refreshError ??= localizeMarketplaceError(error)
+      if (!controller.signal.aborted) {
+        refreshError ??= localizeMarketplaceError(error)
+      }
     } finally {
       refreshing = false
     }

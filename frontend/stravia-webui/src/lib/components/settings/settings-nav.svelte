@@ -3,6 +3,7 @@ import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 import DatabaseIcon from '@lucide/svelte/icons/database'
 import GlobeIcon from '@lucide/svelte/icons/globe'
+import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
 import ShieldCheckIcon from '@lucide/svelte/icons/shield-check'
 import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal'
 import UserRoundIcon from '@lucide/svelte/icons/user-round'
@@ -23,6 +24,7 @@ const icons = {
   network: GlobeIcon,
   data: DatabaseIcon,
   'token-audit': ShieldCheckIcon,
+  updates: RefreshCwIcon,
   account: UserRoundIcon,
   advanced: WrenchIcon,
 } as const

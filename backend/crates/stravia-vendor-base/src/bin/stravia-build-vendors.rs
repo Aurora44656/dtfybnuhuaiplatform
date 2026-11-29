@@ -17,6 +17,7 @@ const COMPONENTS: &[(&str, &str)] = &[
     ("claude-code", "stravia-vendor-claudecode"),
     ("antigravity", "stravia-vendor-antigravity"),
     ("kiro", "stravia-vendor-kiro"),
+    ("custom-ua", "stravia-vendor-custom-ua"),
 ];
 
 #[derive(Serialize)]

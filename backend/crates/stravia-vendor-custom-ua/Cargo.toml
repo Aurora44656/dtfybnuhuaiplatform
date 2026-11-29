@@ -1,0 +1,26 @@
+[package]
+name = "stravia-vendor-custom-ua"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+description = "Dedicated Custom User-Agent & Headers Wasm vendor plugin for OpenAI/Anthropic compatible relays"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+stravia-vendor-sdk = { workspace = true }
+stravia-vendor-common = { workspace = true }
+stravia-runtime-contract = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[build-dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

@@ -67,7 +67,6 @@ const resolvedRange = $derived.by((): { start_at?: number; end_at?: number } => 
   const hours = timePreset === '1h' ? 1 : timePreset === '6h' ? 6 : timePreset === '24h' ? 24 : 168
   return {
     start_at: nowTick - hours * HOUR_MS,
-    end_at: nowTick + 60_000,
   }
 })
 

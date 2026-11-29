@@ -130,7 +130,7 @@ operation GET 不带 JSON Content-Type。二进制 `setHeaders` 没有默认注�
 
 推理统一请求 `POST /v1internal:streamGenerateContent?alt=sse`，非流式下游也由现有累积器收束。
 
-外层只构造 `project`、`model`、`request`、`userAgent`、`requestType`、`requestId`。project 来自该账号，model 来自宿主 Target，requestId 随调用生成；不接受外部 envelope 覆盖。上述字段在实际外层 GenerateContentRequest 描述符中存在，2026-11-06 官方 agy 1.5.1 抓包确认推理的 `userAgent=antigravity`、`requestType=agent`，生图则为 `requestType=image_gen`。2026-10-22 核对的[官方 CLI 1.3.5 Linux 产物](https://github.com/google-antigravity/antigravity-cli/releases/download/1.3.5/agy_cli_linux_x64.tar.gz)表明，无原生操作上下文时 `computeRequestID` 使用 `requestType/UUIDv4`；文本推理保留 `agent/UUIDv4` fallback，独立生图按新抓包采用 `image_gen/<毫秒时间戳>/<UUIDv4>/1`，不伪造 CLI 的共享操作树或计数。`getSessionID` 对完整 UTF-8 使用 FNV-1a64，再以 signed int64 十进制输出；插件只转换可信宿主 session affinity。上层输入结构的准确字段名及服务端校验尚未证实。算法、作用域、向量与本地验证边界见[Antigravity 插件契约](../design/vendor-plugins.md#antigravity--antigravity)。
+外层只构造 `project`、`model`、`request`、`userAgent`、`requestType`、`requestId`。project 来自该账号，model 来自宿主 Target，requestId 随调用生成；不接受外部 envelope 覆盖。上述字段在实际外层 GenerateContentRequest 描述符中存在，2026-11-06 官方 agy 1.5.1 抓包确认推理的 `userAgent=antigravity`、`requestType=agent`，生图则为 `requestType=image_gen`。2026-10-22 核对的[官方 CLI 1.3.5 Linux 产物](https://github.com/google-antigravity/antigravity-cli/releases/download/1.3.5/agy_cli_linux_x64.tar.gz)表明，无原生操作上下文时 `computeRequestID` 使用 `requestType/UUIDv4`；当前文本推理统一采用 5 段式派发 `requestId`（已移除 `agent/UUIDv4` fallback），独立生图按新抓包采用 `image_gen/<毫秒时间戳>/<UUIDv4>/1`，不伪造 CLI 的共享操作树或计数。`getSessionID` 对完整 UTF-8 使用 FNV-1a64，再以 signed int64 十进制输出；插件只转换可信宿主 session affinity。上层输入结构的准确字段名及服务端校验尚未证实。算法、作用域、向量与本地验证边界见[Antigravity 插件契约](../design/vendor-plugins.md#antigravity--antigravity)。
 
 内层递归投影：
 
@@ -196,6 +196,33 @@ CLI 1.3.2 历史记录中的 Gemini 3.8 Flash Medium/High 预算分别为 `4000`
 依据 [Protobuf field presence](https://protobuf.dev/programming-guides/field_presence/)，上述已存在消息中的隐式 presence 标量省略等于零；缺失整个消息并不等于存在且全零。插件因此仅在已见终态、`usageMetadata` 为对象且报告有效 prompt 与 output/total 计数时，将省略的 `cachedContentTokenCount` 归一化为零。终态前的部分 usage、缺失 usage、无效计数与显式缓存值保持原样。共享 Gemini codec 不采用该私有规则；`thoughtsTokenCount` 独立保留，累计输出包含思考一次，后续累计修订覆盖已有快照。
 
 ## 6. 本地及真实账号验证与限制
+
+### 2026-11-29：CLI 1.5.19 隔离抓包与多请求类型对齐（推理、联网搜索、生成图片）
+
+核对官方 Linux x64 1.5.19 发行归档（`agy_cli_linux_x64.tar.gz` SHA-256 `971a4aa707fb0886d4e1df5f1f50bad7b01aa492d0b1f13df4ea7402e96dae90`，`antigravity` 二进制 SHA-256 `1030610322de110757a2e4b811187ba06ff14a81a8f1cb10ac66935690250cbe`），在临时 `HOME` 与空工作区下设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`、本地合成 OAuth token 与 loopback TLS MITM / stub 上游（零真实 Google 流量），使官方 CLI 以退出码 0 依次完成 `loadCodeAssist`、`fetchAvailableModels`、多轮 `streamGenerateContent`（`requestType: "agent"`）、`generateContent`（`requestType: "web_search"`，覆盖 `googleSearch` 与 `enterpriseWebSearch` 两种分支）与 `generateContent`（`requestType: "image_gen"`，覆盖纯文本与 `AspectRatio: "16:9"` + `inlineData` 参考图），脱敏记录见 [CLI 1.5.19 fixture](../../backend/crates/stravia-vendor-antigravity/tests/cli-request-1.5.19.json)。
+
+- **身份 UA 更新**：`antigravity/cli/1.5.19 (aidev_client; os_type=linux; arch=amd64; cl=1031513713; auth_method=consumer)`。
+- **TLS 与 HTTP/1.1 头序不变**：推理、联网搜索、生成图片与 bootstrap 四类连接均输出与 `1.5.18` 完全一致的 `ClientHello`（13 ciphers、12 extensions、`ALPN = ["http/1.1"]`、JA4 `t13d1312h1_f57a46bbacb6_f50d94e863eb`）以及相同的 HTTP/1.1 头序（`Host`、`User-Agent`、`Content-Length`、`Authorization`、`Content-Type`、`Accept-Encoding`；无 `Transfer-Encoding`，纯 consumer 路径无 `X-Goog-User-Project`）。
+- **外层 envelope 键序与实测差异修复**：
+  - `agent` 推理：`project`、`requestId`（`agent/<cascade>/<ms>/<trajectory>/<steps>`）、`request`、`model`、`userAgent: "antigravity"`、`requestType: "agent"`。
+  - `web_search` 联网搜索：`project`、`request`、`model`、`userAgent: "antigravity"`、`requestType: "web_search"`（无 `requestId`；修复 Stravia 此前遗漏 `userAgent: "antigravity"` 的偏差）。
+  - `image_gen` 生成图片：`project`、`requestId`（4 段 `image_gen/<ms>/<trajectory>/<step>`）、`request`、`model`、`userAgent: "antigravity"`、`requestType: "image_gen"`；`parts` 先 `text` 后 `inlineData`，`generationConfig` 携带 `candidateCount: 1` 与 `imageConfig.aspectRatio`。
+- **静态反汇编核验（rewind / fork / compaction）**：确认 CLI 在 `RevertExecutor.Execute` / `ForkConversation` 中沿用 `cascade_id`、新生成 `trajectory_id` 并由已持久化 `steps` 推导 `last_step_index = NumSteps - 1` 与 `request_id = <trajectory_id>-<numGenMeta>`；相应地，Stravia 同步新增 `vendor_atomic_checkpoints.fork_count` / `vendor_atomic_lineages.branched` 追踪分叉首轮轮换 `trajectory_id`、`generation_chain` 有界软血缘恢复、末条 `model` 拦截、冷启动 step/保守标志校准以及历史篡改 `thoughtSignature` 净化。
+
+### 2026-11-28：CLI 1.5.18 官方发行与隔离推理抓包
+
+当日核对，[GitHub 官方 latest release API](https://api.github.com/repos/google-antigravity/antigravity-cli/releases/latest) 的稳定版与 [Linux amd64 官方 updater manifest](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json) 的版本一致，均为 `1.5.18`（GitHub 发布于 2026-11-26）。[Linux x64 GitHub 发行包](https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.18/agy_cli_linux_x64.tar.gz)的 asset SHA-256 为 `a4960723ed9cf5b5ac72ed541db8df4d62741795261eb93a4681006ccb23d5ad`；manifest 指向独立下载地址并提供 SHA-512，不凭版本一致断言字节相同。
+
+在临时 HOME/XDG、空工作区、经授权从生产只读数据库提取的临时 consumer access token（不复制或刷新 refresh token）、进程级 CA 与 loopback HTTPS 代理（`HTTPS_PROXY`）下，独立采集五组 `1.5.18` 样本：转发真实 Google 上游并返回 HTTP 200 及 `OK` 输出的三组（`gemini-3.8-flash-low`、`gemini-4-hydrogen-medium`、`gemini-4-hydrogen-xhigh`），以及本地合成 SSE 终止的两组（`gemini-4-neon-xhigh`、`claude-sonnet-5-5-low`）；并对照本机 `1.5.11` 同条件抓包。原始 HOME 与生产数据库未写入；未保留凭据、账号或项目 ID、提示正文或响应正文。完整脱敏结构见 [CLI 1.5.18 fixture](../../backend/crates/stravia-vendor-antigravity/tests/cli-request-1.5.18.json)，同连接 TLS/HTTP 夹具已同步刷新至 [inference fixture](../../backend/crates/stravia-core/src/plugin/network/shape/fixtures/antigravity-inference.json)、[XHigh repeat fixture](../../backend/crates/stravia-core/src/plugin/network/shape/fixtures/antigravity-inference.repeat.json) 与 [loadCodeAssist fixture](../../backend/crates/stravia-core/src/plugin/network/shape/fixtures/antigravity.json)。
+
+与 `1.5.13` 相比，实测网络抓包及 `1.5.18` 二进制反汇编共同证实四项出站协议变化：
+
+- **身份 UA**：`antigravity/cli/1.5.18 (aidev_client; os_type=linux; arch=amd64; cl=1030252320; auth_method=consumer)`。
+- **推理 HTTP/1.1 帧封装**：`POST /v1internal:streamGenerateContent?alt=sse` 不再使用 `Transfer-Encoding: chunked`，改为与所有一元 RPC 相同的显式 `Content-Length` 缓冲请求，头顺序为 `Host`、`User-Agent`、`Content-Length`、`Authorization`、`Content-Type`、`Accept-Encoding`（二进制由 `ccpahttp.(*Transport).Stream` 与 `Unary` 共用同一请求构造路径）。
+- **工具声明合并**：`request.tools` 不再按每个函数拆成独立工具对象，而是由 `ccpa.buildFunctionDeclarations` 合并为单个 `{"functionDeclarations": [...]}` 对象（该次捕获含 15 个内置声明）。
+- **新增 `trajectory_source` 标签与 `systemInstruction.role`**：`request.labels` 由 9 键增至 10 键，新增 `"trajectory_source": "CORTEX_TRAJECTORY_SOURCE_CLI"`（`utils.GetModelRequestCustomMetadata` 与 `startConversation` 枚举值 `17`）；`request.systemInstruction` 携带 `"role": "user"`（296 字节身份前缀 SHA-256 `acea3799fe9d52bc0fbabb261219491f2e707e87f12a337a6d1c81aa717bcd39` 不变）。
+
+ClientHello 的 legacy version、cipher suites、EC point formats、supported groups、signature algorithms、ALPN（`http/1.1`）、supported versions、key share groups、extensions 及 JA3（`03117a8ed39ef02427ebbc39f121275c`）/JA4（`t13d1312h1_f57a46bbacb6_f50d94e863eb`）均与 `1.5.8` 样本完全一致，故宿主 shape 保持 `revision: 2`，仅刷新 provenance 元数据。代理限制 ALPN 为 HTTP/1.1，仅代表 Linux amd64 consumer print 模式，不外推为其他平台或完整 TLS/TCP 等价。
 
 ### 2026-11-20：CLI 1.5.13 官方发行证据
 

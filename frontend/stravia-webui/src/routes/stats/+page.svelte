@@ -606,7 +606,6 @@ function retryAll(): void {
     modelsQuery.refetch(),
   ])
 }
-
 </script>
 
 <svelte:head><title>{m.stats_usage()} · Stravia</title></svelte:head>

@@ -283,7 +283,8 @@ CREATE TABLE "model_backends" (
     target_retry_budget    INTEGER NOT NULL DEFAULT 5,
     target_cooldown_ms     INTEGER NOT NULL DEFAULT 120000,
     enabled                INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1))
-);
+, config_mode TEXT NOT NULL DEFAULT 'shared'
+    CHECK (config_mode IN ('shared', 'custom')));
 
 CREATE TABLE model_change_items (
     record_id TEXT NOT NULL REFERENCES model_changes(id) ON DELETE CASCADE,
@@ -829,7 +830,7 @@ CREATE TABLE vendor_atomic_cells (vendor_id TEXT NOT NULL, provider_id TEXT NOT 
 
 CREATE TABLE vendor_atomic_checkpoint_cells (principal TEXT NOT NULL, checkpoint_id TEXT NOT NULL, vendor_id TEXT NOT NULL, provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE, cell_key TEXT NOT NULL, revision BIGINT NOT NULL, payload BLOB, journal_head TEXT, PRIMARY KEY (principal, checkpoint_id, vendor_id, provider_id, cell_key), FOREIGN KEY (principal, checkpoint_id) REFERENCES vendor_atomic_checkpoints(principal, checkpoint_id) ON DELETE CASCADE);
 
-CREATE TABLE vendor_atomic_checkpoints (principal TEXT NOT NULL, checkpoint_id TEXT NOT NULL, admission_id TEXT NOT NULL, lease_id TEXT NOT NULL, created_at_ms BIGINT NOT NULL, boundary_head TEXT, model_turn_cursor TEXT, PRIMARY KEY (principal, checkpoint_id));
+CREATE TABLE vendor_atomic_checkpoints (principal TEXT NOT NULL, checkpoint_id TEXT NOT NULL, admission_id TEXT NOT NULL, lease_id TEXT NOT NULL, created_at_ms BIGINT NOT NULL, boundary_head TEXT, model_turn_cursor TEXT, fork_count BIGINT NOT NULL DEFAULT 0, PRIMARY KEY (principal, checkpoint_id));
 
 CREATE TABLE vendor_atomic_journal_nodes (
     node_id TEXT PRIMARY KEY,
@@ -854,7 +855,7 @@ CREATE TABLE vendor_atomic_journal_pins (
 
 CREATE TABLE vendor_atomic_leases (principal TEXT NOT NULL, admission_id TEXT NOT NULL, lease_id TEXT NOT NULL, expires_at_ms BIGINT NOT NULL, PRIMARY KEY(principal, admission_id, lease_id));
 
-CREATE TABLE vendor_atomic_lineages (principal TEXT NOT NULL, admission_id TEXT NOT NULL, created_at_ms BIGINT NOT NULL, history_epoch BIGINT NOT NULL DEFAULT 0, boundary_head TEXT, model_turn_cursor TEXT, PRIMARY KEY (principal, admission_id));
+CREATE TABLE vendor_atomic_lineages (principal TEXT NOT NULL, admission_id TEXT NOT NULL, created_at_ms BIGINT NOT NULL, history_epoch BIGINT NOT NULL DEFAULT 0, boundary_head TEXT, model_turn_cursor TEXT, branched BOOLEAN NOT NULL DEFAULT FALSE, PRIMARY KEY (principal, admission_id));
 
 CREATE TABLE vendor_atomic_provider_fences (
     provider_id TEXT PRIMARY KEY REFERENCES providers(id) ON DELETE CASCADE,
@@ -1798,6 +1799,7 @@ WHEN NEW.priority IS NULL OR typeof(NEW.priority) <> 'integer' OR NEW.priority <
     OR typeof(NEW.first_token_timeout_ms) <> 'integer' OR NEW.first_token_timeout_ms < 0
     OR typeof(NEW.target_cooldown_ms) <> 'integer' OR NEW.target_cooldown_ms < 0
     OR typeof(NEW.enabled) <> 'integer' OR NEW.enabled NOT IN (0, 1)
+    OR typeof(NEW.config_mode) <> 'text' OR NEW.config_mode NOT IN ('shared', 'custom')
     OR CASE WHEN json_valid(NEW.thinking_level_map) THEN json_type(NEW.thinking_level_map) <> 'array' ELSE 1 END
 BEGIN SELECT RAISE(ABORT, 'invalid Target configuration'); END;
 
@@ -1807,6 +1809,7 @@ WHEN NEW.priority IS NULL OR typeof(NEW.priority) <> 'integer' OR NEW.priority <
     OR typeof(NEW.first_token_timeout_ms) <> 'integer' OR NEW.first_token_timeout_ms < 0
     OR typeof(NEW.target_cooldown_ms) <> 'integer' OR NEW.target_cooldown_ms < 0
     OR typeof(NEW.enabled) <> 'integer' OR NEW.enabled NOT IN (0, 1)
+    OR typeof(NEW.config_mode) <> 'text' OR NEW.config_mode NOT IN ('shared', 'custom')
     OR CASE WHEN json_valid(NEW.thinking_level_map) THEN json_type(NEW.thinking_level_map) <> 'array' ELSE 1 END
 BEGIN SELECT RAISE(ABORT, 'invalid Target configuration'); END;
 

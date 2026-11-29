@@ -5,7 +5,6 @@ import PlusIcon from '@lucide/svelte/icons/plus'
 import RotateCcwIcon from '@lucide/svelte/icons/rotate-ccw'
 import Trash2Icon from '@lucide/svelte/icons/trash-2'
 import {
-  admin,
   tokenAuditApi,
   type ModelAuditRule,
   type TokenAuditConfig,
@@ -270,87 +269,6 @@ async function clearAuditData(): Promise<void> {
     clearing = false
   }
 }
-
-// ── 后台主动外联开关（全部默认关闭） ──
-const OUTBOUND_KEYS = [
-  {
-    key: 'product_update_auto_check_enabled',
-    id: 'bg-auto-update',
-    title: '自动检查软件更新',
-    description: '默认关闭；关闭后启动与后台不再自动联网检查软件更新，仍可在「通用 -> 更新」手动点击检查。',
-  },
-  {
-    key: 'bg_marketplace_auto_refresh_enabled',
-    id: 'bg-marketplace-refresh',
-    title: '启动与后台自动刷新插件市场',
-    description: '默认关闭；关闭后启动及定时任务不会主动连接 GitHub 插件市场，需要时可在插件页手动刷新。',
-  },
-  {
-    key: 'bg_catalog_auto_refresh_enabled',
-    id: 'bg-catalog-refresh',
-    title: '启动与后台自动同步远程模型目录',
-    description: '默认关闭；关闭后直接使用内置离线模型与供应商目录，启动时不向外请求远程目录。',
-  },
-  {
-    key: 'bg_provider_auto_sync_enabled',
-    id: 'bg-provider-sync',
-    title: '后台自动采样供应商余额与模型清单',
-    description: '默认关闭；关闭后后台不再定时轮询已配置供应商的余额接口和模型列表，仅在手动查看或刷新时请求。',
-  },
-] as const
-
-const autoUpdateQ = createQuery(() => ({
-  queryKey: ['setting', 'product_update_auto_check_enabled'],
-  queryFn: () => admin.settings.get('product_update_auto_check_enabled'),
-}))
-const marketplaceQ = createQuery(() => ({
-  queryKey: ['setting', 'bg_marketplace_auto_refresh_enabled'],
-  queryFn: () => admin.settings.get('bg_marketplace_auto_refresh_enabled'),
-}))
-const catalogQ = createQuery(() => ({
-  queryKey: ['setting', 'bg_catalog_auto_refresh_enabled'],
-  queryFn: () => admin.settings.get('bg_catalog_auto_refresh_enabled'),
-}))
-const providerSyncQ = createQuery(() => ({
-  queryKey: ['setting', 'bg_provider_auto_sync_enabled'],
-  queryFn: () => admin.settings.get('bg_provider_auto_sync_enabled'),
-}))
-
-const outboundQueries: Record<string, { data: string | null | undefined; isPending: boolean }> = {
-  get product_update_auto_check_enabled() {
-    return autoUpdateQ
-  },
-  get bg_marketplace_auto_refresh_enabled() {
-    return marketplaceQ
-  },
-  get bg_catalog_auto_refresh_enabled() {
-    return catalogQ
-  },
-  get bg_provider_auto_sync_enabled() {
-    return providerSyncQ
-  },
-}
-
-let savingOutboundKey = $state<string | null>(null)
-
-function isOutboundEnabled(key: string): boolean {
-  const raw = outboundQueries[key]?.data ?? ''
-  return raw.trim().toLowerCase() === 'true'
-}
-
-async function toggleOutbound(key: string, enabled: boolean): Promise<void> {
-  if (savingOutboundKey) return
-  savingOutboundKey = key
-  const serialized = enabled ? 'true' : 'false'
-  try {
-    await admin.settings.set(key, serialized)
-    queryClient.setQueryData(['setting', key], serialized)
-  } catch (error) {
-    toast.error(`保存外联设置失败：${localizeBackendErrorMessage(error)}`)
-  } finally {
-    savingOutboundKey = null
-  }
-}
 </script>
 
 <SettingsSection id="token-audit-global-rules" title="全局默认分词器与偏差容差">
@@ -579,6 +497,17 @@ async function toggleOutbound(key: string, enabled: boolean): Promise<void> {
               class="h-7 font-technical text-xs" />
           </label>
           <label class="flex flex-col gap-1 text-muted-foreground">
+            <span>缓存余量(%)</span>
+            <Input
+              type="number"
+              min="0"
+              step="0.5"
+              placeholder="继承"
+              value={rule.cache_margin_percent ?? ''}
+              oninput={(e) => (rule.cache_margin_percent = parseOptionalFloat((e.currentTarget as HTMLInputElement).value))}
+              class="h-7 font-technical text-xs" />
+          </label>
+          <label class="flex flex-col gap-1 text-muted-foreground">
             <span>扣除隐藏思考链</span>
             <select
               class="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground"
@@ -740,16 +669,4 @@ async function toggleOutbound(key: string, enabled: boolean): Promise<void> {
       保存所有校验配置
     </Button>
   </div>
-</SettingsSection>
-
-<SettingsSection id="privacy-outbound" title="隐私与后台主动外联控制">
-  {#each OUTBOUND_KEYS as item (item.key)}
-    <SettingRow title={item.title} description={item.description} labelFor={item.id} layout="inline">
-      <Switch
-        id={item.id}
-        checked={isOutboundEnabled(item.key)}
-        disabled={savingOutboundKey !== null || outboundQueries[item.key]?.isPending}
-        onCheckedChange={(checked: boolean) => void toggleOutbound(item.key, checked)} />
-    </SettingRow>
-  {/each}
 </SettingsSection>

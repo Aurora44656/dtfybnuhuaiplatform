@@ -1,4 +1,4 @@
-name: Build Win11 amd64 Portable (DeepSeek V4.1 Token Audit + Bundled Vendors)
+name: Build Win11 amd64 Portable Desktop (v0.7.9 + Token Audit + Bundled Vendors + Custom UA)
 
 on:
   workflow_dispatch:
@@ -49,7 +49,7 @@ jobs:
       - name: Cache Rust build artifacts (target + registry)
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: win11-portable-bundled-vendors-v3
+          shared-key: win11-portable-desktop-v079-v1
           cache-all-crates: true
 
       - name: Ensure patched Cargo crates survive rust-cache restore
@@ -67,7 +67,7 @@ jobs:
           restore-keys: |
             win11-portable-bun-
 
-      - name: Build ALL official Wasm vendor plugins (Base + Antigravity + OpenAI Codex + Claude Code + Grok + Command Code + Devin + Kiro + OpenCode Free)
+      - name: Build ALL Wasm vendor plugins (Base + 8 Official Vendors + Custom UA Relay)
         shell: bash
         run: |
           set -euo pipefail
@@ -82,11 +82,10 @@ jobs:
           bun ./scripts/compile-i18n.ts
           STRAVIA_WEBUI_DIST=dist bun --bun run vite build
 
-      - name: Build Windows 11 amd64 portable binaries (Desktop + Server, with all official vendor plugins bundled)
+      - name: Build Windows 11 amd64 portable Desktop binary (with all vendor plugins bundled)
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release -p stravia-server --features bundled-vendors
           (
             cd backend/apps/stravia-desktop
             bunx --bun @tauri-apps/cli@2.12.6 build \
@@ -95,15 +94,16 @@ jobs:
               --config '{"build":{"beforeBuildCommand":""}}'
           )
 
-      - name: Package portable ZIP (ready to unzip and run)
+      - name: Package portable Desktop ZIP (ready to unzip and run)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $outDir = "dist-portable/Stravia-v0.7.8-win11-amd64-portable"
+          $outDir = "dist-portable/Stravia-v0.7.9-win11-amd64-desktop-portable"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          New-Item -ItemType Directory -Force -Path "$outDir/plugins" | Out-Null
 
           Copy-Item "target/release/stravia-desktop.exe" "$outDir/stravia-desktop.exe"
-          Copy-Item "target/release/stravia-server.exe" "$outDir/stravia-server.exe"
+          Copy-Item "target/vendor-plugins-all/custom-ua-*.wasm" "$outDir/plugins/" -ErrorAction SilentlyContinue
           Copy-Item "MODIFICATION_GUIDE.md" "$outDir/MODIFICATION_GUIDE.md"
           Copy-Item "LICENSE" "$outDir/LICENSE"
 
@@ -113,47 +113,29 @@ jobs:
           start "" "%~dp0stravia-desktop.exe" --data-dir "%~dp0data"
           "@ | Set-Content -Encoding ASCII "$outDir/start-desktop-portable.bat"
 
-          @"
-          @echo off
-          cd /d "%~dp0"
-          "%~dp0stravia-server.exe" --data-dir "%~dp0data"
-          pause
-          "@ | Set-Content -Encoding ASCII "$outDir/start-server-portable.bat"
-
           $readme = @"
-          StraviaPlatform v0.7.8（DeepSeek-V4.1-Flash-1017 本地分词校验 + 官方插件全内置便携版）
+          StraviaPlatform v0.7.9（便携桌面版 · 多模型分词校验 + 全插件内置 + 自定义 UA 插件）
           ================================================================================
 
-          一、文件说明（为什么有两个 exe 和两个 bat？）
-          1. start-desktop-portable.bat -> 启动 stravia-desktop.exe（桌面图形客户端，日常推荐使用）
-             双击即可弹出桌面窗口，所有业务数据（数据库、配置、插件、日志）保存在当前目录的 data\ 文件夹内。
-          2. start-server-portable.bat  -> 启动 stravia-server.exe（纯命令行后台服务端，无桌面窗口）
-             适合后台常驻或远程浏览器访问，关闭黑框即停止服务，数据同样保存在当前目录的 data\ 文件夹内。
+          一、启动方式
+          1. 双击 start-desktop-portable.bat 启动 stravia-desktop.exe（桌面图形客户端）。
+          2. 所有业务数据（数据库、配置、插件、分词校验快照）均保存在当前目录的 data\ 文件夹内，整包可随时复制到其他电脑使用。
+          3. 升级覆盖时只需保留原有的 data\ 文件夹，将新版压缩包解压覆盖其余文件即可。
 
-          注意：平时请直接双击 .bat 启动，不要直接双击 .exe（直接双击 .exe 会把数据写到 C 盘 %APPDATA%）。
-
-          二、本版本已内置的功能
-          1. 预置全部 8 个官方供应商插件（免下载安装，开箱即用）：
-             Antigravity、OpenAI Codex、Claude Code、Grok、Command Code、Devin、Kiro、OpenCode Free（以及基础插件 Base）。
-          2. DeepSeek-V4.1-Flash-1017（deepseek-flash）本地分词实时校验：
-             在「统计 / Stats」页面底部可实时查看本地官方分词器计算结果与上游返回 Usage 的对比（输入 / 输出 / 64-token 缓存 LCP）。
-          3. 自动检查更新开关（默认关闭）：
-             在「设置 / Settings -> 更新」中可手动开关「自动检查更新」；默认关闭，启动和后台不会自动联网检查更新，仍可随时点击「立即检查更新」手动检查。
-
-          三、移动路径注意事项
-          - 移动文件夹前请先彻底退出程序（包括系统托盘图标右键退出）。
-          - 将整个文件夹（含 data\）一起移动到新位置，再双击 .bat 即可无缝继续使用。
-          - 如果开启过「开机自启」，移动路径后请在设置中关闭再重新开启一次。
+          二、内置能力速览
+          1. 监控 -> 分词校验：独立实时校验页，支持 DeepSeek V4.1 / GPT-6.2 Sol / GPT-5 / 4o 等多模型离线分词与自动择优、链式块哈希缓存校验、多维筛选与 CSV 导出。
+          2. 设置 -> 分词校验：可全局及按模型自定义分词表（含自动择优）、输入/输出/缓存容差，以及纯内存/主内存退出落盘/普通落盘模式。
+          3. 设置 -> 更新：集中管理全部自动更新检查与后台外联开关（默认全部关闭），并可自定义插件市场请求超时（默认 60 秒）与连接超时。
+          4. 供应商插件全内置：已内置 Base + 8 个官方插件（Antigravity / Codex / Claude Code / Devin / Grok / Command Code / Kiro / OpenCode Free）以及新增的「自定义客户端中转 (Custom UA)」插件（同时在 plugins\ 目录附带独立 .wasm 文件）。
           "@
           [System.IO.File]::WriteAllText("$outDir/使用说明.txt", $readme, [System.Text.UTF8Encoding]::new($true))
 
-          Compress-Archive -Path "$outDir/*" -DestinationPath "dist-portable/Stravia-v0.7.8-win11-amd64-portable.zip" -Force
-          Get-Item "dist-portable/Stravia-v0.7.8-win11-amd64-portable.zip"
+          New-Item -ItemType Directory -Force -Path "dist-portable-zip" | Out-Null
+          Compress-Archive -Path "$outDir/*" -DestinationPath "dist-portable-zip/Stravia-v0.7.9-win11-amd64-desktop-portable.zip" -Force
 
-      - name: Upload Win11 amd64 Portable ZIP artifact
+      - name: Upload Win11 amd64 Portable Desktop ZIP artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Stravia-v0.7.8-win11-amd64-portable
-          path: dist-portable/Stravia-v0.7.8-win11-amd64-portable.zip
-          if-no-files-found: error
+          name: Stravia-v0.7.9-win11-amd64-desktop-portable
+          path: dist-portable-zip/Stravia-v0.7.9-win11-amd64-desktop-portable.zip
           retention-days: 30

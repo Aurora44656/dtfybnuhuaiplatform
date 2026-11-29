@@ -45,3 +45,21 @@
 3. **设置页全参数自定义（`设置 -> 分词校验与隐私`）**：
    - **全局默认配置**：未配置规则模型自动校验开关、默认分词器策略（含 `自动择优` / 手动指定 / 禁用）、输入/输出容差（最小 Token 与百分比）、缓存块大小/最低阈值/超界余量、OpenAI 隐藏思考链扣除开关。
    - **按模型自定义规则**：支持增删、编辑及一键恢复默认规则；每条规则可指定模型匹配关键词、分词表、精确/参考模式，并可单独覆盖输入/输出容差、缓存参数与隐藏思考链选项（留空继承全局）。
+
+## v7 更新说明（升级上游 v0.7.9 + 设置页拆分 + 超时自定义 + 自定义 UA 供应商插件 + 仅编译桌面版）
+
+1. **升级底包至上游 [StraviaPlatform v0.7.9](https://github.com/Stravia-AI/StraviaPlatform/releases/tag/v0.7.9)**：
+   - 完整继承路由目标共享配置/批量管理、按用途筛选供应商、压缩历史软谱系与分支跟踪、Gemini 3+/4 兼容修复、统一 `aws-lc-rs` TLS 后端以及全部 8 个官方 Wasm 插件的最新 CLI 对齐版本。
+   - 原版设置的「通用」「网络」「数据」「高级」（及 Server 模式「账号」）保持与上游 100% 零改动。
+
+2. **设置页拆分与插件页检查更新修复**：
+   - 将自定义设置拆分为独立 **「分词校验」**（`?view=token-audit`）与 **「更新」**（`?view=updates`）两个标签页。
+   - **「更新」标签页**集中提供 5 个默认关闭的自动检查/后台外联开关（含新增的「打开『供应商插件』页时自动检查插件更新」），并支持自定义插件市场**单次请求超时**（默认 `60s`，与上游一致）和 **TCP/TLS 连接超时**（默认留空，与上游一致）。
+   - 修复「供应商插件」页进入时自动触发长耗时 GitHub 刷新导致右上角「检查更新」长期变灰的问题，并补齐 `AbortController` 离开页面自动取消机制。
+
+3. **新增独立自定义 `User-Agent` 供应商插件（`stravia-vendor-custom-ua`）**：
+   - 新增独立 Wasm 供应商插件 `backend/crates/stravia-vendor-custom-ua`，已接入 `stravia-build-vendors --all` 并随 `--features bundled-vendors` 一起内置（同时在便携包 `plugins/` 目录附带独立 `.wasm` 文件）。
+   - 支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 三种协议，内置 Claude Code / Codex / OpenCode / DeepSeek Harness / Pi 预设，并支持自由填写自定义 `User-Agent` 及多行附加 HTTP 请求头（推理、模型发现、连接检测全链路透传）。
+
+4. **CI 仅构建 Windows 11 amd64 桌面便携版**：
+   - `.github/workflows/build-win11-portable.yml` 移除 `stravia-server` 编译，仅构建 `stravia-desktop.exe` 并内置全部插件（保留 `rust-cache` 补丁目录防覆盖逻辑）。

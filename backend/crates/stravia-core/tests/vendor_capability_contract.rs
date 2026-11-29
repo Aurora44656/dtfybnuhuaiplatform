@@ -598,6 +598,7 @@ async fn create_route(
                     first_token_timeout_ms: None,
                     target_retry_budget: Some(target_retry_budget),
                     target_cooldown_ms: Some(0),
+                    config_mode: None,
                     thinking_level_map: Vec::new(),
                 })
                 .collect(),
@@ -768,11 +769,11 @@ async fn mark_base_as_previous_builtin(directory: &Path) -> anyhow::Result<()> {
 async fn call_generate(client: &McpClient, input: Value) -> rmcp::model::CallToolResult {
     client
         .call_tool(
-            CallToolRequestParams::new("generate")
+            CallToolRequestParams::new("StraviaGenerate")
                 .with_arguments(input.as_object().expect("generation input object").clone()),
         )
         .await
-        .expect("generate tools/call")
+        .expect("StraviaGenerate tools/call")
 }
 
 #[tokio::test]
@@ -1022,6 +1023,7 @@ async fn external_search_half_open_probe_sends_once_and_recovers_the_target() ->
                 target_retry_budget: Some(0),
                 target_cooldown_ms: Some(60_000),
 
+                config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
             default_thinking_level: None,
@@ -2759,7 +2761,7 @@ async fn pure_image_vendor_stores_real_owned_png_and_cannot_chat() -> anyhow::Re
             .await?
             .tools
             .iter()
-            .all(|tool| tool.name != "generate"),
+            .all(|tool| tool.name != "StraviaGenerate"),
         "disabled platform capability must hide the media tool"
     );
 
@@ -2804,7 +2806,7 @@ async fn pure_image_vendor_stores_real_owned_png_and_cannot_chat() -> anyhow::Re
             .await?
             .tools
             .iter()
-            .any(|tool| tool.name == "generate"),
+            .any(|tool| tool.name == "StraviaGenerate"),
         "MCP access may use an enabled media tool without transparent injection"
     );
     upstream
@@ -2977,6 +2979,7 @@ async fn model_turn_guest_input_error(
             first_token_timeout_ms: None,
             target_retry_budget: Some(5),
             target_cooldown_ms: Some(60_000),
+            config_mode: None,
             thinking_level_map: ThinkingLevel::ALL
                 .into_iter()
                 .map(|level| ThinkingLevelMapping {
@@ -5161,7 +5164,7 @@ async fn manually_installed_codex_component_reuses_one_connection_for_search_and
     }
     let infer_turn: Value =
         serde_json::from_str(requests[0].headers["x-codex-turn-metadata"].to_str()?)?;
-    // 0.167.0 只在 client_metadata 与 turn metadata 中携带 installation ID，不再发送同名请求头。
+    // 0.172.0 只在 client_metadata 与 turn metadata 中携带 installation ID，不再发送同名请求头。
     let installation_id = requests[0].body["client_metadata"]["x-codex-installation-id"]
         .as_str()
         .expect("installation ID in client_metadata")

@@ -22,6 +22,7 @@ import PlatformLlmSettings from '#lib/components/settings/platform-llm-settings.
 import ProxySettings from '#lib/components/settings/proxy-settings.svelte'
 import RequestHistorySettings from '#lib/components/settings/request-history-settings.svelte'
 import TokenAuditSettings from '#lib/components/settings/token-audit-settings.svelte'
+import UpdatesPrivacySettings from '#lib/components/settings/updates-privacy-settings.svelte'
 import SettingsSection from '#lib/components/settings/settings-section.svelte'
 import { ensureBuildExtensionsRegistered } from '#lib/extensions/index.js'
 import SettingsNav from '#lib/components/settings/settings-nav.svelte'
@@ -184,6 +185,8 @@ $effect(() => {
         <ArtifactSettings />
       {:else if group === 'token-audit'}
         <TokenAuditSettings />
+      {:else if group === 'updates'}
+        <UpdatesPrivacySettings />
       {:else if group === 'account'}
         {#if isServer}
           <AdminCredentialsSettings />

@@ -290,16 +290,35 @@ impl MarketClient {
         let configure = resolved
             .reqwest_client_config()
             .map_err(|e| error("network", e.to_string()))?;
-        configure(
-            reqwest::Client::builder()
-                .timeout(Duration::from_secs(60))
-                .user_agent(format!("Stravia/{}", env!("CARGO_PKG_VERSION")))
-                .redirect(policy)
-                .no_gzip()
-                .no_brotli()
-                .no_deflate()
-                .no_zstd(),
-        )
+        let request_timeout_secs = settings
+            .get("marketplace_request_timeout_secs")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .map(|v| v.clamp(5, 600))
+            .unwrap_or(60);
+        let connect_timeout_secs = settings
+            .get("marketplace_connect_timeout_secs")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .map(|v| v.clamp(1, 300));
+        let mut builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(request_timeout_secs))
+            .user_agent(format!("Stravia/{}", env!("CARGO_PKG_VERSION")))
+            .redirect(policy)
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd();
+        if let Some(connect_secs) = connect_timeout_secs {
+            builder = builder.connect_timeout(Duration::from_secs(connect_secs));
+        }
+        configure(builder)
         .build()
         .map_err(|e| error("network", e.to_string()))
     }
