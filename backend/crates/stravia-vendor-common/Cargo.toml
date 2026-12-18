@@ -1,0 +1,22 @@
+[package]
+name = "stravia-vendor-common"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+description = "Thin guest-side helpers forwarding protocol codec and platform calls to Stravia host WIT imports"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+stravia-vendor-sdk = { workspace = true }
+stravia-protocol-contract = { workspace = true }
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+stravia-vendor-platform = { workspace = true }

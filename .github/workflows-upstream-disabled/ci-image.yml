@@ -1,0 +1,182 @@
+name: CI Base Image
+
+on:
+  push:
+    branches: [main, dev]
+    paths:
+      - ".github/docker/ci.Dockerfile"
+      - ".github/workflows/ci-image.yml"
+      - ".github/scripts/sync_gcp_oci_cache.sh"
+  workflow_dispatch:
+    inputs:
+      sync_gcp_only:
+        description: "Skip rebuilding images; only sync existing git.stravia.cn images into GCP GCS OCI cache (127.0.0.1:5000)"
+        type: boolean
+        default: false
+      sync_gcp_cache:
+        description: "Sync published images to GCP GCS OCI cache (127.0.0.1:5000) after build"
+        type: boolean
+        default: true
+
+concurrency:
+  group: ci-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ci-image:
+    name: Build & publish CI x64 base image
+    if: github.server_url != 'https://github.com' && !(github.event_name == 'workflow_dispatch' && inputs.sync_gcp_only == true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Log in to Forgejo Container Registry
+        env:
+          REGISTRY_HOST: git.stravia.cn
+          REGISTRY_USER: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          bash .github/scripts/retry_transient.sh \
+            --attempts 4 \
+            --base-delay 5 \
+            --label "docker login ${REGISTRY_HOST}" \
+            --stdin-env REGISTRY_TOKEN \
+            -- \
+            docker login "${REGISTRY_HOST}" -u "${REGISTRY_USER}" --password-stdin
+
+      - name: Build and push git.stravia.cn/stravia/stravia-ci:x64
+        env:
+          IMAGE: git.stravia.cn/stravia/stravia-ci
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          bash .github/scripts/retry_transient.sh \
+            --attempts 4 \
+            --base-delay 10 \
+            --label "docker buildx push ${IMAGE}:x64" \
+            -- \
+            docker buildx build \
+              --platform linux/amd64 \
+              --file .github/docker/ci.Dockerfile \
+              --target x64 \
+              --build-arg APT_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/ubuntu/ \
+              --build-arg APT_MIRROR_PORTS=http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/ \
+              --build-arg NODE_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/nodejs-release \
+              --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
+              --cache-from=type=registry,ref=${IMAGE}:buildcache \
+              --cache-to=type=registry,ref=${IMAGE}:buildcache,mode=max \
+              --tag "${IMAGE}:x64" \
+              --tag "${IMAGE}:x64-${SHORT_SHA:0:12}" \
+              --provenance=false \
+              --sbom=false \
+              --push \
+              .
+
+      - name: Build and push git.stravia.cn/stravia/stravia-ci:macos-cross
+        env:
+          IMAGE: git.stravia.cn/stravia/stravia-ci
+          SHORT_SHA: ${{ github.sha }}
+          MACOS_SDK_URL: ${{ vars.MACOS_SDK_URL || 'https://github.com/joseluisq/macosx-sdks/releases/download/15.5/MacOSX15.5.sdk.tar.xz' }}
+          MACOS_SDK_SHA256: ${{ vars.MACOS_SDK_SHA256 || 'c15cf0f3f17d714d1aa5a642da8e118db53d79429eb015771ba816aa7c6c1cbd' }}
+        run: |
+          bash .github/scripts/retry_transient.sh \
+            --attempts 4 \
+            --base-delay 10 \
+            --label "docker buildx push ${IMAGE}:macos-cross" \
+            -- \
+            docker buildx build \
+              --platform linux/amd64 \
+              --file .github/docker/ci.Dockerfile \
+              --target macos-cross \
+              --build-arg APT_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/ubuntu/ \
+              --build-arg APT_MIRROR_PORTS=http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/ \
+              --build-arg NODE_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/nodejs-release \
+              --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
+              --build-arg "MACOS_SDK_URL=${MACOS_SDK_URL}" \
+              --build-arg "MACOS_SDK_SHA256=${MACOS_SDK_SHA256}" \
+              --cache-from=type=registry,ref=${IMAGE}:buildcache \
+              --cache-from=type=registry,ref=${IMAGE}:buildcache-macos-cross \
+              --cache-to=type=registry,ref=${IMAGE}:buildcache-macos-cross,mode=max \
+              --tag "${IMAGE}:macos-cross" \
+              --tag "${IMAGE}:macos-cross-${SHORT_SHA:0:12}" \
+              --provenance=false \
+              --sbom=false \
+              --push \
+              .
+
+      - name: Build and push git.stravia.cn/stravia/stravia-ci:arm64-desktop
+        env:
+          IMAGE: git.stravia.cn/stravia/stravia-ci
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          bash .github/scripts/retry_transient.sh \
+            --attempts 4 \
+            --base-delay 10 \
+            --label "docker buildx push ${IMAGE}:arm64-desktop" \
+            -- \
+            docker buildx build \
+              --platform linux/amd64 \
+              --file .github/docker/ci.Dockerfile \
+              --target arm64-desktop \
+              --build-arg APT_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/ubuntu/ \
+              --build-arg APT_MIRROR_PORTS=http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/ \
+              --build-arg NODE_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/nodejs-release \
+              --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
+              --cache-from=type=registry,ref=${IMAGE}:buildcache \
+              --cache-from=type=registry,ref=${IMAGE}:buildcache-arm64-desktop \
+              --cache-to=type=registry,ref=${IMAGE}:buildcache-arm64-desktop,mode=max \
+              --tag "${IMAGE}:arm64-desktop" \
+              --tag "${IMAGE}:arm64-desktop-${SHORT_SHA:0:12}" \
+              --provenance=false \
+              --sbom=false \
+              --push \
+              .
+
+      - name: Build and push git.stravia.cn/stravia/stravia-ci:nix
+        env:
+          IMAGE: git.stravia.cn/stravia/stravia-ci
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          bash .github/scripts/retry_transient.sh \
+            --attempts 4 \
+            --base-delay 10 \
+            --label "docker buildx push ${IMAGE}:nix" \
+            -- \
+            docker buildx build \
+              --platform linux/amd64 \
+              --file .github/docker/ci.Dockerfile \
+              --target nix \
+              --build-arg APT_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/ubuntu/ \
+              --build-arg NODE_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/nodejs-release \
+              --build-arg "NIX_SUBSTITUTER_MIRROR=https://mirror.sjtu.edu.cn/nix-channels/store?priority=25" \
+              --cache-from="type=registry,ref=${IMAGE}:buildcache-nix" \
+              --cache-to="type=registry,ref=${IMAGE}:buildcache-nix,mode=max" \
+              --tag "${IMAGE}:nix" \
+              --tag "${IMAGE}:nix-${SHORT_SHA:0:12}" \
+              --provenance=false \
+              --sbom=false \
+              --push \
+              .
+
+  sync-gcp-oci-cache:
+    name: Sync CI images to GCP GCS OCI cache (127.0.0.1:5000)
+    needs: [build-ci-image]
+    if: ${{ !cancelled() && github.server_url != 'https://github.com' && (github.event_name != 'workflow_dispatch' || inputs.sync_gcp_cache == true || inputs.sync_gcp_only == true) && (needs.build-ci-image.result == 'success' || needs.build-ci-image.result == 'skipped') }}
+    runs-on: gcp-s
+    timeout-minutes: 30
+    steps:
+      - name: Checkout sync script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Mirror stravia-ci images to GCP GCS OCI registry
+        shell: bash
+        env:
+          REGISTRY_USER: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/sync_gcp_oci_cache.sh x64 macos-cross arm64-desktop nix

@@ -1,0 +1,14 @@
+{
+  "config_required": "Field `{field}` is required",
+  "config_boolean": "Field `{field}` must be true or false",
+  "config_string": "Field `{field}` must be text",
+  "config_max_length": "Field `{field}` must be at most {limit} characters",
+  "config_invalid_pattern": "Field `{field}` defines an invalid format rule",
+  "config_pattern": "Field `{field}` does not match the required format",
+  "config_integer": "Field `{field}` must be a whole number",
+  "config_decimal": "Field `{field}` must be a valid number",
+  "config_enum_type": "Field `{field}` must be a valid option",
+  "config_enum_value": "Field `{field}` has an unsupported option",
+  "config_minimum": "Field `{field}` must be at least {limit}",
+  "config_maximum": "Field `{field}` must be at most {limit}"
+}

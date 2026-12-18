@@ -1,0 +1,157 @@
+name: Build Win11 amd64 Portable Desktop (v0.8.1 + Token Audit + Builtin Custom UA + Standalone Plugins)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+jobs:
+  build-win11-amd64-portable:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.100.1 + wasm32-wasip2
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: wasm32-wasip2
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Prepare patched Cargo crates (must run before rust-cache cargo metadata)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .patched_crates target/patch .tmp_crates
+          for spec in "rustls:0.23.48" "rama-http-core:0.4.0" "rama-http-types:0.4.0" "TinyUFO:0.9.1"; do
+            name="${spec%%:*}"
+            ver="${spec##*:}"
+            stage=".patched_crates/${name}-${ver}"
+            rm -rf "$stage"
+            curl -sSfL "https://static.crates.io/crates/${name}/${name}-${ver}.crate" -o ".tmp_crates/${name}-${ver}.crate"
+            tar -xzf ".tmp_crates/${name}-${ver}.crate" -C .patched_crates/
+            patch -d "$stage" -p1 < "patches/${name}+${ver}.patch"
+            # Deterministic mtime so rust-cache avoids unnecessary recompilation
+            find "$stage" -exec touch -d "2026-01-01T00:00:00Z" {} +
+          done
+          rm -rf .tmp_crates target/patch
+          mkdir -p target/patch
+          cp -a .patched_crates/. target/patch/
+
+      - name: Cache Rust build artifacts (target + registry)
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: win11-portable-desktop-v081-v1
+          cache-all-crates: true
+
+      - name: Ensure patched Cargo crates survive rust-cache restore
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/patch
+          cp -a .patched_crates/. target/patch/
+
+      - name: Cache Bun dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: win11-portable-bun-v081-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            win11-portable-bun-v081-
+
+      - name: Build built-in Wasm vendor plugins (Base + Custom UA)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run --locked -p stravia-devtools --no-default-features --bin stravia-build-vendors
+
+      - name: Build 8 official standalone Wasm vendor plugins (for portable ZIP plugins/)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run --locked -p stravia-devtools --no-default-features --bin stravia-build-vendors -- \
+            --only=openai-codex,xai-grok,command-code,devin,opencode-free,claude-code,antigravity,kiro
+
+      - name: Build WebUI static dist
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile
+          cd frontend/stravia-webui
+          bun ./scripts/compile-i18n.ts
+          STRAVIA_WEBUI_DIST=dist bun --bun run vite build
+
+      - name: Build Windows 11 amd64 portable Desktop binary (embeds Base + Custom UA only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd backend/apps/stravia-desktop
+            bunx --bun @tauri-apps/cli@2.13.0 build \
+              --no-bundle \
+              --config '{"build":{"beforeBuildCommand":""}}'
+          )
+
+      - name: Package portable Desktop ZIP (ready to unzip and run)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outDir = "dist-portable/Stravia-v0.8.1-win11-amd64-desktop-portable"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          New-Item -ItemType Directory -Force -Path "$outDir/plugins" | Out-Null
+
+          Copy-Item "target/release/stravia-desktop.exe" "$outDir/stravia-desktop.exe"
+
+          # Copy the 8 official standalone Wasm plugins with clean readable filenames
+          $manifest = Get-Content "target/vendor-plugins-all/manifest.json" -Raw | ConvertFrom-Json
+          foreach ($item in $manifest) {
+            $src = Join-Path "target/vendor-plugins-all" $item.file
+            $dst = Join-Path "$outDir/plugins" ("{0}-v{1}.wasm" -f $item.vendor_id, $item.version)
+            Copy-Item $src $dst -Force
+          }
+
+          Copy-Item "MODIFICATION_GUIDE.md" "$outDir/MODIFICATION_GUIDE.md"
+          Copy-Item "LICENSE" "$outDir/LICENSE"
+
+          @"
+          @echo off
+          cd /d "%~dp0"
+          start "" "%~dp0stravia-desktop.exe" --data-dir "%~dp0data"
+          "@ | Set-Content -Encoding ASCII "$outDir/start-desktop-portable.bat"
+
+          $readme = @"
+          StraviaPlatform v0.8.1（便携桌面版 · 多模型分词校验 + 内置自定义 UA 插件 + 8 个独立官方插件）
+          ==========================================================================================
+
+          一、启动方式
+          1. 双击 start-desktop-portable.bat 启动 stravia-desktop.exe（桌面图形客户端）。
+          2. 所有业务数据（数据库、配置、插件、分词校验快照）均保存在当前目录的 data\ 文件夹内，整包可随时复制到其他电脑使用。
+          3. 升级覆盖时只需保留原有的 data\ 文件夹，将新版压缩包解压覆盖其余文件即可。
+
+          二、内置能力速览
+          1. 监控 -> Token 校验：独立实时校验页，支持 DeepSeek V4.1 / GPT-6.2 Sol / GPT-5 / 4o 等多模型离线分词与自动择优、链式块哈希缓存校验、多维筛选与 CSV 导出。
+          2. 设置 -> 分词校验：可全局及按模型自定义分词表（含自动择优）、输入/输出/缓存容差，以及纯内存/主内存退出落盘/普通落盘模式。
+          3. 设置 -> 更新：集中管理全部自动更新检查与后台外联开关（默认全部关闭），并可自定义插件市场请求超时（默认 60 秒）与连接超时。
+          4. 供应商插件按需轻量化打包：
+             - 主程序已内置 Base 与「自定义客户端中转 (Custom UA)」插件，开箱即用且主程序体积接近官方发行版。
+             - 其余 8 个官方 Wasm 插件（antigravity / claude-code / command-code / devin / kiro / openai-codex / opencode-free / xai-grok）已预编译在 plugins\ 目录中，如需使用可在「供应商插件」页直接选择本地导入。
+          "@
+          [System.IO.File]::WriteAllText("$outDir/使用说明.txt", $readme, [System.Text.UTF8Encoding]::new($true))
+
+          New-Item -ItemType Directory -Force -Path "dist-portable-zip" | Out-Null
+          Compress-Archive -Path "$outDir/*" -DestinationPath "dist-portable-zip/Stravia-v0.8.1-win11-amd64-desktop-portable.zip" -Force
+
+      - name: Upload Win11 amd64 Portable Desktop ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Stravia-v0.8.1-win11-amd64-desktop-portable
+          path: dist-portable-zip/Stravia-v0.8.1-win11-amd64-desktop-portable.zip
+          retention-days: 30

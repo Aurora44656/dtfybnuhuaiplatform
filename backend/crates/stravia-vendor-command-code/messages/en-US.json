@@ -1,0 +1,12 @@
+{
+  "channel_default": "Default",
+  "channel_description": "Command Code API key channel",
+  "authentication": "Authentication",
+  "privacy": "Privacy",
+  "api_key": "API key",
+  "api_key_description": "Command Code API key",
+  "zdr": "Zero Data Retention",
+  "zdr_description": "Sends the x-cmd-zdr: 1 header so the provider does not retain your request data",
+  "invalid_zdr_type": "Zero Data Retention must be true or false",
+  "invalid_api_key": "Command Code API key cannot be empty"
+}

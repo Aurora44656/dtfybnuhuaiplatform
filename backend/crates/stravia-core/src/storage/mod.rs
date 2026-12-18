@@ -1,0 +1,371 @@
+pub mod maintenance;
+pub mod memory;
+mod memory_workers;
+mod model_changes;
+pub mod money;
+pub mod postgres;
+#[cfg(test)]
+mod prompt_admission_tests;
+mod spend;
+pub mod sql;
+pub mod sqlite;
+pub mod traits;
+#[cfg(test)]
+mod worker_tests;
+
+pub use money::CUSTOM_CURRENCY_SETTING_KEY;
+pub use traits::WorkerStorage;
+
+fn validate_admission(admission: &PromptAdmission) -> anyhow::Result<Option<i64>> {
+    anyhow::ensure!(
+        (admission.ordinal == 0
+            && admission.user_prompt_id.is_none()
+            && admission.user_prompt_created_at_ms.is_none())
+            || (admission.ordinal > 0
+                && admission.user_prompt_id.is_some()
+                && admission.user_prompt_created_at_ms.is_some()),
+        "admission prompt identity does not match ordinal"
+    );
+    anyhow::ensure!(
+        admission.ordinal == 0
+            || (admission.user_prompt_id.as_deref() == Some(admission.logical_turn_id.as_str())
+                && admission.user_prompt_created_at_ms
+                    == Some(admission.logical_turn_created_at_ms)),
+        "logical turn does not match user prompt"
+    );
+    anyhow::ensure!(
+        admission.context_window_id.is_some() == admission.context_window_index.is_some(),
+        "incomplete context window position"
+    );
+    admission
+        .context_window_index
+        .map(i64::try_from)
+        .transpose()
+        .map_err(Into::into)
+}
+
+pub(crate) struct MergedApiKeyUpdate {
+    pub(crate) token: String,
+    pub(crate) name: String,
+    pub(crate) project_id: String,
+    pub(crate) rpm_limit: Option<i32>,
+    pub(crate) spend_limit_nanos: Option<i64>,
+    pub(crate) spend_change: Option<spend::SpendChange>,
+    pub(crate) is_enabled: bool,
+    pub(crate) transparent_injection_enabled: bool,
+    pub(crate) history_recall_enabled: bool,
+    pub(crate) expires_at: Option<String>,
+}
+
+pub(crate) struct MergedProjectUpdate {
+    pub(crate) icon: crate::db::models::ProjectIcon,
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) is_enabled: bool,
+    pub(crate) rpm_limit: Option<i32>,
+    pub(crate) spend_limit_nanos: Option<i64>,
+    pub(crate) spend_change: Option<spend::SpendChange>,
+    pub(crate) allow_all_models: bool,
+    pub(crate) model_ids: Option<Vec<String>>,
+}
+
+pub(crate) fn merge_project_update(
+    current: crate::db::models::Project,
+    input: crate::db::models::UpdateProject,
+) -> anyhow::Result<MergedProjectUpdate> {
+    let (spend_limit_nanos, spend_change) = spend::merge_limit(
+        current.spend_limit_nanos,
+        input.spend_limit,
+        input.spend_reset_policy,
+    )?;
+    let (allow_all_models, model_ids) = resolve_update_model_scope(
+        current.allow_all_models,
+        input.allow_all_models,
+        input.model_ids.as_deref(),
+    )?;
+    Ok(MergedProjectUpdate {
+        icon: input.icon.unwrap_or(current.icon),
+        name: input.name.unwrap_or(current.name),
+        description: input.description.unwrap_or(current.description),
+        is_enabled: input.is_enabled.unwrap_or(current.is_enabled),
+        rpm_limit: input.rpm_limit.unwrap_or(current.rpm_limit),
+        spend_limit_nanos,
+        spend_change,
+        allow_all_models,
+        model_ids,
+    })
+}
+
+pub fn resolve_create_model_scope(
+    allow_all_models: Option<bool>,
+    model_ids: &[String],
+) -> anyhow::Result<(bool, Vec<String>)> {
+    let normalized: Vec<String> = normalized_api_key_model_ids(model_ids)
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+    match allow_all_models {
+        Some(true) => {
+            if !normalized.is_empty() {
+                anyhow::bail!("allow_all_models cannot be combined with model_ids");
+            }
+            Ok((true, Vec::new()))
+        }
+        Some(false) => Ok((false, normalized)),
+        None => {
+            if normalized.is_empty() {
+                Ok((true, Vec::new()))
+            } else {
+                Ok((false, normalized))
+            }
+        }
+    }
+}
+
+pub fn resolve_update_model_scope(
+    current_allow_all: bool,
+    allow_all_models: Option<bool>,
+    model_ids: Option<&[String]>,
+) -> anyhow::Result<(bool, Option<Vec<String>>)> {
+    let normalized = model_ids.map(|ids| {
+        normalized_api_key_model_ids(ids)
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect::<Vec<_>>()
+    });
+    match (allow_all_models, normalized) {
+        (None, None) => Ok((current_allow_all, None)),
+        (Some(true), None) => Ok((true, Some(Vec::new()))),
+        (Some(true), Some(ids)) => {
+            if !ids.is_empty() {
+                anyhow::bail!("allow_all_models cannot be combined with model_ids");
+            }
+            Ok((true, Some(Vec::new())))
+        }
+        (Some(false), None) => Ok((false, None)),
+        (Some(false), Some(ids)) => Ok((false, Some(ids))),
+        (None, Some(ids)) => {
+            if ids.is_empty() {
+                Ok((current_allow_all, Some(Vec::new())))
+            } else {
+                Ok((false, Some(ids)))
+            }
+        }
+    }
+}
+
+pub(crate) fn merge_api_key_update(
+    current: crate::db::models::ApiKey,
+    input: crate::db::models::UpdateApiKey,
+) -> anyhow::Result<MergedApiKeyUpdate> {
+    let (spend_limit_nanos, spend_change) = spend::merge_limit(
+        current.spend_limit_nanos,
+        input.spend_limit,
+        input.spend_reset_policy,
+    )?;
+    // Compare against the locked row: an earlier admin read may predate a rebind.
+    let same_project = input
+        .project_id
+        .as_deref()
+        .is_none_or(|id| id.trim() == current.project_id);
+    let history_recall_enabled = same_project
+        && input
+            .history_recall_enabled
+            .unwrap_or(current.history_recall_enabled);
+    Ok(MergedApiKeyUpdate {
+        token: input.key.unwrap_or(current.token),
+        name: input.name.unwrap_or(current.name),
+        project_id: input.project_id.unwrap_or(current.project_id),
+        rpm_limit: input.rpm_limit.unwrap_or(current.rpm_limit),
+        spend_limit_nanos,
+        spend_change,
+        is_enabled: input.is_enabled.unwrap_or(current.is_enabled),
+        transparent_injection_enabled: input
+            .transparent_injection_enabled
+            .unwrap_or(current.transparent_injection_enabled),
+        history_recall_enabled,
+        expires_at: input.expires_at.unwrap_or(current.expires_at),
+    })
+}
+
+pub(crate) fn normalized_api_key_model_ids(model_ids: &[String]) -> Vec<&str> {
+    let mut seen = std::collections::HashSet::new();
+    let mut normalized = Vec::new();
+    for id in model_ids {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed) {
+            normalized.push(trimmed);
+        }
+    }
+    normalized
+}
+
+/// 供运行实例发现已提交配置变化的存储键。
+pub const CONFIG_EPOCH_KEY: &str = "config_epoch";
+
+/// 普通配置写入后的刷新通知；原子操作应在自身事务中更新。
+pub async fn bump_config_epoch(store: &dyn SettingsStore) -> anyhow::Result<()> {
+    let _ = store.increment_u64(CONFIG_EPOCH_KEY).await?;
+    Ok(())
+}
+
+pub use memory::MemoryStorage;
+pub use postgres::PostgresStorage;
+pub use sqlite::SqliteStorage;
+
+const ROUTE_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+
+struct CachedRouteSnapshot {
+    fetched_at: Option<std::time::Instant>,
+    targets: Vec<crate::router::TargetSchedulingSnapshot>,
+}
+
+/// 路由 1 小时统计快照的单飞短 TTL 缓存：避免高并发下每个请求全表扫描并排序最近一小时的
+/// `target_attempt_observations`，刷新失败时仍回退到最近一次确认快照并标记 `stale: true`。
+#[derive(Clone)]
+pub(crate) struct RouteSnapshotCache {
+    state: std::sync::Arc<parking_lot::RwLock<CachedRouteSnapshot>>,
+    refresh_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Default for RouteSnapshotCache {
+    fn default() -> Self {
+        Self {
+            state: std::sync::Arc::new(parking_lot::RwLock::new(CachedRouteSnapshot {
+                fetched_at: None,
+                targets: Vec::new(),
+            })),
+            refresh_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+}
+
+impl RouteSnapshotCache {
+    pub(crate) async fn get_or_refresh<F, Fut>(&self, fetch: F) -> RouteSchedulingUsage
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Vec<crate::router::TargetSchedulingSnapshot>, sqlx::Error>>,
+    {
+        self.get_or_refresh_with_ttl(ROUTE_SNAPSHOT_TTL, fetch)
+            .await
+    }
+
+    async fn get_or_refresh_with_ttl<F, Fut>(
+        &self,
+        ttl: std::time::Duration,
+        fetch: F,
+    ) -> RouteSchedulingUsage
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Vec<crate::router::TargetSchedulingSnapshot>, sqlx::Error>>,
+    {
+        let now = std::time::Instant::now();
+        {
+            let guard = self.state.read();
+            if guard
+                .fetched_at
+                .is_some_and(|at| now.saturating_duration_since(at) < ttl)
+            {
+                return RouteSchedulingUsage {
+                    targets: guard.targets.clone(),
+                    stale: false,
+                };
+            }
+        }
+        let _refresh = self.refresh_lock.lock().await;
+        let now = std::time::Instant::now();
+        {
+            let guard = self.state.read();
+            if guard
+                .fetched_at
+                .is_some_and(|at| now.saturating_duration_since(at) < ttl)
+            {
+                return RouteSchedulingUsage {
+                    targets: guard.targets.clone(),
+                    stale: false,
+                };
+            }
+        }
+        match fetch().await {
+            Ok(targets) => {
+                let mut guard = self.state.write();
+                guard.fetched_at = Some(std::time::Instant::now());
+                guard.targets = targets.clone();
+                RouteSchedulingUsage {
+                    targets,
+                    stale: false,
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to refresh confirmed route scheduling usage");
+                let targets = self.state.read().targets.clone();
+                RouteSchedulingUsage {
+                    targets,
+                    stale: true,
+                }
+            }
+        }
+    }
+}
+
+pub use traits::{
+    AdminIdentityRecord, AdminIdentityStore, AdminSessionRecord, ApiKeyAccessRecord, ApiKeySpend,
+    ApiKeyStore, AudioTranscriptDerivativeStore, AuthAccessStore, DynStorage, MoneyStore,
+    NewAdminIdentity, NewAdminSession, NewProviderCostPlan, PromptAdmission, PromptAdmissionStore,
+    ProviderCostPlan, ProviderModelStore, ProviderStore, RouteSchedulingUsage, RouteStore,
+    SettingsStore, Storage, StorageBootstrap, UsageStatsStore, WorkerStore,
+};
+
+#[cfg(test)]
+mod route_snapshot_cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn single_flight_reuses_fresh_snapshot_and_falls_back_stale_on_error() {
+        let cache = RouteSnapshotCache::default();
+        let fetches = std::sync::Arc::new(AtomicUsize::new(0));
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(4));
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let cache = cache.clone();
+            let fetches = std::sync::Arc::clone(&fetches);
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                cache
+                    .get_or_refresh_with_ttl(std::time::Duration::from_secs(60), || {
+                        let fetches = std::sync::Arc::clone(&fetches);
+                        async move {
+                            fetches.fetch_add(1, Ordering::SeqCst);
+                            tokio::task::yield_now().await;
+                            Ok(vec![
+                                crate::router::TargetSchedulingSnapshot::default(),
+                                crate::router::TargetSchedulingSnapshot::default(),
+                            ])
+                        }
+                    })
+                    .await
+            }));
+        }
+        for handle in handles {
+            let usage = handle.await.unwrap();
+            assert!(!usage.stale);
+            assert_eq!(usage.targets.len(), 2);
+        }
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            1,
+            "concurrent misses must coalesce into one single-flight refresh"
+        );
+
+        let fallback = cache
+            .get_or_refresh_with_ttl(std::time::Duration::ZERO, || async {
+                Err(sqlx::Error::PoolTimedOut)
+            })
+            .await;
+        assert!(fallback.stale);
+        assert_eq!(fallback.targets.len(), 2);
+    }
+}

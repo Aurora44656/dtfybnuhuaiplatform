@@ -1,0 +1,1334 @@
+import type { QueryClient } from '@tanstack/svelte-query'
+import type { StatsFilter, StatsWindow } from '#lib/types/stats.js'
+import type { ResourceRange, ResourceSnapshot } from '#lib/types/runtime-resources.js'
+import {
+  apiBase,
+  authenticatedFetch,
+  decodeAdmin,
+  getAuthState,
+  isLicenseAcceptanceRequiredError,
+  isResourceConflictError,
+  isTauri,
+  isWorkerQuotaExceededError,
+  LicenseAcceptanceRequiredError,
+  ResourceConflictError,
+  restoreAuthentication,
+  WorkerQuotaExceededError,
+} from '#lib/auth.js'
+import type { ConnectClientApplyPlan } from '#lib/connect-client-apply.js'
+import type { ConnectClientApplyRequest, OmpOptions } from '#lib/connect.js'
+import type { Locale } from '#lib/paraglide/runtime.js'
+import type { UpdateChannel, UpdateReleaseNotes, UpdateStatus } from '#lib/product-update.js'
+import type {
+  ApiKey,
+  ApiKeySpend,
+  SpendResetPolicy,
+  AudioUnderstandingOverride,
+  CapabilitiesResponse,
+  CreateProject,
+  EffectiveProjectConfigView,
+  FeatureOverride,
+  ImageUnderstandingOverride,
+  MediaGenerationCapabilityConfig,
+  Project,
+  ProjectModel,
+  ReversibleRedactionProjectOverride,
+  UpdateProject,
+  WebSearchOverride,
+  ConversationTitleInput,
+  ConversationTitleResult,
+  CustomCurrency,
+  GenerateProviderConfigGroupInput,
+  GenerateProviderConfigGroupResult,
+  PlatformLlmConfigView,
+  UpdatePlatformLlmConfig,
+  NewProviderCostPlan,
+  ProviderAccountHoldResumeResult,
+  ProviderCostPlan,
+  CredentialRuleCatalog,
+  CredentialMatch,
+  CustomCredentialRule,
+  CustomCredentialRuleInput,
+  CredentialDiscoveryQuery,
+  CredentialDiscoveryPage,
+  CredentialHitDetail,
+  CredentialHitReuseQuery,
+  CredentialHitReuses,
+  ProviderModelDetail,
+  PreparedProviderModel,
+  ProviderModelList,
+  ProviderModelSelectionPolicy,
+  ProviderModelSyncSummary,
+  ProviderModelSyncState,
+  UpdateProviderModelSyncState,
+  ModelChangeQuery,
+  ModelChangePage,
+  ModelChangeRecord,
+  CanonicalModelList,
+  ApiKeyStats,
+  ProjectStats,
+  CreateApiKey,
+  BindRouteInput,
+  CreateRoute,
+  CreateProvider,
+  CreateWebProvider,
+  GatewayStatus,
+  ForestPage,
+  ForestQuery,
+  RootChangesQuery,
+  RootChangesPage,
+  ClientErrorQuery,
+  ClientErrorPage,
+  ClientErrorGroup,
+  ClientErrorDetail,
+  ClientErrorSummary,
+  UpstreamErrorQuery,
+  UpstreamErrorPage,
+  UpstreamErrorDetail,
+  InteractionDetail,
+  InteractionEventsQuery,
+  InteractionEventsPage,
+  ObservationContentsPage,
+  ObservationContentsResponse,
+  DebugState,
+  PerformanceRecordingState,
+  PlatformErrorDetail,
+  PlatformErrorPage,
+  PlatformErrorQuery,
+  ClearHistoryResult,
+  DownloadTicket,
+  BundleResourceKind,
+  Route,
+  ImageCapabilityDrift,
+  ModelCapabilities,
+  ModelStats,
+  OAuthCallbackMode,
+  OAuthCandidateConfiguration,
+  OAuthSessionInitData,
+  OAuthSessionReadyData,
+  OAuthSessionStatusData,
+  Provider,
+  ProviderOAuthStatusData,
+  ProviderStats,
+  StatsOverview,
+  StatsSeries,
+  WorkerStats,
+  TargetGroupThinkingRegenerateInput,
+  TargetGroupThinkingResetInput,
+  TargetRuntimeStatus,
+  TestResult,
+  UpdateApiKey,
+  UnbindRouteInput,
+  UpdateRoute,
+  UpdateProvider,
+  UpdateWebProvider,
+  ProviderMetadata,
+  ProviderConfigurationPreview,
+  ProviderConfigurationPreviewInput,
+  ProviderConnectionCheckInput,
+  ProviderConnectionCheckResult,
+  WebAccessSettings,
+  WebProvider,
+  WebProviderKindDescriptor,
+  WebSearchConfig,
+  UpdateWebSearchConfig,
+  ExternalSearchRoute,
+  MediaUnderstandingConfigView,
+  MediaUnderstandingKind,
+  UpdateMediaUnderstandingConfig,
+  MediaGenerationConfig,
+  MediaGenerationConfigView,
+  MediaGenerationKind,
+  EligibleMediaGenerationRoute,
+  ThinkingLevel,
+  ProviderAllowanceSnapshot,
+  ProviderAllowanceGuardUpdate,
+  ProviderAllowanceTarget,
+  ProviderAllowanceResetRequest,
+  ProviderAllowanceResetResult,
+  ConfirmPluginUpdate,
+  PluginPreview,
+  PluginSummary,
+  PluginSourceSummary,
+  SourcePreview,
+  MarketplaceView,
+  MarketplaceInstallInput,
+  MarketplaceProgress,
+  ResourceBlocker,
+  ComponentInstallApiRequest,
+  ComponentJobAccepted,
+  ComponentPreflightApiRequest,
+  ComponentPreflightResult,
+  ComponentUninstallApiRequest,
+  CreateWorkerRequest,
+  CreateWorkerResponse,
+  DeleteWorkerModelQuery,
+  DrainWorkerRequest,
+  EnqueueModelDownloadRequest,
+  HubResolveApiRequest,
+  HubResolveApiResponse,
+  ImportLocalModelsApiRequest,
+  IssueEnrollmentTokenRequest,
+  IssuedEnrollmentTokenView,
+  ModelCardApiRequest,
+  ModelCardApiResponse,
+  ModelCheckUpdateResponse,
+  ModelImportLocalResponse,
+  ModelProbeLocalResponse,
+  ProbeLocalModelsApiRequest,
+  PutHubCredentialRequest,
+  RecordLicenseAcceptanceRequest,
+  RotateWorkerCredentialResponse,
+  StorageGcApiRequest,
+  StorageGcResponse,
+  UpdateWorkerModelRequest,
+  UpdateWorkerRequest,
+  WorkerComponentsView,
+  WorkerDetailView,
+  WorkerDownloadSettings,
+  WorkerEnrollmentTokenView,
+  WorkerHubCredentialSummary,
+  WorkerHubCredentialsSummary,
+  WorkerModelDeleteResult,
+  WorkerModelDiscoverQuery,
+  WorkerModelDiscoverResponse,
+  WorkerModelDownloadJobRecord,
+  WorkerModelInventoryItem,
+  WorkerModelLicenseAcceptanceRecord,
+  WorkerSummaryView,
+  WorkerTasksPage,
+  WorkerTasksQuery,
+  WorkerTelemetryHistoryView,
+  WorkerTelemetryHistoryWindow,
+} from '#lib/types.js'
+
+export {
+  isLicenseAcceptanceRequiredError,
+  isResourceConflictError,
+  isTauri,
+  isWorkerQuotaExceededError,
+  LicenseAcceptanceRequiredError,
+  ResourceConflictError,
+  WorkerQuotaExceededError,
+}
+export type { ResourceBlocker }
+
+export interface ArtifactS3Settings {
+  endpoint: string
+  region: string
+  bucket: string
+  access_key_id: string
+  secret_access_key: string
+  session_token: string | null
+  credentials_expires_at: number | null
+}
+
+export interface OutboundProxyEntry {
+  id: string
+  name: string
+  url: string
+}
+
+export interface ProxySettings {
+  proxies: OutboundProxyEntry[]
+}
+
+export interface SystemProxySummary {
+  source: 'os' | 'env'
+  detected_url: string | null
+}
+
+export interface ProxyIpProbeGroup {
+  ip: string
+  country_code: string | null
+  services: string[]
+}
+
+export interface ProxyIpProbeResult {
+  groups: ProxyIpProbeGroup[]
+  failed_services: string[]
+  total_services: number
+  probed_at: string
+}
+
+export interface ProxyIpProbeRequest {
+  proxy_mode?: string
+  url?: string
+}
+
+export const PROXY_MODE_NONE = 'none'
+export const PROXY_MODE_SYSTEM = 'system'
+
+export interface ImageCompressionSettings {
+  enabled: boolean
+  tool_results_static: boolean
+  budget_watermark: boolean
+  min_source_bytes: number
+  max_edge: number
+  jpeg_quality: number
+  trigger_total_bytes: number
+  target_total_bytes: number
+  keep_recent_turns: number
+}
+
+export const DEFAULT_IMAGE_COMPRESSION_SETTINGS: ImageCompressionSettings = {
+  enabled: true,
+  tool_results_static: true,
+  budget_watermark: true,
+  min_source_bytes: 256 * 1024,
+  max_edge: 1568,
+  jpeg_quality: 80,
+  trigger_total_bytes: 24 * 1024 * 1024,
+  target_total_bytes: 16 * 1024 * 1024,
+  keep_recent_turns: 2,
+}
+
+export interface ArtifactSettings {
+  client_base_url: string
+  external_signed_downloads: boolean
+  file_public_base_url: string | null
+  upload_prompt_injection: boolean
+  s3: ArtifactS3Settings | null
+  image_compression: ImageCompressionSettings
+}
+
+export type HttpMethod = 'DELETE' | 'GET' | 'PATCH' | 'POST' | 'PUT'
+
+function queryString(query: object): string {
+  const params = new URLSearchParams()
+  for (const [key, value] of Object.entries(query)) {
+    if (value != null && value !== '') params.set(key, String(value))
+  }
+  return params.size > 0 ? `?${params}` : ''
+}
+
+function statsPath(
+  path: string,
+  window?: StatsWindow,
+  bucket?: number,
+  filter?: StatsFilter,
+  extra?: Record<string, string | undefined>,
+): string {
+  // 后端 Query 不接受重复键，id 列表以逗号分隔；id 不含逗号。
+  const ids = {
+    provider_ids: filter && 'provider_ids' in filter ? filter.provider_ids.join(',') : undefined,
+    api_key_ids: filter && 'api_key_ids' in filter ? filter.api_key_ids.join(',') : undefined,
+    worker_ids: filter && 'worker_ids' in filter ? filter.worker_ids.join(',') : undefined,
+    project_ids: filter && 'project_ids' in filter ? filter.project_ids.join(',') : undefined,
+  }
+  return `${path}${queryString({ ...window, bucket, ...ids, ...extra })}`
+}
+
+/** Send an authenticated API request, returning decoded data or rejecting on abort or API failure. */
+export async function adminRequest<T>(
+  method: HttpMethod,
+  path: string,
+  body?: unknown,
+  retryOnUnauthorized = true,
+  signal?: AbortSignal,
+): Promise<T> {
+  const headers = new Headers()
+  if (method !== 'GET') headers.set('X-Stravia-CSRF', '1')
+  if (body !== undefined) headers.set('Content-Type', 'application/json')
+  const response = await authenticatedFetch(
+    path,
+    {
+      method,
+      headers,
+      signal,
+      body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
+    },
+    retryOnUnauthorized,
+  )
+  return decodeAdmin<T>(response)
+}
+
+const request = adminRequest
+
+// An explicitly empty scope must never degrade to a global key query.
+function apiKeyPath(projectId?: string, id?: string, suffix = '') {
+  const path = id === undefined ? '/api-keys' : '/api-keys/' + encodeURIComponent(id) + suffix
+  return projectId === undefined ? path : path + '?' + new URLSearchParams({ project_id: projectId }).toString()
+}
+
+async function uploadWasm<T>(path: string, file: File): Promise<T> {
+  const response = await authenticatedFetch(path, {
+    method: 'POST',
+    headers: {
+      'Content-Type': file.name.toLowerCase().endsWith('.wasm.zst') ? 'application/zstd' : 'application/wasm',
+      'X-Stravia-CSRF': '1',
+    },
+    body: file,
+  })
+  return decodeAdmin<T>(response)
+}
+
+async function prepareMarketplaceInstall(
+  input: MarketplaceInstallInput,
+  onProgress: (progress: MarketplaceProgress) => void,
+  signal?: AbortSignal,
+): Promise<PluginPreview> {
+  const response = await authenticatedFetch('/plugin-marketplace/preview-install', {
+    method: 'POST',
+    headers: { Accept: 'text/event-stream', 'Content-Type': 'application/json', 'X-Stravia-CSRF': '1' },
+    body: JSON.stringify(input),
+    signal,
+  })
+  if (!response.ok) return decodeAdmin<PluginPreview>(response)
+  if (!response.body || !response.headers.get('content-type')?.toLowerCase().startsWith('text/event-stream')) {
+    throw new Error('Expected marketplace preview event stream')
+  }
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let event = ''
+  let data: string[] = []
+  let preview: PluginPreview | undefined
+  const dispatch = () => {
+    if (data.length === 0) {
+      event = ''
+      return
+    }
+    const payload: unknown = JSON.parse(data.join('\n'))
+    if (event === 'progress') onProgress(payload as MarketplaceProgress)
+    else if (event === 'preview') preview = payload as PluginPreview
+    else if (event === 'error') {
+      const detail = payload as { code?: string; message?: string }
+      const error = new Error(detail.message ?? 'Marketplace preparation failed') as Error & { code?: string }
+      error.code = detail.code
+      throw error
+    }
+    event = ''
+    data = []
+  }
+  const line = (value: string) => {
+    if (!value) {
+      dispatch()
+      return
+    }
+    if (value.startsWith(':')) return
+    const colon = value.indexOf(':')
+    const field = colon < 0 ? value : value.slice(0, colon)
+    let fieldValue = colon < 0 ? '' : value.slice(colon + 1)
+    if (fieldValue.startsWith(' ')) fieldValue = fieldValue.slice(1)
+    if (field === 'event') event = fieldValue
+    else if (field === 'data') data.push(fieldValue)
+  }
+  try {
+    while (true) {
+      const chunk = await reader.read()
+      buffer += decoder.decode(chunk.value, { stream: !chunk.done })
+      let end: number
+      while ((end = buffer.indexOf('\n')) !== -1) {
+        const current = buffer.slice(0, end)
+        buffer = buffer.slice(end + 1)
+        line(current.endsWith('\r') ? current.slice(0, -1) : current)
+      }
+      if (chunk.done) break
+    }
+    if (buffer) line(buffer.endsWith('\r') ? buffer.slice(0, -1) : buffer)
+    dispatch()
+    if (!preview) throw new Error('Marketplace preview stream ended without a preview')
+    return preview
+  } finally {
+    await reader.cancel().catch(() => {})
+    reader.releaseLock()
+  }
+}
+
+export const admin = {
+  /** Resolve the next UTC boundary without saving; rejects invalid schedules and aborted requests. */
+  previewSpendReset: (policy: SpendResetPolicy, signal: AbortSignal) =>
+    request<{ next_reset_at: string }>('POST', '/spend/preview', policy, true, signal),
+  currency: {
+    /** `null` means the instance still uses USD. */
+    get: async (): Promise<CustomCurrency | null> =>
+      (await request<{ custom: CustomCurrency | null }>('GET', '/currency')).custom,
+    save: async (input: { symbol: string; usd_rate: string }): Promise<CustomCurrency | null> =>
+      (await request<{ custom: CustomCurrency | null }>('PUT', '/currency', input)).custom,
+  },
+  pluginSources: {
+    list: () => request<PluginSourceSummary[]>('GET', '/plugin-sources'),
+    preview: (input: { url: string; fingerprint?: string | null }) =>
+      request<SourcePreview>('POST', '/plugin-sources/preview', input),
+    confirm: (input: { preview_id: string }) => request<PluginSourceSummary>('POST', '/plugin-sources', input),
+    update: (id: string, input: { enabled?: boolean; include_prerelease?: boolean; auto_update?: boolean }) =>
+      request<PluginSourceSummary>('PATCH', `/plugin-sources/${encodeURIComponent(id)}`, input),
+    delete: (id: string) => request<void>('DELETE', `/plugin-sources/${encodeURIComponent(id)}`),
+    trustPreview: (id: string) =>
+      request<SourcePreview>('POST', `/plugin-sources/${encodeURIComponent(id)}/trust-preview`),
+    trustConfirm: (id: string, input: { preview_id: string }) =>
+      request<PluginSourceSummary>('POST', `/plugin-sources/${encodeURIComponent(id)}/trust-confirm`, input),
+  },
+  pluginMarketplace: {
+    get: () => request<MarketplaceView>('GET', '/plugin-marketplace'),
+    refresh: (input: { source_id?: string | null }, signal?: AbortSignal) =>
+      request<MarketplaceView>('POST', '/plugin-marketplace/refresh', input, true, signal),
+    previewInstall: (input: MarketplaceInstallInput) =>
+      request<PluginPreview>('POST', '/plugin-marketplace/preview-install', input),
+    prepareInstall: prepareMarketplaceInstall,
+  },
+  vendorPlugins: {
+    list: () => request<PluginSummary[]>('GET', '/vendor-plugins'),
+    import: (file: File) => uploadWasm<PluginPreview>('/vendor-plugins/import', file),
+    confirm: (input: ConfirmPluginUpdate) => request<PluginSummary>('POST', '/vendor-plugins/confirm', input),
+    restoreBuiltin: (vendorId: string) =>
+      request<PluginPreview>('POST', `/vendor-plugins/${encodeURIComponent(vendorId)}/restore`),
+    uninstall: (vendorId: string) => request<void>('DELETE', `/vendor-plugins/${encodeURIComponent(vendorId)}`),
+  },
+  credentialProtection: {
+    rules: () => request<CredentialRuleCatalog>('GET', '/reversible-redaction/rules'),
+    setDisabledRules: (ruleIds: string[]) =>
+      request<{ rule_ids: string[] }>('PUT', '/reversible-redaction/disabled-rules', { rule_ids: ruleIds }),
+    discoveries: (query: CredentialDiscoveryQuery = {}) =>
+      request<CredentialDiscoveryPage>('GET', `/reversible-redaction/discoveries${queryString(query)}`),
+    hit: (id: string, index: number, options: { reveal?: boolean } = {}) =>
+      request<CredentialHitDetail>(
+        'GET',
+        `/reversible-redaction/discoveries/${encodeURIComponent(id)}/hits/${encodeURIComponent(String(index))}${queryString(
+          { reveal: options.reveal ? 'true' : undefined },
+        )}`,
+      ),
+    reuses: (id: string, query: CredentialHitReuseQuery = {}) =>
+      request<CredentialHitReuses>(
+        'GET',
+        `/reversible-redaction/discoveries/${encodeURIComponent(id)}/reuses${queryString(query)}`,
+      ),
+    test: (text: string) => request<{ matches: CredentialMatch[] }>('POST', '/reversible-redaction/test', { text }),
+    customRules: {
+      list: () => request<CustomCredentialRule[]>('GET', '/reversible-redaction/custom-rules'),
+      create: (input: CustomCredentialRuleInput) =>
+        request<CustomCredentialRule>('POST', '/reversible-redaction/custom-rules', input),
+      update: (id: string, input: CustomCredentialRuleInput) =>
+        request<CustomCredentialRule>('PUT', `/reversible-redaction/custom-rules/${encodeURIComponent(id)}`, input),
+      delete: (id: string) => request<void>('DELETE', `/reversible-redaction/custom-rules/${encodeURIComponent(id)}`),
+    },
+  },
+  connectClients: {
+    /** Discover eligible routes and search availability without invoking paid tools. */
+    ompOptions: (apiKey: string) => request<OmpOptions>('POST', '/connect-clients/omp-options', { apiKey }),
+    preview: (input: ConnectClientApplyRequest) =>
+      request<ConnectClientApplyPlan>('POST', '/connect-clients/preview', input),
+    /** Issue a temporary setup link after confirmation. Reject aborted, failed or off-origin responses. */
+    createPrompt: async (projectId: string, keyId: string, input: ConnectClientApplyRequest, signal: AbortSignal) => {
+      const { url } = await request<{ url: string }>(
+        'POST',
+        '/connect-clients/prompts',
+        { projectId, keyId, input },
+        true,
+        signal,
+      )
+      const link = new URL(url)
+      if (
+        !['https:', 'http:'].includes(link.protocol) ||
+        link.origin !== new URL(input.host).origin ||
+        link.username ||
+        link.password
+      ) {
+        throw new Error('Invalid connection prompt URL')
+      }
+      return link.href
+    },
+  },
+  modelChanges: {
+    list: (query: ModelChangeQuery = {}) => request<ModelChangePage>('GET', `/model-changes${queryString(query)}`),
+    get: (id: string) => request<ModelChangeRecord>('GET', `/model-changes/${encodeURIComponent(id)}`),
+  },
+  providers: {
+    descriptors: () => request<ProviderMetadata[]>('GET', '/vendors'),
+    choices: () => request<ProviderMetadata[]>('GET', '/vendors?selectable=true'),
+    list: () => request<Provider[]>('GET', '/providers'),
+    create: (input: CreateProvider) => request<Provider>('POST', '/providers', input),
+    previewConfiguration: (input: ProviderConfigurationPreviewInput) =>
+      request<ProviderConfigurationPreview>('POST', '/providers/configuration-preview', input),
+    copy: (id: string, options: Record<string, unknown> = {}) =>
+      request<Provider>('POST', `/providers/${encodeURIComponent(id)}/copy`, options),
+    update: (id: string, input: UpdateProvider) =>
+      request<Provider>('PUT', `/providers/${encodeURIComponent(id)}`, input),
+    delete: (id: string) => request<void>('DELETE', `/providers/${encodeURIComponent(id)}`),
+    test: (id: string, input: ProviderConnectionCheckInput = {}) =>
+      request<ProviderConnectionCheckResult>('POST', `/providers/${encodeURIComponent(id)}/test`, input),
+    testDraft: (input: ProviderConnectionCheckInput) =>
+      request<ProviderConnectionCheckResult>('POST', '/providers/test-draft', input),
+    credentials: (id: string) =>
+      request<Record<string, unknown>>('GET', `/providers/${encodeURIComponent(id)}/credentials`),
+    testModels: (id: string) => request<string[]>('GET', `/providers/${encodeURIComponent(id)}/test-models`),
+    resumeAccountHold: (id: string, force = false) =>
+      request<ProviderAccountHoldResumeResult>('POST', `/providers/${encodeURIComponent(id)}/account-hold/resume`, {
+        force,
+      }),
+    /** Clear upstream-model allowance pauses only; omitted modelId clears every model on this provider. */
+    clearModelAllowanceSuspensions: (id: string, modelId?: string) =>
+      request<void>(
+        'DELETE',
+        `/providers/${encodeURIComponent(id)}/model-allowance-suspension${modelId === undefined ? '' : `?model_id=${encodeURIComponent(modelId)}`}`,
+      ),
+    capabilityDrifts: () => request<ImageCapabilityDrift[]>('GET', '/providers/image-capability-drifts'),
+    costPlans: (id: string) => request<ProviderCostPlan[]>('GET', `/providers/${encodeURIComponent(id)}/cost-plans`),
+    appendCostPlan: (id: string, input: NewProviderCostPlan) =>
+      request<ProviderCostPlan>('POST', `/providers/${encodeURIComponent(id)}/cost-plans`, input),
+    models: (id: string) => request<ProviderModelList>('GET', `/providers/${encodeURIComponent(id)}/models`),
+    syncModels: (id: string) =>
+      request<ProviderModelSyncSummary>('POST', `/providers/${encodeURIComponent(id)}/models/sync`),
+    syncState: (id: string) =>
+      request<ProviderModelSyncState>('GET', `/providers/${encodeURIComponent(id)}/models/sync-state`),
+    updateSyncState: (id: string, input: UpdateProviderModelSyncState) =>
+      request<ProviderModelSyncState>('PUT', `/providers/${encodeURIComponent(id)}/models/sync-state`, input),
+    prepareModel: (id: string, modelId: string, templateId?: string) =>
+      request<PreparedProviderModel>('POST', `/providers/${encodeURIComponent(id)}/model/prepare`, {
+        model_id: modelId,
+        template_id: templateId,
+      }),
+    model: (id: string, modelId: string) =>
+      request<ProviderModelDetail>(
+        'GET',
+        `/providers/${encodeURIComponent(id)}/model?model=${encodeURIComponent(modelId)}`,
+      ),
+    createManualModel: (id: string, modelId: string, metadataJson: string, templateId?: string) =>
+      request<ProviderModelDetail>(
+        'POST',
+        `/providers/${id}/models`,
+        `{"model_id":${JSON.stringify(modelId)},"metadata":${metadataJson},"template_id":${JSON.stringify(templateId ?? null)}}`,
+      ),
+    updateModel: (id: string, modelId: string, changes: Record<string, unknown>, revision: number) =>
+      request<ProviderModelDetail>('PUT', `/providers/${id}/model`, { model_id: modelId, revision, changes }),
+    updateModelSelection: (id: string, modelId: string, policy: ProviderModelSelectionPolicy, revision: number) =>
+      request<ProviderModelDetail>('PUT', `/providers/${id}/model/selection`, { model_id: modelId, policy, revision }),
+    restoreModelSync: (id: string, modelId: string, fields: string[], revision: number) =>
+      request<ProviderModelDetail>('POST', `/providers/${id}/model/restore-sync`, {
+        model_id: modelId,
+        revision,
+        fields,
+      }),
+    deleteManualModel: (id: string, modelId: string) =>
+      request<void>('DELETE', `/providers/${id}/model?model=${encodeURIComponent(modelId)}`),
+    capabilities: (providerId: string, model: string) =>
+      request<ModelCapabilities>(
+        'GET',
+        `/providers/${providerId}/model-capabilities?model=${encodeURIComponent(model)}`,
+      ),
+    oauthStatus: (id: string) => request<ProviderOAuthStatusData>('GET', `/providers/${id}/oauth/status`),
+    reconnectOAuth: (id: string) => request<void>('POST', `/providers/${id}/oauth/reconnect`),
+    logoutOAuth: (id: string) => request<void>('POST', `/providers/${id}/oauth/logout`),
+    bindOAuth: (providerId: string, sessionId: string) =>
+      request<void>('POST', `/providers/${providerId}/oauth/bind`, { session_id: sessionId }),
+    createOAuth: (sessionId: string, input: CreateProvider) =>
+      request<Provider>('POST', '/providers/oauth', { session_id: sessionId, input }),
+  },
+  catalog: { canonicalModels: () => request<CanonicalModelList>('GET', '/catalog/models') },
+  webAccess: {
+    kinds: { list: () => request<WebProviderKindDescriptor[]>('GET', '/web-provider-kinds') },
+    providers: {
+      list: () => request<WebProvider[]>('GET', '/web-providers'),
+      create: (input: CreateWebProvider) => request<WebProvider>('POST', '/web-providers', input),
+      update: (id: string, input: UpdateWebProvider) => request<WebProvider>('PUT', `/web-providers/${id}`, input),
+      delete: (id: string) => request<void>('DELETE', `/web-providers/${id}`),
+      test: (id: string) => request<TestResult>('POST', `/web-providers/${id}/test`),
+    },
+    settings: {
+      get: () => request<WebAccessSettings>('GET', '/web-access/settings'),
+      update: (input: WebAccessSettings) => request<WebAccessSettings>('PUT', '/web-access/settings', input),
+    },
+  },
+  webSearch: {
+    config: {
+      get: () => request<WebSearchConfig>('GET', '/web-search/config'),
+      update: (input: UpdateWebSearchConfig) => request<WebSearchConfig>('PUT', '/web-search/config', input),
+    },
+    externalRoutes: () => request<ExternalSearchRoute[]>('GET', '/web-search/external-routes'),
+  },
+  mediaUnderstanding: {
+    get: () => request<MediaUnderstandingConfigView>('GET', '/media-understanding'),
+    update: (kind: MediaUnderstandingKind, input: UpdateMediaUnderstandingConfig) =>
+      request<MediaUnderstandingConfigView>('PUT', `/media-understanding/${kind}`, input),
+  },
+  mediaGeneration: {
+    config: {
+      get: () => request<MediaGenerationConfigView>('GET', '/media-generation/config'),
+      update: (input: MediaGenerationConfig) =>
+        request<MediaGenerationConfigView>('PUT', '/media-generation/config', input),
+    },
+    eligibleRoutes: (kind: MediaGenerationKind = 'image') =>
+      request<EligibleMediaGenerationRoute[]>('GET', `/media-generation/eligible-routes?kind=${kind}`),
+  },
+  oauth: {
+    init: (
+      vendorId: string,
+      channel: string,
+      configuration: OAuthCandidateConfiguration,
+      proxyMode: string,
+      callbackMode: OAuthCallbackMode,
+      locale: Locale,
+    ) =>
+      request<OAuthSessionInitData>('POST', '/oauth/sessions/init', {
+        vendor_id: vendorId,
+        channel,
+        proxy_mode: proxyMode,
+        callback_mode: callbackMode,
+        locale,
+        ...configuration,
+      }),
+    authenticateRefreshToken: (
+      vendorId: string,
+      channel: string,
+      configuration: OAuthCandidateConfiguration,
+      proxyMode: string,
+      refreshToken: string,
+    ) =>
+      request<OAuthSessionReadyData>('POST', '/oauth/sessions/refresh-token', {
+        vendor_id: vendorId,
+        channel,
+        proxy_mode: proxyMode,
+        ...configuration,
+        refresh_token: refreshToken,
+      }),
+    status: (sessionId: string) =>
+      request<OAuthSessionStatusData>('GET', `/oauth/sessions/${encodeURIComponent(sessionId)}/status`),
+    cancel: (sessionId: string) => request<void>('POST', `/oauth/sessions/${encodeURIComponent(sessionId)}/cancel`),
+    updateProxy: (sessionId: string, proxyMode: string) =>
+      request<OAuthSessionStatusData>('PUT', `/oauth/sessions/${encodeURIComponent(sessionId)}/proxy`, {
+        proxy_mode: proxyMode,
+      }),
+    complete: (sessionId: string, type: 'callback_url' | 'manual', value: string) =>
+      request<void>('POST', `/oauth/sessions/${encodeURIComponent(sessionId)}/complete`, { input: { type, value } }),
+  },
+  models: {
+    list: () => request<Route[]>('GET', '/models'),
+    get: (routeId: string) => request<Route>('GET', `/models/${encodeURIComponent(routeId)}`),
+    create: (input: CreateRoute) => request<Route>('POST', '/models', input),
+    bind: (input: BindRouteInput) => request<Route>('POST', '/models/bind', input),
+    unbind: (input: UnbindRouteInput) => request<Route | null>('POST', '/models/unbind', input),
+    update: (routeId: string, input: UpdateRoute) =>
+      request<Route>('PUT', `/models/${encodeURIComponent(routeId)}`, input),
+    delete: (routeId: string) => request<void>('DELETE', `/models/${encodeURIComponent(routeId)}`),
+    resetThinkingMapping: (routeId: string, targetId: string, level: ThinkingLevel) =>
+      request<Route>('POST', `/models/${encodeURIComponent(routeId)}/targets/${targetId}/thinking-map/reset`, {
+        level,
+      }),
+    regenerateThinkingMap: (routeId: string, targetId: string) =>
+      request<Route>('POST', `/models/${encodeURIComponent(routeId)}/targets/${targetId}/thinking-map/regenerate`),
+    resetGroupThinkingMapping: (routeId: string, input: TargetGroupThinkingResetInput) =>
+      request<Route>('POST', `/models/${encodeURIComponent(routeId)}/target-groups/thinking-map/reset`, input),
+    regenerateGroupThinkingMap: (routeId: string, input: TargetGroupThinkingRegenerateInput) =>
+      request<Route>('POST', `/models/${encodeURIComponent(routeId)}/target-groups/thinking-map/regenerate`, input),
+    targetStatuses: (routeId: string) =>
+      request<TargetRuntimeStatus[]>('GET', `/models/${encodeURIComponent(routeId)}/target-statuses`),
+  },
+  workers: {
+    list: () => request<WorkerSummaryView[]>('GET', '/workers'),
+    create: (input: CreateWorkerRequest) => request<CreateWorkerResponse>('POST', '/workers', input),
+    get: (id: string) => request<WorkerDetailView>('GET', `/workers/${encodeURIComponent(id)}`),
+    update: (id: string, input: UpdateWorkerRequest) =>
+      request<WorkerDetailView>('PUT', `/workers/${encodeURIComponent(id)}`, input),
+    delete: (id: string) => request<void>('DELETE', `/workers/${encodeURIComponent(id)}`),
+    drain: (id: string, input?: DrainWorkerRequest) =>
+      request<WorkerDetailView>('POST', `/workers/${encodeURIComponent(id)}/drain`, input),
+    activate: (id: string) => request<WorkerDetailView>('POST', `/workers/${encodeURIComponent(id)}/activate`),
+    disable: (id: string) => request<WorkerDetailView>('POST', `/workers/${encodeURIComponent(id)}/disable`),
+    revoke: (id: string) => request<WorkerDetailView>('POST', `/workers/${encodeURIComponent(id)}/revoke`),
+    enrollmentTokens: {
+      list: (id: string) =>
+        request<WorkerEnrollmentTokenView[]>('GET', `/workers/${encodeURIComponent(id)}/enrollment-tokens`),
+      create: (id: string, input?: IssueEnrollmentTokenRequest) =>
+        request<IssuedEnrollmentTokenView>('POST', `/workers/${encodeURIComponent(id)}/enrollment-tokens`, input),
+      revoke: (id: string, tokenId: string) =>
+        request<void>('DELETE', `/workers/${encodeURIComponent(id)}/enrollment-tokens/${encodeURIComponent(tokenId)}`),
+    },
+    rotateCredentials: (id: string) =>
+      request<RotateWorkerCredentialResponse>('POST', `/workers/${encodeURIComponent(id)}/credentials/rotate`),
+    downloadSettings: {
+      get: () => request<WorkerDownloadSettings>('GET', '/workers/download-settings'),
+      update: (settings: WorkerDownloadSettings) =>
+        request<WorkerDownloadSettings>('PUT', '/workers/download-settings', settings),
+    },
+    hubCredentials: {
+      get: () => request<WorkerHubCredentialsSummary>('GET', '/workers/hub-credentials'),
+      put: (input: PutHubCredentialRequest) =>
+        request<WorkerHubCredentialSummary>('PUT', '/workers/hub-credentials', input),
+      delete: (hub: 'huggingface' | 'modelscope') =>
+        request<void>('DELETE', `/workers/hub-credentials/${encodeURIComponent(hub)}`),
+    },
+    listModels: (workerId: string) =>
+      request<WorkerModelInventoryItem[]>('GET', `/workers/${encodeURIComponent(workerId)}/models`),
+    listTasks: (workerId: string, params: WorkerTasksQuery = {}) =>
+      request<WorkerTasksPage>('GET', `/workers/${encodeURIComponent(workerId)}/tasks${queryString(params)}`),
+    telemetryHistory: (workerId: string, window: WorkerTelemetryHistoryWindow = '1h') =>
+      request<WorkerTelemetryHistoryView>(
+        'GET',
+        `/workers/${encodeURIComponent(workerId)}/telemetry/history${queryString({ window })}`,
+      ),
+    components: {
+      list: (workerId: string) =>
+        request<WorkerComponentsView>('GET', `/workers/${encodeURIComponent(workerId)}/components`),
+      preflight: (workerId: string, componentId: string, req: ComponentPreflightApiRequest = {}) =>
+        request<ComponentPreflightResult>(
+          'POST',
+          `/workers/${encodeURIComponent(workerId)}/components/${encodeURIComponent(componentId)}/preflight`,
+          req,
+        ),
+      install: (workerId: string, componentId: string, req: ComponentInstallApiRequest = {}) =>
+        request<ComponentJobAccepted>(
+          'POST',
+          `/workers/${encodeURIComponent(workerId)}/components/${encodeURIComponent(componentId)}/install`,
+          req,
+        ),
+      uninstall: (workerId: string, componentId: string, req: ComponentUninstallApiRequest = {}) =>
+        request<ComponentJobAccepted>(
+          'DELETE',
+          `/workers/${encodeURIComponent(workerId)}/components/${encodeURIComponent(componentId)}${queryString({
+            force: req.force ? 'true' : undefined,
+            drain_mode: req.drain_mode ?? undefined,
+          })}`,
+        ),
+    },
+    models: {
+      list: (workerId: string) =>
+        request<WorkerModelInventoryItem[]>('GET', `/workers/${encodeURIComponent(workerId)}/models`),
+      update: (workerId: string, engineId: string, modelId: string, req: UpdateWorkerModelRequest) =>
+        request<WorkerModelInventoryItem>(
+          'PUT',
+          `/workers/${encodeURIComponent(workerId)}/models/${encodeURIComponent(engineId)}/${encodeURIComponent(modelId)}`,
+          req,
+        ),
+      delete: (workerId: string, engineId: string, modelId: string, query: DeleteWorkerModelQuery = {}) =>
+        request<WorkerModelDeleteResult>(
+          'DELETE',
+          `/workers/${encodeURIComponent(workerId)}/models/${encodeURIComponent(engineId)}/${encodeURIComponent(modelId)}${queryString(
+            { run_gc: query.run_gc ? 'true' : undefined },
+          )}`,
+        ),
+      checkUpdate: (workerId: string, engineId: string, modelId: string) =>
+        request<ModelCheckUpdateResponse>(
+          'POST',
+          `/workers/${encodeURIComponent(workerId)}/models/${encodeURIComponent(engineId)}/${encodeURIComponent(modelId)}/check-update`,
+        ),
+      probeLocal: (workerId: string, req: ProbeLocalModelsApiRequest) =>
+        request<ModelProbeLocalResponse>('POST', `/workers/${encodeURIComponent(workerId)}/models/probe-local`, req),
+      importLocal: (workerId: string, req: ImportLocalModelsApiRequest) =>
+        request<ModelImportLocalResponse>('POST', `/workers/${encodeURIComponent(workerId)}/models/import-local`, req),
+      discover: (workerId: string, query: WorkerModelDiscoverQuery = {}) =>
+        request<WorkerModelDiscoverResponse>(
+          'GET',
+          `/workers/${encodeURIComponent(workerId)}/models/discover${queryString(query)}`,
+        ),
+      /** Resolve a hub search for the selected worker; reject on abort or API failure. */
+      hubResolve: (workerId: string, req: HubResolveApiRequest, signal: AbortSignal) =>
+        request<HubResolveApiResponse>(
+          'POST',
+          `/workers/${encodeURIComponent(workerId)}/models/hub-resolve`,
+          req,
+          true,
+          signal,
+        ),
+      card: (workerId: string, req: ModelCardApiRequest) =>
+        request<ModelCardApiResponse>('POST', `/workers/${encodeURIComponent(workerId)}/models/card`, req),
+      acceptLicense: (workerId: string, req: RecordLicenseAcceptanceRequest) =>
+        request<WorkerModelLicenseAcceptanceRecord>(
+          'POST',
+          `/workers/${encodeURIComponent(workerId)}/models/license-acceptances`,
+          req,
+        ),
+    },
+    storageGc: (workerId: string, req: StorageGcApiRequest = {}) =>
+      request<StorageGcResponse>('POST', `/workers/${encodeURIComponent(workerId)}/storage/gc`, req),
+    downloads: {
+      list: (workerId: string) =>
+        request<WorkerModelDownloadJobRecord[]>('GET', `/workers/${encodeURIComponent(workerId)}/model-downloads`),
+      enqueue: (workerId: string, req: EnqueueModelDownloadRequest) =>
+        request<WorkerModelDownloadJobRecord>('POST', `/workers/${encodeURIComponent(workerId)}/model-downloads`, req),
+      pause: (workerId: string, jobId: string) =>
+        request<WorkerModelDownloadJobRecord>(
+          'POST',
+          `/workers/${encodeURIComponent(workerId)}/model-downloads/${encodeURIComponent(jobId)}/pause`,
+        ),
+      resume: (workerId: string, jobId: string) =>
+        request<WorkerModelDownloadJobRecord>(
+          'POST',
+          `/workers/${encodeURIComponent(workerId)}/model-downloads/${encodeURIComponent(jobId)}/resume`,
+        ),
+      retry: (workerId: string, jobId: string) =>
+        request<WorkerModelDownloadJobRecord>(
+          'POST',
+          `/workers/${encodeURIComponent(workerId)}/model-downloads/${encodeURIComponent(jobId)}/retry`,
+        ),
+      cancel: (workerId: string, jobId: string) =>
+        request<WorkerModelDownloadJobRecord>(
+          'POST',
+          `/workers/${encodeURIComponent(workerId)}/model-downloads/${encodeURIComponent(jobId)}/cancel`,
+        ),
+    },
+  },
+  projects: {
+    /** Active client models for this project. Rejects unavailable projects instead of querying global settings. */
+    models: (id: string) => request<ProjectModel[]>('GET', `/projects/${encodeURIComponent(id)}/models`),
+    list: () => request<Project[]>('GET', '/projects'),
+    get: (id: string) => request<Project>('GET', `/projects/${encodeURIComponent(id)}`),
+    create: (input: CreateProject) => request<Project>('POST', '/projects', input),
+    update: (id: string, input: UpdateProject) => request<Project>('PUT', `/projects/${encodeURIComponent(id)}`, input),
+    delete: (id: string) => request<void>('DELETE', `/projects/${encodeURIComponent(id)}`),
+    resetSpend: (id: string) => request<ApiKeySpend>('POST', `/projects/${encodeURIComponent(id)}/spend/reset`),
+    effectiveConfig: (id: string) =>
+      request<EffectiveProjectConfigView>('GET', `/projects/${encodeURIComponent(id)}/effective-config`),
+    features: {
+      updateWebSearch: (id: string, input: FeatureOverride<WebSearchOverride>) =>
+        request<EffectiveProjectConfigView>('PUT', `/projects/${encodeURIComponent(id)}/features/web-search`, input),
+      updateMediaUnderstandingImage: (id: string, input: FeatureOverride<ImageUnderstandingOverride>) =>
+        request<EffectiveProjectConfigView>(
+          'PUT',
+          `/projects/${encodeURIComponent(id)}/features/media-understanding/image`,
+          input,
+        ),
+      updateMediaUnderstandingAudio: (id: string, input: FeatureOverride<AudioUnderstandingOverride>) =>
+        request<EffectiveProjectConfigView>(
+          'PUT',
+          `/projects/${encodeURIComponent(id)}/features/media-understanding/audio`,
+          input,
+        ),
+      updateMediaGenerationImage: (id: string, input: FeatureOverride<MediaGenerationCapabilityConfig>) =>
+        request<EffectiveProjectConfigView>(
+          'PUT',
+          `/projects/${encodeURIComponent(id)}/features/media-generation/image`,
+          input,
+        ),
+      updateMediaGenerationSpeech: (id: string, input: FeatureOverride<MediaGenerationCapabilityConfig>) =>
+        request<EffectiveProjectConfigView>(
+          'PUT',
+          `/projects/${encodeURIComponent(id)}/features/media-generation/speech`,
+          input,
+        ),
+      updateReversibleRedaction: (id: string, input: FeatureOverride<ReversibleRedactionProjectOverride>) =>
+        request<EffectiveProjectConfigView>(
+          'PUT',
+          `/projects/${encodeURIComponent(id)}/features/reversible-redaction`,
+          input,
+        ),
+    },
+    redaction: {
+      customRules: {
+        list: (projectId: string) =>
+          request<CustomCredentialRule[]>('GET', `/projects/${encodeURIComponent(projectId)}/redaction/custom-rules`),
+        create: (projectId: string, input: CustomCredentialRuleInput) =>
+          request<CustomCredentialRule>(
+            'POST',
+            `/projects/${encodeURIComponent(projectId)}/redaction/custom-rules`,
+            input,
+          ),
+        update: (projectId: string, ruleId: string, input: CustomCredentialRuleInput) =>
+          request<CustomCredentialRule>(
+            'PUT',
+            `/projects/${encodeURIComponent(projectId)}/redaction/custom-rules/${encodeURIComponent(ruleId)}`,
+            input,
+          ),
+        delete: (projectId: string, ruleId: string) =>
+          request<void>(
+            'DELETE',
+            `/projects/${encodeURIComponent(projectId)}/redaction/custom-rules/${encodeURIComponent(ruleId)}`,
+          ),
+      },
+      test: (projectId: string, text: string) =>
+        request<{ matches: CredentialMatch[] }>('POST', `/projects/${encodeURIComponent(projectId)}/redaction/test`, {
+          text,
+        }),
+    },
+  },
+  apiKeys: {
+    list: () => request<ApiKey[]>('GET', '/api-keys'),
+    /** Complete authorized set for the project list and project-scoped selectors. */
+    listByProject: (projectId: string) => request<ApiKey[]>('GET', apiKeyPath(projectId)),
+    /** The server rejects a missing or moved key rather than returning another project's details. */
+    get: (projectId: string, id: string) => request<ApiKey>('GET', apiKeyPath(projectId, id)),
+    /** Pass the workspace ID to enforce ownership on creation and every mutation. */
+    create: (input: CreateApiKey, projectId?: string) => request<ApiKey>('POST', apiKeyPath(projectId), input),
+    update: (id: string, input: UpdateApiKey, projectId?: string) =>
+      request<ApiKey>('PUT', apiKeyPath(projectId, id), input),
+    delete: (id: string, projectId?: string) => request<void>('DELETE', apiKeyPath(projectId, id)),
+    resetSpend: (id: string, projectId?: string) =>
+      request<ApiKeySpend>('POST', apiKeyPath(projectId, id, '/spend/reset')),
+  },
+  observations: {
+    clientErrorGroups: (query: StatsWindow & { project_id: string }) =>
+      request<{ total: number; items: ClientErrorGroup[] }>(
+        'GET',
+        `/observations/client-error-groups${queryString(query)}`,
+      ),
+    clientErrors: (query: ClientErrorQuery) =>
+      request<ClientErrorPage>('GET', `/observations/client-errors${queryString(query)}`),
+    clientError: (kind: ClientErrorSummary['kind'], id: string, project_id?: string) =>
+      request<ClientErrorDetail>(
+        'GET',
+        `/observations/client-errors/${encodeURIComponent(kind)}/${encodeURIComponent(id)}${queryString({ project_id })}`,
+      ),
+    upstreamErrors: (query: UpstreamErrorQuery) =>
+      request<UpstreamErrorPage>('GET', `/observations/upstream-errors${queryString(query)}`),
+    upstreamError: (attemptId: string, project_id?: string) =>
+      request<UpstreamErrorDetail>(
+        'GET',
+        `/observations/upstream-errors/${encodeURIComponent(attemptId)}${queryString({ project_id })}`,
+      ),
+    forest: (query: ForestQuery) => request<ForestPage>('GET', `/observations/interactions${queryString(query)}`),
+    changes: (query: RootChangesQuery) => request<RootChangesPage>('POST', '/observations/interactions/changes', query),
+    interaction: (id: string, query: ForestQuery = {}) =>
+      request<InteractionDetail>(
+        'GET',
+        `/observations/interactions/${encodeURIComponent(id)}${queryString({
+          provider: query.provider,
+          worker: query.worker,
+          model: query.model,
+          api_key: query.api_key,
+          project_id: query.project_id,
+          status: query.status,
+          min_runs: query.min_runs,
+        })}`,
+      ),
+    interactionEvents: (id: string, query: InteractionEventsQuery, project_id?: string) =>
+      request<InteractionEventsPage>(
+        'GET',
+        `/observations/interactions/${encodeURIComponent(id)}/events${queryString({ ...query, project_id }) || '?'}`,
+      ),
+    /**
+     * 批量读取 Observation 引用的正文；调用方保证 ids 不超过 256 个。
+     * 显式带 `If-None-Match` 并绕过浏览器 HTTP 缓存：验证与 304 复用由 `ObservationContents` 自己负责，
+     * 行为不依赖浏览器的缓存启发式。
+     */
+    contents: async (ids: number[], etag: string | null, project_id?: string): Promise<ObservationContentsResponse> => {
+      const headers = new Headers()
+      if (etag !== null) headers.set('If-None-Match', etag)
+      const response = await authenticatedFetch(
+        `/observations/contents${queryString({ ids: ids.join(','), project_id })}`,
+        { method: 'GET', headers, cache: 'no-store' },
+      )
+      if (response.status === 304) return { status: 'not-modified' }
+      const page = await decodeAdmin<ObservationContentsPage>(response)
+      return { status: 'modified', etag: response.headers.get('ETag'), contents: page.contents }
+    },
+    debug: () => request<DebugState>('GET', '/observations/debug'),
+    clearDebug: () => request<DebugState>('DELETE', '/observations/debug'),
+    platformErrors: (query?: PlatformErrorQuery) =>
+      request<PlatformErrorPage>(
+        'GET',
+        `/observations/platform-errors${queryString({
+          domain: query?.domain,
+          subject_id: query?.subject_id,
+          start_at: query?.start_at,
+          end_at: query?.end_at,
+          cursor: query?.cursor,
+          limit: query?.limit,
+        })}`,
+      ),
+    platformError: (opId: string) =>
+      request<PlatformErrorDetail>('GET', `/observations/platform-errors/${encodeURIComponent(opId)}`),
+    clearHistory: () => request<ClearHistoryResult>('DELETE', '/observations/history'),
+    issueBundleTicket: (kind: BundleResourceKind, id: string, throughSequence?: number, project_id?: string) => {
+      const segment =
+        kind === 'rejected_request' ? 'rejections' : kind === 'platform_op' ? 'platform-errors' : 'interactions'
+      return request<DownloadTicket>(
+        'POST',
+        `/observations/${segment}/${encodeURIComponent(id)}/debug-bundle-tickets${queryString({ project_id })}`,
+        throughSequence == null ? {} : { through_sequence: throughSequence },
+      )
+    },
+  },
+  performance: {
+    recordingState: () => request<PerformanceRecordingState>('GET', '/performance/recording'),
+    setRecording: (enabled: boolean, durationSecs?: number) =>
+      request<PerformanceRecordingState>('PUT', '/performance/recording', {
+        enabled,
+        ...(durationSecs != null ? { duration_secs: durationSecs } : {}),
+      }),
+    export: async (): Promise<Blob> => {
+      const response = await authenticatedFetch('/performance/export')
+      if (!response.ok) await decodeAdmin(response)
+      return response.blob()
+    },
+  },
+  stats: {
+    runtimeResources: (range: ResourceRange) =>
+      request<ResourceSnapshot | null>('GET', `/stats/runtime-resources${queryString({ range })}`),
+    overview: (window?: StatsWindow, filter?: StatsFilter) =>
+      request<StatsOverview>('GET', statsPath('/stats/overview', window, undefined, filter)),
+    series: (window?: StatsWindow, bucket?: number, filter?: StatsFilter) =>
+      request<StatsSeries[]>('GET', statsPath('/stats/series', window, bucket, filter)),
+    models: (window?: StatsWindow, filter?: StatsFilter, groupBy?: 'route' | 'upstream') =>
+      request<ModelStats[]>(
+        'GET',
+        statsPath('/stats/models', window, undefined, filter, groupBy ? { group_by: groupBy } : undefined),
+      ),
+    providers: (window?: StatsWindow) => request<ProviderStats[]>('GET', statsPath('/stats/providers', window)),
+    workers: (window?: StatsWindow) => request<WorkerStats[]>('GET', statsPath('/stats/workers', window)),
+    /** Key breakdown for the original project snapshot, or all projects when omitted. */
+    apiKeys: (window?: StatsWindow, projectId?: string) =>
+      request<ApiKeyStats[]>(
+        'GET',
+        statsPath('/stats/api-keys', window, undefined, undefined, { project_id: projectId }),
+      ),
+    projects: (window?: StatsWindow) => request<ProjectStats[]>('GET', statsPath('/stats/projects', window)),
+  },
+  allowances: {
+    list: () => request<ProviderAllowanceTarget[]>('GET', '/provider-allowances'),
+    get: (providerId: string) =>
+      request<ProviderAllowanceSnapshot | null>('GET', `/provider-allowances/${encodeURIComponent(providerId)}`),
+    refresh: (providerId: string) =>
+      request<ProviderAllowanceSnapshot>('POST', `/provider-allowances/${encodeURIComponent(providerId)}/refresh`),
+    reset: (providerId: string, input: ProviderAllowanceResetRequest) =>
+      request<ProviderAllowanceResetResult>(
+        'POST',
+        `/provider-allowances/${encodeURIComponent(providerId)}/reset`,
+        input,
+        false,
+      ),
+    replaceGuards: (providerId: string, keys: string[]) =>
+      request<ProviderAllowanceGuardUpdate>('PUT', `/provider-allowances/${encodeURIComponent(providerId)}/guards`, {
+        keys,
+      }),
+  },
+  settings: {
+    proxy: async (): Promise<ProxySettings> => {
+      const value = await request<string | null>('GET', '/settings/outbound_proxy')
+      if (value === null) return { proxies: [] }
+      const parsed = JSON.parse(value) as Partial<ProxySettings>
+      return { proxies: Array.isArray(parsed.proxies) ? parsed.proxies : [] }
+    },
+    saveProxy: (settings: ProxySettings) =>
+      request<void>('PUT', '/settings/outbound_proxy', { value: JSON.stringify(settings) }),
+    systemProxy: () => request<SystemProxySummary>('GET', '/settings/outbound-proxy/system'),
+    probeProxy: (input: ProxyIpProbeRequest) =>
+      request<ProxyIpProbeResult>('POST', '/settings/outbound-proxy/probe', input),
+    artifacts: async (): Promise<ArtifactSettings> => {
+      const value = await request<string | null>('GET', '/settings/artifact_settings')
+      if (value === null) {
+        return {
+          client_base_url: '',
+          external_signed_downloads: false,
+          file_public_base_url: null,
+          upload_prompt_injection: false,
+          s3: null,
+          image_compression: { ...DEFAULT_IMAGE_COMPRESSION_SETTINGS },
+        }
+      }
+      const parsed = JSON.parse(value) as Partial<ArtifactSettings>
+      return {
+        client_base_url: parsed.client_base_url ?? '',
+        external_signed_downloads: parsed.external_signed_downloads ?? false,
+        file_public_base_url: parsed.file_public_base_url ?? null,
+        upload_prompt_injection: parsed.upload_prompt_injection ?? false,
+        s3: parsed.s3 ?? null,
+        image_compression: { ...DEFAULT_IMAGE_COMPRESSION_SETTINGS, ...parsed.image_compression },
+      }
+    },
+    saveArtifacts: (settings: ArtifactSettings) =>
+      request<void>('PUT', '/settings/artifact_settings', { value: JSON.stringify(settings) }),
+    get: (key: string) => request<string | null>('GET', `/settings/${key}`),
+    set: (key: string, value: string) => request<void>('PUT', `/settings/${key}`, { value }),
+    status: () => request<GatewayStatus>('GET', '/status'),
+  },
+  updates: {
+    get: () => request<UpdateStatus>('GET', '/updates'),
+    notes: (version?: string) =>
+      request<UpdateReleaseNotes>(
+        'GET',
+        version ? `/updates/notes?version=${encodeURIComponent(version)}` : '/updates/notes',
+      ),
+    check: (mode: 'automatic' | 'manual') => request<UpdateStatus>('POST', '/updates/check', { mode }),
+    setChannel: (channel: UpdateChannel) => request<UpdateStatus>('PUT', '/updates/channel', { channel }),
+    skip: (version: string | null) => request<UpdateStatus>('PUT', '/updates/skipped-version', { version }),
+  },
+  platformLlm: {
+    get: () => request<PlatformLlmConfigView>('GET', '/platform-llm'),
+    update: (data: UpdatePlatformLlmConfig) => request<PlatformLlmConfigView>('PUT', '/platform-llm', data),
+    generateConversationTitle: (data: ConversationTitleInput) =>
+      request<ConversationTitleResult>('POST', '/platform-llm/conversation-title', data),
+    generateProviderConfigGroup: (data: GenerateProviderConfigGroupInput) =>
+      request<GenerateProviderConfigGroupResult>('POST', '/platform-llm/provider-config-group', data),
+  },
+  capabilities: { get: () => request<CapabilitiesResponse>('GET', '/capabilities') },
+}
+
+// 仅缓存已登录账号的显示信息，不把会话或权限判断放入查询缓存。
+export const adminIdentityQuery = {
+  queryKey: ['admin-identity'] as const,
+  queryFn: async () => {
+    const state = await restoreAuthentication(await getAuthState())
+    return state.mode === 'server' && state.authenticated ? { username: state.username } : null
+  },
+}
+
+export const capabilitiesQueryKey = ['capabilities'] as const
+
+export function capabilitiesQueryOptions() {
+  return { queryKey: capabilitiesQueryKey, queryFn: admin.capabilities.get, staleTime: 60_000, retry: false }
+}
+
+export function productUpdateNotesQueryOptions(
+  channel: UpdateChannel,
+  targetVersion: string | undefined,
+  enabled: boolean,
+) {
+  const normalizedVersion = targetVersion?.trim() || undefined
+  return {
+    queryKey: ['product-update-notes', channel, normalizedVersion] as const,
+    queryFn: () => admin.updates.notes(normalizedVersion),
+    enabled,
+    staleTime: 5 * 60_000,
+    retry: false,
+  }
+}
+
+export const platformLlmQueryKey = ['platform-llm-config'] as const
+
+export function platformLlmQueryOptions() {
+  return { queryKey: platformLlmQueryKey, queryFn: admin.platformLlm.get, staleTime: 60_000 }
+}
+
+/** Refresh route-derived catalogs and global/project capability validation after a route or destination mutation. */
+export function invalidateRouteCatalogs(client: QueryClient) {
+  return Promise.all([
+    client.invalidateQueries({ queryKey: ['models'] }),
+    client.invalidateQueries({ queryKey: ['media-generation-eligible-routes'] }),
+    client.invalidateQueries({ queryKey: ['media-generation-config'] }),
+    client.invalidateQueries({ queryKey: ['project-effective-config'] }),
+    client.invalidateQueries({ queryKey: ['web-search-external-routes'] }),
+    client.invalidateQueries({ queryKey: platformLlmQueryKey }),
+  ])
+}
+
+export const currencyQueryKey = ['currency'] as const
+
+export function currencyQueryOptions() {
+  return { queryKey: currencyQueryKey, queryFn: admin.currency.get, staleTime: 60_000 }
+}
+
+export async function proxyBase(): Promise<string> {
+  if (!isTauri) return window.location.origin
+  return (await apiBase()).slice(0, -'/api/v1'.length)
+}
+
+export async function catalogLogoUrl(providerId: string): Promise<string> {
+  return `${await apiBase()}/catalog/providers/${encodeURIComponent(providerId)}/logo`
+}
+
+export type TokenizerSelection = 'auto_best' | 'deepseek_v41' | 'o200k_base' | 'cl100k_base' | 'disabled'
+
+export interface ModelAuditRule {
+  pattern: string
+  tokenizer: TokenizerSelection
+  exact_mode: boolean
+  prompt_tol_min_tokens: number | null
+  prompt_tol_percent: number | null
+  completion_tol_min_tokens: number | null
+  completion_tol_percent: number | null
+  cache_block_size: number | null
+  cache_min_threshold: number | null
+  cache_margin_min_tokens: number | null
+  cache_margin_percent: number | null
+  deduct_hidden_reasoning: boolean | null
+}
+
+export interface TokenizerCandidateSummary {
+  tokenizer: string
+  local_prompt_tokens: number
+  local_completion_tokens: number
+  total_abs_diff: number
+}
+
+export interface TokenAuditRecord {
+  timestamp: string
+  model_turn_id: string
+  provider_id: string
+  provider_name: string
+  logical_model: string
+  actual_model: string
+  tokenizer_profile: string
+  tokenizer_auto_selected: boolean
+  tokenizer_exact: boolean
+  local_prompt_tokens: number
+  local_completion_tokens: number
+  local_visible_tokens: number
+  local_reasoning_tokens: number
+  local_tool_call_tokens: number
+  local_cache_lcp_tokens: number
+  upstream_prompt_tokens: number
+  upstream_completion_tokens: number
+  upstream_reasoning_tokens: number | null
+  upstream_cache_read_tokens: number | null
+  prompt_diff: number
+  completion_diff: number
+  cache_vs_lcp_diff: number | null
+  status: 'verified_ok' | 'tamper_suspected' | 'cache_anomaly' | 'usage_missing'
+  anomalies: string[]
+  candidate_comparisons: TokenizerCandidateSummary[]
+}
+
+export interface TokenAuditQuery {
+  start_at?: number
+  end_at?: number
+  model?: string
+  provider?: string
+  status?: string
+  tokenizer?: string
+  only_anomalies?: boolean
+  min_abs_diff?: number
+  page?: number
+  page_size?: number
+}
+
+export interface TokenAuditPageSummary {
+  total_count: number
+  verified_ok_count: number
+  tamper_suspected_count: number
+  cache_anomaly_count: number
+  usage_missing_count: number
+  suspected_swallowed_cache_tokens: number
+}
+
+export interface TokenAuditPage {
+  items: TokenAuditRecord[]
+  total: number
+  page: number
+  page_size: number
+  summary: TokenAuditPageSummary
+  available_models: string[]
+  available_providers: string[]
+  available_tokenizers: string[]
+}
+
+export type TokenAuditStorageMode = 'memory_only' | 'flush_on_exit' | 'persistent'
+
+export interface TokenAuditConfig {
+  storage_mode: TokenAuditStorageMode
+  unlimited_memory: boolean
+  max_memory_mb: number
+  enable_ttl: boolean
+  ttl_minutes: number
+  unlimited_records: boolean
+  max_records: number
+  auto_audit_unknown_models: boolean
+  default_tokenizer: TokenizerSelection
+  prompt_tol_min_tokens: number
+  prompt_tol_percent: number
+  completion_tol_min_tokens: number
+  completion_tol_percent: number
+  cache_block_size: number
+  cache_min_threshold: number
+  cache_margin_min_tokens: number
+  cache_margin_percent: number
+  deduct_hidden_reasoning_for_openai: boolean
+  model_rules: ModelAuditRule[]
+}
+
+export interface TokenAuditStats {
+  storage_mode: TokenAuditStorageMode
+  record_count: number
+  block_count: number
+  estimated_memory_bytes: number
+  last_flushed_at: string | null
+  snapshot_exists: boolean
+}
+
+export const tokenAuditApi = {
+  list: (query: TokenAuditQuery = {}) => request<TokenAuditPage>('GET', `/token-audit${queryString(query)}`),
+  getConfig: () => request<TokenAuditConfig>('GET', '/token-audit/config'),
+  setConfig: (config: TokenAuditConfig) => request<TokenAuditConfig>('PUT', '/token-audit/config', config),
+  stats: () => request<TokenAuditStats>('GET', '/token-audit/stats'),
+  flush: () => request<TokenAuditStats>('POST', '/token-audit/flush'),
+  clear: () => request<TokenAuditStats>('POST', '/token-audit/clear'),
+}

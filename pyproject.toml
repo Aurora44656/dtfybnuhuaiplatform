@@ -1,0 +1,34 @@
+[project]
+name = "stravia-e2e"
+version = "0.0.0"
+requires-python = ">=3.11"
+dependencies = []
+
+[dependency-groups]
+test = [
+  "psycopg[binary]>=3.3.9",
+  "pytest==9.2.0",
+  "pytest-xdist>=3.8.0",
+  "pywinpty>=3.1.2 ; sys_platform == 'win32'",
+  "tiktoken==0.14.0",
+  "zstandard==0.25.0",
+]
+
+[tool.uv]
+package = false
+
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple"
+default = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests/e2e"]
+python_files = ["test_*.py"]
+addopts = "-ra"
+markers = [
+  "e2e: end-to-end tests",
+  "proxy: proxy protocol matrix tests",
+  "admin: Admin API tests",
+  "storage: storage backend tests",
+]

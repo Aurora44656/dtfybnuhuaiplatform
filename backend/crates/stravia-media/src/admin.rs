@@ -1,0 +1,625 @@
+use serde::{Deserialize, Serialize};
+
+use stravia_runtime_contract::agent::AgentDefinitionConfig;
+
+use stravia_runtime_contract::thinking::ThinkingLevel;
+
+use crate::types::MediaKind;
+use async_trait::async_trait;
+use std::sync::Arc;
+
+/// Audio understanding execution mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioUnderstandingMode {
+    #[default]
+    NativeInference,
+    SttBridge,
+}
+
+/// Persisted audio-specific settings stored alongside the `audio-understanding`
+/// Agent Definition config.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioUnderstandingConfig {
+    #[serde(default)]
+    pub mode: AudioUnderstandingMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stt_route_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_audio_duration_sec: Option<u32>,
+}
+
+impl From<AudioUnderstandingConfig> for crate::host::SttBridgeAudioConfig {
+    fn from(value: AudioUnderstandingConfig) -> Self {
+        Self {
+            mode: value.mode,
+            stt_route_id: value.stt_route_id,
+            default_language: value.default_language,
+            default_prompt: value.default_prompt,
+            max_audio_duration_sec: value.max_audio_duration_sec,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaUnderstandingConfigUpdate {
+    pub enabled: bool,
+    pub model_id: Option<String>,
+    pub thinking_level: Option<ThinkingLevel>,
+    #[serde(default)]
+    pub mode: Option<AudioUnderstandingMode>,
+    #[serde(default)]
+    pub stt_route_id: Option<String>,
+    #[serde(default)]
+    pub default_language: Option<String>,
+    #[serde(default)]
+    pub default_prompt: Option<String>,
+    #[serde(default)]
+    pub max_audio_duration_sec: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaUnderstandingState {
+    Disabled,
+    Unavailable,
+    Available,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EligibleMediaModel {
+    pub id: String,
+    pub model_id: String,
+    pub display_name: String,
+    pub supported_thinking_levels: Vec<ThinkingLevel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EligibleSttRoute {
+    pub id: String,
+    pub model_id: String,
+    pub display_name: String,
+}
+
+/// 单个模态（图片/音频）的配置与有效状态。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MediaUnderstandingKindView {
+    pub enabled: bool,
+    pub model_id: Option<String>,
+    pub thinking_level: Option<ThinkingLevel>,
+    pub state: MediaUnderstandingState,
+    pub eligible_models: Vec<EligibleMediaModel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<AudioUnderstandingMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stt_route_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_prompt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_audio_duration_sec: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eligible_stt_routes: Option<Vec<EligibleSttRoute>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eligible_text_models: Option<Vec<EligibleMediaModel>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MediaUnderstandingConfigView {
+    pub image: MediaUnderstandingKindView,
+    pub audio: MediaUnderstandingKindView,
+}
+
+#[derive(Debug, Clone, thiserror::Error, Serialize)]
+#[error("{message}")]
+pub struct MediaUnderstandingConfigError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl MediaUnderstandingConfigError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl MediaAdmin {
+    pub fn new(host: Arc<dyn MediaAdminHost>) -> Self {
+        Self { host }
+    }
+    pub async fn get_media_understanding_config(
+        &self,
+    ) -> Result<MediaUnderstandingConfigView, MediaUnderstandingConfigError> {
+        let models = self.host.models().await.map_err(|_| config_unavailable())?;
+        Ok(MediaUnderstandingConfigView {
+            image: self.kind_view(MediaKind::Image, &models).await?,
+            audio: self.kind_view(MediaKind::Audio, &models).await?,
+        })
+    }
+
+    pub async fn kind_view_for(
+        &self,
+        kind: MediaKind,
+        record: AgentDefinitionConfig,
+        audio_cfg: Option<AudioUnderstandingConfig>,
+    ) -> Result<MediaUnderstandingKindView, MediaUnderstandingConfigError> {
+        let models = self.host.models().await.map_err(|_| config_unavailable())?;
+        Ok(self.build_kind_view(kind, record, audio_cfg, &models))
+    }
+
+    async fn kind_view(
+        &self,
+        kind: MediaKind,
+        models: &[MediaAdminModel],
+    ) -> Result<MediaUnderstandingKindView, MediaUnderstandingConfigError> {
+        let record = self
+            .host
+            .config(kind)
+            .await
+            .map_err(|_| config_unavailable())?;
+        let audio_cfg = if kind == MediaKind::Audio {
+            Some(
+                self.host
+                    .audio_config()
+                    .await
+                    .map_err(|_| config_unavailable())?,
+            )
+        } else {
+            None
+        };
+        Ok(self.build_kind_view(kind, record, audio_cfg, models))
+    }
+
+    fn build_kind_view(
+        &self,
+        kind: MediaKind,
+        record: AgentDefinitionConfig,
+        audio_cfg: Option<AudioUnderstandingConfig>,
+        models: &[MediaAdminModel],
+    ) -> MediaUnderstandingKindView {
+        let eligible_models = eligible_models(kind, models);
+        if kind == MediaKind::Audio {
+            let audio_cfg = audio_cfg.unwrap_or_default();
+            let eligible_stt = eligible_stt_routes(models);
+            let eligible_text = eligible_text_models(models);
+            let state = if !record.enabled {
+                MediaUnderstandingState::Disabled
+            } else if !self.host.storage_available() {
+                MediaUnderstandingState::Unavailable
+            } else {
+                match audio_cfg.mode {
+                    AudioUnderstandingMode::NativeInference => {
+                        if record.model_id.as_ref().is_some_and(|id| {
+                            eligible_models.iter().any(|model| {
+                                &model.id == id
+                                    && record.thinking_level.is_some_and(|level| {
+                                        model.supported_thinking_levels.contains(&level)
+                                    })
+                            })
+                        }) {
+                            MediaUnderstandingState::Available
+                        } else {
+                            MediaUnderstandingState::Unavailable
+                        }
+                    }
+                    AudioUnderstandingMode::SttBridge => {
+                        let stt_ok = audio_cfg
+                            .stt_route_id
+                            .as_ref()
+                            .is_some_and(|id| eligible_stt.iter().any(|r| &r.id == id));
+                        let inference_ok = record.model_id.as_ref().is_some_and(|id| {
+                            eligible_text.iter().any(|model| {
+                                &model.id == id
+                                    && record.thinking_level.is_some_and(|level| {
+                                        model.supported_thinking_levels.contains(&level)
+                                    })
+                            })
+                        });
+                        if stt_ok && inference_ok {
+                            MediaUnderstandingState::Available
+                        } else {
+                            MediaUnderstandingState::Unavailable
+                        }
+                    }
+                }
+            };
+            return MediaUnderstandingKindView {
+                enabled: record.enabled,
+                model_id: record.model_id,
+                thinking_level: record.thinking_level,
+                state,
+                eligible_models,
+                mode: Some(audio_cfg.mode),
+                stt_route_id: audio_cfg.stt_route_id,
+                default_language: audio_cfg.default_language,
+                default_prompt: audio_cfg.default_prompt,
+                max_audio_duration_sec: audio_cfg.max_audio_duration_sec,
+                eligible_stt_routes: Some(eligible_stt),
+                eligible_text_models: Some(eligible_text),
+            };
+        }
+        let state = if !record.enabled {
+            MediaUnderstandingState::Disabled
+        } else if !self.host.storage_available() {
+            MediaUnderstandingState::Unavailable
+        } else if record.model_id.as_ref().is_some_and(|id| {
+            eligible_models.iter().any(|model| {
+                &model.id == id
+                    && record
+                        .thinking_level
+                        .is_some_and(|level| model.supported_thinking_levels.contains(&level))
+            })
+        }) {
+            MediaUnderstandingState::Available
+        } else {
+            MediaUnderstandingState::Unavailable
+        };
+        MediaUnderstandingKindView {
+            enabled: record.enabled,
+            model_id: record.model_id,
+            thinking_level: record.thinking_level,
+            state,
+            eligible_models,
+            mode: None,
+            stt_route_id: None,
+            default_language: None,
+            default_prompt: None,
+            max_audio_duration_sec: None,
+            eligible_stt_routes: None,
+            eligible_text_models: None,
+        }
+    }
+
+    pub async fn validate_media_understanding_update(
+        &self,
+        kind: MediaKind,
+        update: &MediaUnderstandingConfigUpdate,
+        fallback_audio_mode: Option<AudioUnderstandingMode>,
+    ) -> Result<Option<AudioUnderstandingConfig>, MediaUnderstandingConfigError> {
+        if kind == MediaKind::Image && update.mode == Some(AudioUnderstandingMode::SttBridge) {
+            return Err(MediaUnderstandingConfigError::new(
+                "MEDIA_UNDERSTANDING_MODE_UNSUPPORTED",
+                "STT bridge mode is only supported for audio understanding",
+            ));
+        }
+        if update.enabled && !self.host.storage_available() {
+            return Err(MediaUnderstandingConfigError::new(
+                "MEDIA_UNDERSTANDING_CONFIG_UNAVAILABLE",
+                "Media Understanding runtime storage is unavailable",
+            ));
+        }
+
+        let effective_audio_cfg = if kind == MediaKind::Audio {
+            let mode = match update.mode {
+                Some(mode) => mode,
+                None => match fallback_audio_mode {
+                    Some(mode) => mode,
+                    None => {
+                        self.host
+                            .audio_config()
+                            .await
+                            .map_err(|_| config_unavailable())?
+                            .mode
+                    }
+                },
+            };
+            let normalize_opt =
+                |opt: Option<String>| opt.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+            Some(AudioUnderstandingConfig {
+                mode,
+                stt_route_id: normalize_opt(update.stt_route_id.clone()),
+                default_language: normalize_opt(update.default_language.clone()),
+                default_prompt: normalize_opt(update.default_prompt.clone()),
+                max_audio_duration_sec: update.max_audio_duration_sec.filter(|&s| s > 0),
+            })
+        } else {
+            None
+        };
+
+        if update.enabled {
+            let models = self.host.models().await.map_err(|_| config_unavailable())?;
+            let is_stt_bridge = effective_audio_cfg
+                .as_ref()
+                .is_some_and(|cfg| cfg.mode == AudioUnderstandingMode::SttBridge);
+
+            if is_stt_bridge {
+                let stt_route_id = effective_audio_cfg
+                    .as_ref()
+                    .and_then(|cfg| cfg.stt_route_id.as_deref())
+                    .ok_or_else(|| {
+                        MediaUnderstandingConfigError::new(
+                            "MEDIA_UNDERSTANDING_STT_ROUTE_REQUIRED",
+                            "Audio Understanding in STT bridge mode requires an audio_transcription Route",
+                        )
+                    })?;
+                let eligible_stt = eligible_stt_routes(&models);
+                if !eligible_stt.iter().any(|route| route.id == stt_route_id) {
+                    return Err(MediaUnderstandingConfigError::new(
+                        "MEDIA_UNDERSTANDING_STT_ROUTE_UNAVAILABLE",
+                        "The selected STT Route is unavailable or does not have purpose audio_transcription",
+                    ));
+                }
+            }
+
+            let model_id = update.model_id.as_deref().ok_or_else(|| {
+                MediaUnderstandingConfigError::new(
+                    "MEDIA_UNDERSTANDING_MODEL_REQUIRED",
+                    "Media Understanding requires a logical Model",
+                )
+            })?;
+            let candidates = if is_stt_bridge {
+                eligible_text_models(&models)
+            } else {
+                eligible_models(kind, &models)
+            };
+            let model = candidates
+                .iter()
+                .find(|model| model.id == model_id)
+                .ok_or_else(|| {
+                    MediaUnderstandingConfigError::new(
+                        "MEDIA_UNDERSTANDING_MODEL_UNAVAILABLE",
+                        "The selected Model is unavailable for Media Understanding",
+                    )
+                })?;
+            let thinking_level = update.thinking_level.ok_or_else(|| {
+                MediaUnderstandingConfigError::new(
+                    "MEDIA_UNDERSTANDING_THINKING_LEVEL_REQUIRED",
+                    "Media Understanding requires a Thinking Level",
+                )
+            })?;
+            if !model.supported_thinking_levels.contains(&thinking_level) {
+                return Err(MediaUnderstandingConfigError::new(
+                    "MEDIA_UNDERSTANDING_THINKING_LEVEL_UNAVAILABLE",
+                    "The selected Thinking Level is unavailable on the selected Model",
+                ));
+            }
+        }
+        Ok(effective_audio_cfg)
+    }
+
+    pub async fn update_media_understanding_config(
+        &self,
+        kind: MediaKind,
+        update: MediaUnderstandingConfigUpdate,
+    ) -> Result<MediaUnderstandingConfigView, MediaUnderstandingConfigError> {
+        let effective_audio_cfg = self
+            .validate_media_understanding_update(kind, &update, None)
+            .await?;
+        self.host
+            .patch_config(
+                kind,
+                AgentDefinitionConfig {
+                    enabled: update.enabled,
+                    model_id: update.model_id,
+                    thinking_level: update.thinking_level,
+                },
+            )
+            .await
+            .map_err(|_| {
+                MediaUnderstandingConfigError::new(
+                    "MEDIA_UNDERSTANDING_CONFIG_UNAVAILABLE",
+                    "Media Understanding configuration could not be saved",
+                )
+            })?;
+        if let Some(audio_cfg) = effective_audio_cfg {
+            self.host.patch_audio_config(audio_cfg).await.map_err(|_| {
+                MediaUnderstandingConfigError::new(
+                    "MEDIA_UNDERSTANDING_CONFIG_UNAVAILABLE",
+                    "Audio Understanding configuration could not be saved",
+                )
+            })?;
+        }
+        self.get_media_understanding_config().await
+    }
+}
+
+/// 候选模型按模态过滤：必须启用、文本输出，且每个 Target 都接受该模态输入。
+fn eligible_models(kind: MediaKind, models: &[MediaAdminModel]) -> Vec<EligibleMediaModel> {
+    let mut eligible = models
+        .iter()
+        .filter(|model| crate::platform::model_is_eligible(&model.route, kind))
+        .map(|model| model.view.clone())
+        .collect::<Vec<_>>();
+    eligible.sort_by(|left, right| {
+        left.display_name
+            .cmp(&right.display_name)
+            .then(left.model_id.cmp(&right.model_id))
+    });
+    eligible
+}
+
+/// `stt_bridge` 模式下的文本推理候选路由：已启用、用途为 `inference`、至少有一个有效 Target。
+fn eligible_text_models(models: &[MediaAdminModel]) -> Vec<EligibleMediaModel> {
+    let mut eligible = models
+        .iter()
+        .filter(|model| crate::platform::model_is_text_inference_eligible(&model.route))
+        .map(|model| model.view.clone())
+        .collect::<Vec<_>>();
+    eligible.sort_by(|left, right| {
+        left.display_name
+            .cmp(&right.display_name)
+            .then(left.model_id.cmp(&right.model_id))
+    });
+    eligible
+}
+
+/// `stt_bridge` 模式下的语音转写候选路由：已启用、用途为 `audio_transcription`、至少有一个有效 Target。
+fn eligible_stt_routes(models: &[MediaAdminModel]) -> Vec<EligibleSttRoute> {
+    let mut eligible = models
+        .iter()
+        .filter(|model| crate::platform::model_is_stt_eligible(&model.route))
+        .map(|model| EligibleSttRoute {
+            id: model.view.id.clone(),
+            model_id: model.view.model_id.clone(),
+            display_name: model.view.display_name.clone(),
+        })
+        .collect::<Vec<_>>();
+    eligible.sort_by(|left, right| {
+        left.display_name
+            .cmp(&right.display_name)
+            .then(left.model_id.cmp(&right.model_id))
+    });
+    eligible
+}
+
+fn config_unavailable() -> MediaUnderstandingConfigError {
+    MediaUnderstandingConfigError::new(
+        "MEDIA_UNDERSTANDING_CONFIG_UNAVAILABLE",
+        "Media Understanding configuration is unavailable",
+    )
+}
+
+pub struct MediaAdminModel {
+    pub route: crate::host::MediaRoute,
+    pub view: EligibleMediaModel,
+}
+#[async_trait]
+pub trait MediaAdminHost: Send + Sync {
+    fn storage_available(&self) -> bool;
+    async fn config(&self, kind: MediaKind) -> Result<AgentDefinitionConfig, ()>;
+    async fn patch_config(&self, kind: MediaKind, config: AgentDefinitionConfig) -> Result<(), ()>;
+    async fn audio_config(&self) -> Result<AudioUnderstandingConfig, ()> {
+        Ok(AudioUnderstandingConfig::default())
+    }
+    async fn patch_audio_config(&self, _config: AudioUnderstandingConfig) -> Result<(), ()> {
+        Ok(())
+    }
+    async fn models(&self) -> Result<Vec<MediaAdminModel>, ()>;
+}
+pub struct MediaAdmin {
+    host: Arc<dyn MediaAdminHost>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DisabledHost;
+
+    #[async_trait]
+    impl MediaAdminHost for DisabledHost {
+        fn storage_available(&self) -> bool {
+            false
+        }
+
+        async fn config(&self, _kind: MediaKind) -> Result<AgentDefinitionConfig, ()> {
+            Ok(AgentDefinitionConfig::default())
+        }
+
+        async fn patch_config(
+            &self,
+            _kind: MediaKind,
+            _config: AgentDefinitionConfig,
+        ) -> Result<(), ()> {
+            panic!("unexpected config patch")
+        }
+
+        async fn models(&self) -> Result<Vec<MediaAdminModel>, ()> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct UnavailableHost;
+
+    #[async_trait]
+    impl MediaAdminHost for UnavailableHost {
+        fn storage_available(&self) -> bool {
+            false
+        }
+
+        async fn config(&self, _kind: MediaKind) -> Result<AgentDefinitionConfig, ()> {
+            panic!("unexpected config lookup")
+        }
+
+        async fn patch_config(
+            &self,
+            _kind: MediaKind,
+            _config: AgentDefinitionConfig,
+        ) -> Result<(), ()> {
+            panic!("unexpected config patch")
+        }
+
+        async fn models(&self) -> Result<Vec<MediaAdminModel>, ()> {
+            panic!("unexpected models lookup")
+        }
+    }
+
+    #[tokio::test]
+    async fn media_config_defaults_to_disabled() {
+        let config = MediaAdmin::new(Arc::new(DisabledHost))
+            .get_media_understanding_config()
+            .await
+            .expect("Media Understanding config");
+
+        assert_eq!(config.image.state, MediaUnderstandingState::Disabled);
+        assert_eq!(config.audio.state, MediaUnderstandingState::Disabled);
+    }
+
+    #[tokio::test]
+    async fn enabling_media_requires_runtime_storage() {
+        let error = MediaAdmin::new(Arc::new(UnavailableHost))
+            .update_media_understanding_config(
+                MediaKind::Audio,
+                MediaUnderstandingConfigUpdate {
+                    enabled: true,
+                    model_id: None,
+                    thinking_level: None,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("Media runtime storage should be required");
+
+        assert_eq!(error.code, "MEDIA_UNDERSTANDING_CONFIG_UNAVAILABLE");
+    }
+
+    fn admin_model(id: &str, text_output: bool, input_modalities: &[&str]) -> MediaAdminModel {
+        MediaAdminModel {
+            route: crate::host::MediaRoute {
+                id: id.into(),
+                is_enabled: true,
+                text_output,
+                audio_transcription: false,
+                targets: vec![crate::host::MediaTarget {
+                    provider_id: "provider".into(),
+                    model: id.into(),
+                    input_modalities: input_modalities.iter().map(|m| (*m).into()).collect(),
+                }],
+            },
+            view: EligibleMediaModel {
+                id: id.into(),
+                model_id: id.into(),
+                display_name: id.into(),
+                supported_thinking_levels: vec![ThinkingLevel::Medium],
+            },
+        }
+    }
+
+    #[test]
+    fn candidates_require_the_kinds_input_and_text_output() {
+        let models = vec![
+            admin_model("vision-chat", true, &["text", "image"]),
+            admin_model("image-generator", false, &["text", "image"]),
+            admin_model("audio-chat", true, &["text", "audio"]),
+            admin_model("omni", true, &["text", "image", "audio"]),
+            admin_model("text-only", true, &["text"]),
+        ];
+        let ids = |kind| {
+            eligible_models(kind, &models)
+                .into_iter()
+                .map(|model| model.id)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(ids(MediaKind::Image), ["omni", "vision-chat"]);
+        assert_eq!(ids(MediaKind::Audio), ["audio-chat", "omni"]);
+    }
+}
