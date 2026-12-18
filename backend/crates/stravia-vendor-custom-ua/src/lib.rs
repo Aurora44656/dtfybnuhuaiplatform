@@ -8,6 +8,8 @@ mod messages {
     include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 }
 
+mod responses_normalizer;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use semver::Version;
@@ -199,7 +201,11 @@ fn execute_inference(
         },
         &net_options,
     )?;
-    common::decode_inference(host, protocol, response)
+    if protocol == OPEN_RESPONSES_PROTOCOL {
+        responses_normalizer::decode_open_responses(host, model, response)
+    } else {
+        common::decode_inference(host, protocol, response)
+    }
 }
 
 fn discover(host: &GuestHost, provider: &ProviderSnapshot) -> Result<OperationOutput, PluginError> {
@@ -243,13 +249,22 @@ fn discover(host: &GuestHost, provider: &ProviderSnapshot) -> Result<OperationOu
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(id);
+            let mut metadata = BTreeMap::new();
+            if let Some(modalities) = entry.get("modalities").filter(|v| v.is_object()) {
+                metadata.insert("modalities".to_owned(), modalities.clone());
+            } else {
+                metadata.insert(
+                    "modalities".to_owned(),
+                    json!({ "input": ["text"], "output": ["text"] }),
+                );
+            }
             Some(DiscoveredModel {
                 id: id.to_owned(),
                 display_name: display_name.to_owned(),
                 family: None,
                 selector: None,
                 capabilities: Vec::new(),
-                metadata: BTreeMap::new(),
+                metadata,
             })
         })
         .collect();
