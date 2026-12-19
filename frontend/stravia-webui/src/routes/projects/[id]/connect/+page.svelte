@@ -571,7 +571,17 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
 {/snippet}
 
 <RoutePage variant="split" class="route-tabbed">
-  <PageHeader title={m.connect_connect_apps()} />
+  <PageHeader title={m.connect_connect_apps()}>
+    {#snippet actions()}
+      <Button
+        variant="outline"
+        size="sm"
+        onclick={() => goto(resolve(`${adminPath('cli-manager')}?project_id=${encodeURIComponent(projectId)}`))}>
+        <TerminalSquareIcon class="size-4" />
+        CLI 托管中心（一键写入与备份）
+      </Button>
+    {/snippet}
+  </PageHeader>
 
   {#if resourcesPending}
     <div class="route-tab-bar" aria-label={m.connect_loading_output_modes()}>

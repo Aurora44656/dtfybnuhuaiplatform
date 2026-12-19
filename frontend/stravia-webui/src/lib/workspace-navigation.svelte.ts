@@ -16,6 +16,7 @@ import PackageOpenIcon from '@lucide/svelte/icons/package-open'
 import PlugZapIcon from '@lucide/svelte/icons/plug-zap'
 import ScrollTextIcon from '@lucide/svelte/icons/scroll-text'
 import ShieldCheckIcon from '@lucide/svelte/icons/shield-check'
+import TerminalSquareIcon from '@lucide/svelte/icons/terminal-square'
 import WalletIcon from '@lucide/svelte/icons/wallet'
 import { spendRefresh } from '#lib/spend.js'
 import type { ExperimentalFeatureId } from '#lib/experimental-features.js'
@@ -69,6 +70,7 @@ const builtInNavigationGroups: NavigationGroup[] = [
     items: [
       { href: '/features', label: m.feature_defaults_title, icon: BlocksIcon },
       { href: '/vendor-plugins', label: m.app_shell_nav_vendor_plugins, icon: PackageOpenIcon },
+      { href: '/cli-manager', label: () => 'CLI 托管中心', icon: TerminalSquareIcon },
     ],
   },
 

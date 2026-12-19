@@ -1,0 +1,32 @@
+[package]
+name = "stravia-cli-manager"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+description = "Independent multi-CLI configuration writer, backup engine, MCP/Skills/Prompts manager (adapted from MIT-licensed cc-switch) for Stravia"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+axum = { workspace = true, features = ["json", "query", "tokio"] }
+base64 = { workspace = true }
+chrono = { workspace = true, features = ["clock", "serde"] }
+dirs = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+stravia-core = { path = "../stravia-core" }
+tokio = { workspace = true, features = ["fs", "sync", "rt"] }
+toml = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+zip = { workspace = true, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

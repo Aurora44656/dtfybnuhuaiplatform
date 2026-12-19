@@ -5,7 +5,7 @@ export function adminPath(task = ''): string {
 
 /** Only alias existing global editors. Project management has its own routes. */
 const resources =
-  /^\/admin(\/(?:providers|models|workers|api-keys|allowances|stats|logs|token-audit|settings|vendor-plugins|web-search|media-generation|media-understanding|reversible-redaction|ext)(?:\/.*)?)$/
+  /^\/admin(\/(?:providers|models|workers|api-keys|allowances|stats|logs|token-audit|cli-manager|settings|vendor-plugins|web-search|media-generation|media-understanding|reversible-redaction|ext)(?:\/.*)?)$/
 
 /** Resolve a global pathname to its existing editor, including the provider allowance matrix. */
 export function adminResource(pathname: string): string | undefined {

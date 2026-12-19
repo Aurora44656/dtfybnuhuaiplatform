@@ -88,3 +88,24 @@
 - **查看、复制与微调已保存 API Key**：新增本地管理端接口 `GET /providers/{id}/credentials`（`AdminService::provider_credential_values`），进入供应商「连接设置」时自动回填已保存密钥（默认密文隐藏），`SecretInput` 新增一键复制按钮并保留眼睛显隐切换，可直接查看、复制或微调原 Key 后保存。
 - **添加供应商支持先测试 Key，也支持不测试直接添加**：新增 `POST /providers/test-draft` 接口复用临时草稿连接校验；在添加供应商抽屉（`provider-editor.svelte`）底部增加「测试连接」按钮并内联展示通过/失败结果，同时「连接」按钮始终可直接提交，不强制要求先测试通过。
 - **完整接口地址实时预览**：新增 `ProviderEndpointPreview` 组件，在添加与编辑供应商的 `Base URL` 输入框下方按协议（OpenAI Chat / Responses / Anthropic / Gemini，以及 `#` 结尾禁用补全）实时拼接展示最终请求地址，并支持一键复制。
+
+### v8.3–v8.4 `custom-ua` 升级与独立 CLI 管理引擎（2026-12-18）
+- **`stravia-vendor-custom-ua` 增强**：
+  - 新增 `responses_normalizer.rs`：在插件内对第三方中转的 Open Responses 流式/非流式响应补齐缺失的非核心字段（如 `completed_at`、`safety_identifier`、`service_tier` 等）、补全缺失的 SSE `event:` 行并过滤 `[DONE]` 与乱序 `sequence_number`，无需修改上游 `stravia-protocol-codec`。
+  - 模型发现默认补齐 `modalities: { input: ["text"], output: ["text"] }`（若上游未声明），避免新模型因 `ROUTE_PURPOSE_UNREGISTERED` 无法加入路由。
+  - 新增 `webSearchMode`（`disabled` / `openai-responses` / `deepseek-responses` / `anthropic-messages`）与 `Capability::Search`，支持官 Key 中转渠道的联网搜索穿透。
+  - 同步全部官方插件最新 UA 与伴随请求头预设（Claude Code / Codex / OpenCode / Antigravity / Kiro / Command Code）。
+- **上游合并同步检查清单（每次合并 Stravia 新版本时必须执行）**：
+  1. 核对 `backend/crates/stravia-vendor-claudecode/src/request.rs` 的 `DEFAULT_CLIENT_VERSION`、`SDK_VERSION`、`cli_user_agent` 及 `x-app` / `X-Stainless-Package-Version`；
+  2. 核对 `backend/crates/stravia-vendor-codex/src/lib.rs` 与 `codex.rs` 的 `CLIENT_VERSION`、`ORIGINATOR`、`USER_AGENT_PLATFORM` 及 `originator` / `version`；
+  3. 核对 `backend/crates/stravia-vendor-opencode-free/src/lib.rs` 与 `native_identity.rs` 的 `CLIENT_USER_AGENT` 及 `x-opencode-client`；
+  4. 核对 `backend/crates/stravia-vendor-antigravity/src/lib.rs` 的 `CLI_USER_AGENT`、`backend/crates/stravia-vendor-kiro/src/transport.rs` 的 `SDK_USER_AGENT` / `SDK_X_AMZ_USER_AGENT`、`backend/crates/stravia-vendor-command-code/src/lib.rs` 的 `PROTOCOL_VERSION`；
+  5. 同步更新 `backend/crates/stravia-vendor-custom-ua/src/lib.rs` 顶部常量、`messages/*.json` 及单测。
+- **独立 Crate `backend/crates/stravia-cli-manager`（移植重构自 MIT 协议 `farion1231/cc-switch`）**：
+  - 独立 SQLite 数据库 `<stravia_data_dir>/cli_manager.db` 与自动备份目录 `<stravia_data_dir>/cli_backups/`，不污染 Stravia 主库。
+  - 单点挂载于 `backend/apps/stravia-server/src/admin_routes/mod.rs`（`/admin/api/cli-manager/*`）。
+  - **阶段 1（一键接入与备份）**：Claude Code 与 Codex 一键无损配置写入、全选项可调、自动联动 Stravia 项目联网搜索状态、Dry-Run Diff 预览、原子写入自动备份与一键回滚。
+  - **阶段 2（MCP 统一同步 + 全局 Prompts 管理）**：无损合并写入 `~/.claude.json`（`mcpServers`）与 `~/.codex/config.toml`（`[mcp_servers.*]`）、本机自动导入去重与 Diff 预览；统一管理 `~/.claude/CLAUDE.md` 与 `~/.codex/AGENTS.md`，激活/清空前自动回填未入库的本机手写提示词防丢失并生成快照备份。
+  - **阶段 3（Skills 技能库与跨 CLI 分发）**：中央 SSOT 仓库 `<stravia_data_dir>/cli_skills/`，支持本机扫描导入、在线新建/编辑 `SKILL.md`、上传本地 ZIP（含 Zip Slip/Bomb 防护）与 GitHub 仓库/子目录安装；分发至 `~/.claude/skills/` 与 `~/.codex/skills/` 时优先软链接，Windows 无开发者模式权限时自动回退完整目录复制。
+- **GitHub Actions 产物打包修复（`.github/workflows/build-win11-portable.yml`）**：
+  - 移除冗余的 `Compress-Archive` 步骤，直接将 `dist-portable/Stravia-v0.8.1-win11-amd64-desktop-portable` 文件夹交给 `actions/upload-artifact@v4`，解决下载构建产物时嵌套两层 `.zip` 压缩包的问题。

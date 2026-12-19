@@ -1332,3 +1332,308 @@ export const tokenAuditApi = {
   flush: () => request<TokenAuditStats>('POST', '/token-audit/flush'),
   clear: () => request<TokenAuditStats>('POST', '/token-audit/clear'),
 }
+
+export type CliAppId = 'claude-code' | 'codex'
+
+export interface CliManagerProjectContext {
+  id: string
+  name: string
+  web_search_status: 'available' | 'unbound' | 'disabled' | string
+  web_search_enabled: boolean
+}
+
+export interface CliManagerApiKeyContext {
+  id: string
+  name: string
+  project_id: string
+  is_enabled: boolean
+  token_preview: string
+}
+
+export interface CliManagerModelContext {
+  id: string
+  name: string
+}
+
+export interface CliManagerContext {
+  default_base_url: string
+  db_path: string
+  backup_root: string
+  global_web_search_enabled: boolean
+  projects: CliManagerProjectContext[]
+  api_keys: CliManagerApiKeyContext[]
+  models: CliManagerModelContext[]
+}
+
+export interface ClaudeCodeOptions {
+  base_url: string
+  api_key: string
+  model: string
+  small_fast_model: string
+  haiku_model: string
+  sonnet_model: string
+  opus_model: string
+  disable_nonessential_traffic: boolean
+  disable_telemetry: boolean
+  extra_env: Record<string, string>
+}
+
+export interface CodexOptions {
+  base_url: string
+  api_key: string
+  provider_name: string
+  model: string
+  reasoning_effort: string
+  web_search: string
+  wire_api: string
+  disable_response_storage: boolean
+  approval_policy: string
+  sandbox_mode: string
+}
+
+export interface CliAppStatusSummary {
+  app: CliAppId
+  display_name: string
+  config_paths: string[]
+  detected: boolean
+  pointing_to_stravia: boolean
+  current_base_url: string | null
+  current_model: string | null
+  current_web_search: string | null
+  claude_options: ClaudeCodeOptions | null
+  codex_options: CodexOptions | null
+}
+
+export interface CliFileDiffPreview {
+  path: string
+  existed: boolean
+  before: string
+  after: string
+}
+
+export interface CliBackupFileEntry {
+  original_path: string
+  backup_filename: string
+  existed: boolean
+}
+
+export interface CliBackupRecord {
+  id: string
+  app: string
+  reason: string
+  created_at: string
+  files: CliBackupFileEntry[]
+}
+
+export interface CliApplyPayload {
+  api_key_id?: string | null
+  claude?: ClaudeCodeOptions
+  codex?: CodexOptions
+}
+
+export interface CliApplyResponse {
+  app: CliAppId
+  backup: CliBackupRecord
+  files: CliFileDiffPreview[]
+}
+
+
+export interface CliMcpServerSpec {
+  type: 'stdio' | 'http' | 'sse' | string
+  command?: string | null
+  args?: string[]
+  env?: Record<string, string>
+  cwd?: string | null
+  url?: string | null
+  headers?: Record<string, string>
+  bearer_token_env_var?: string | null
+  startup_timeout_sec?: number | null
+  tool_timeout_sec?: number | null
+}
+
+export interface CliMcpServerItem {
+  id: string
+  name: string
+  spec: CliMcpServerSpec
+  enabled_claude: boolean
+  enabled_codex: boolean
+  description: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface CliMcpUpsertPayload {
+  id: string
+  name: string
+  spec: CliMcpServerSpec
+  enabled_claude: boolean
+  enabled_codex: boolean
+  description?: string | null
+  sync_now?: boolean
+}
+
+export interface CliMcpImportSummary {
+  imported: number
+  updated: number
+  from_claude: number
+  from_codex: number
+}
+
+export interface CliPromptRow {
+  id: string
+  app: CliAppId | string
+  name: string
+  content: string
+  is_active: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface CliLivePromptStatus {
+  app: CliAppId
+  path: string
+  exists: boolean
+  content: string
+  active_prompt_id: string | null
+  in_sync: boolean
+}
+
+export interface CliPromptsListResponse {
+  prompts: CliPromptRow[]
+  live: Record<CliAppId, CliLivePromptStatus>
+}
+
+export type CliSkillSyncMethod = 'symlink' | 'copy' | 'missing'
+
+export interface CliSkillLiveAppStatus {
+  target_path: string
+  installed: boolean
+  method: CliSkillSyncMethod
+}
+
+export interface CliSkillView {
+  id: string
+  name: string
+  description: string | null
+  source_type: string
+  source_uri: string | null
+  local_dir: string
+  enabled_claude: boolean
+  enabled_codex: boolean
+  file_count: number
+  has_skill_md: boolean
+  claude_status: CliSkillLiveAppStatus
+  codex_status: CliSkillLiveAppStatus
+  installed_at: string
+  updated_at: string
+}
+
+export interface CliSkillDetailView extends CliSkillView {
+  skill_md_content: string
+}
+
+export interface CliSkillsListResponse {
+  skills: CliSkillView[]
+  skills_root: string
+  claude_skills_dir: string
+  codex_skills_dir: string
+}
+
+export const cliManagerApi = {
+  getContext: () => request<CliManagerContext>('GET', '/cli-manager/context'),
+  listApps: (projectId?: string) =>
+    request<{ apps: CliAppStatusSummary[] }>(
+      'GET',
+      `/cli-manager/apps${queryString(projectId ? { project_id: projectId } : {})}`,
+    ),
+  previewApp: (app: CliAppId, payload: CliApplyPayload) =>
+    request<{ app: CliAppId; files: CliFileDiffPreview[] }>('POST', `/cli-manager/apps/${app}/preview`, payload),
+  applyApp: (app: CliAppId, payload: CliApplyPayload) =>
+    request<CliApplyResponse>('POST', `/cli-manager/apps/${app}/apply`, payload),
+  resetApp: (app: CliAppId) => request<CliApplyResponse>('POST', `/cli-manager/apps/${app}/reset`),
+  listBackups: (app?: CliAppId) =>
+    request<{ backups: CliBackupRecord[] }>('GET', `/cli-manager/backups${queryString(app ? { app } : {})}`),
+  restoreBackup: (id: string) =>
+    request<{ restored: boolean; actions: string[] }>('POST', `/cli-manager/backups/${encodeURIComponent(id)}/restore`),
+  listMcp: () =>
+    request<{ servers: CliMcpServerItem[]; claude_path: string; codex_path: string }>('GET', '/cli-manager/mcp'),
+  upsertMcp: (payload: CliMcpUpsertPayload) =>
+    request<{
+      server: CliMcpServerItem
+      synced: boolean
+      backups?: CliBackupRecord[]
+      files?: CliFileDiffPreview[]
+    }>('POST', '/cli-manager/mcp', payload),
+  deleteMcp: (id: string, syncNow = true) =>
+    request<{ deleted: boolean; id: string }>(
+      'DELETE',
+      `/cli-manager/mcp/${encodeURIComponent(id)}${queryString({ sync_now: syncNow })}`,
+    ),
+  importMcp: () => request<CliMcpImportSummary>('POST', '/cli-manager/mcp/import'),
+  previewMcp: () => request<{ files: CliFileDiffPreview[] }>('POST', '/cli-manager/mcp/preview'),
+  syncMcp: () => request<{ backups: CliBackupRecord[]; files: CliFileDiffPreview[] }>('POST', '/cli-manager/mcp/sync'),
+  listPrompts: (app?: CliAppId) =>
+    request<CliPromptsListResponse>('GET', `/cli-manager/prompts${queryString(app ? { app } : {})}`),
+  upsertPrompt: (payload: { id?: string | null; app: CliAppId; name: string; content: string }) =>
+    request<{ prompt: CliPromptRow }>('POST', '/cli-manager/prompts', payload),
+  deletePrompt: (id: string) =>
+    request<{ deleted: boolean; id: string }>('DELETE', `/cli-manager/prompts/${encodeURIComponent(id)}`),
+  activatePrompt: (id: string) =>
+    request<{
+      prompt: CliPromptRow
+      backfilled_prompt: CliPromptRow | null
+      backup: CliBackupRecord
+      path: string
+    }>('POST', `/cli-manager/prompts/${encodeURIComponent(id)}/activate`),
+  deactivatePrompt: (app: CliAppId, clearFile = true) =>
+    request<{
+      app: CliAppId
+      backfilled_prompt: CliPromptRow | null
+      backup: CliBackupRecord
+      path: string
+    }>('POST', '/cli-manager/prompts/deactivate', { app, clear_file: clearFile }),
+  importPrompt: (app: CliAppId, name?: string) =>
+    request<{ prompt: CliPromptRow }>('POST', '/cli-manager/prompts/import', { app, name: name || null }),
+  listSkills: () => request<CliSkillsListResponse>('GET', '/cli-manager/skills'),
+  getSkill: (id: string) =>
+    request<{ skill: CliSkillDetailView }>('GET', `/cli-manager/skills/${encodeURIComponent(id)}`),
+  upsertSkill: (payload: {
+    id: string
+    name?: string | null
+    skill_md_content: string
+    enabled_claude: boolean
+    enabled_codex: boolean
+  }) => request<{ skill: CliSkillDetailView }>('POST', '/cli-manager/skills', payload),
+  scanSkills: () =>
+    request<{ imported: number; updated: number; skipped: number; skills: CliSkillView[] }>(
+      'POST',
+      '/cli-manager/skills/scan',
+    ),
+  importSkillZip: (payload: {
+    id?: string | null
+    filename?: string | null
+    zip_base64: string
+    enabled_claude: boolean
+    enabled_codex: boolean
+  }) => request<{ skill: CliSkillView }>('POST', '/cli-manager/skills/import-zip', payload),
+  installSkillGithub: (payload: {
+    repo_url: string
+    branch?: string | null
+    subdir?: string | null
+    id?: string | null
+    enabled_claude: boolean
+    enabled_codex: boolean
+  }) => request<{ skill: CliSkillView }>('POST', '/cli-manager/skills/install-github', payload),
+  toggleSkill: (id: string, enabled_claude: boolean, enabled_codex: boolean) =>
+    request<{ skill: CliSkillView }>('POST', `/cli-manager/skills/${encodeURIComponent(id)}/toggle`, {
+      enabled_claude,
+      enabled_codex,
+    }),
+  syncSkills: () =>
+    request<{ claude_synced: number; codex_synced: number; removed: number; skills: CliSkillView[] }>(
+      'POST',
+      '/cli-manager/skills/sync',
+    ),
+  deleteSkill: (id: string) =>
+    request<{ deleted: boolean; id: string }>('DELETE', `/cli-manager/skills/${encodeURIComponent(id)}`),
+}

@@ -7845,6 +7845,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "stravia-cli-manager"
+version = "0.8.1"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.23.1",
+ "chrono",
+ "dirs 7.0.0",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "stravia-core",
+ "stravia-sql",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "uuid",
+ "zip",
+]
+
+[[package]]
 name = "stravia-core"
 version = "0.8.1"
 dependencies = [
@@ -8218,6 +8240,7 @@ dependencies = [
  "serde_json",
  "shellexpand",
  "stravia-admin",
+ "stravia-cli-manager",
  "stravia-core",
  "stravia-credential-protection",
  "stravia-media",

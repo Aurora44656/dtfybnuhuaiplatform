@@ -1,4 +1,4 @@
-name: Build Win11 amd64 Portable Desktop (v0.8.1 + Token Audit + Builtin Custom UA + Standalone Plugins)
+name: Build Win11 amd64 Portable Desktop (v0.8.1 + Token Audit + Custom UA + CLI Manager)
 
 on:
   workflow_dispatch:
@@ -143,15 +143,15 @@ jobs:
           4. 供应商插件按需轻量化打包：
              - 主程序已内置 Base 与「自定义客户端中转 (Custom UA)」插件，开箱即用且主程序体积接近官方发行版。
              - 其余 8 个官方 Wasm 插件（antigravity / claude-code / command-code / devin / kiro / openai-codex / opencode-free / xai-grok）已预编译在 plugins\ 目录中，如需使用可在「供应商插件」页直接选择本地导入。
+          5. CLI 托管中心（/admin/cli-manager）：
+             - 支持 Claude Code 与 Codex 一键无损写入配置（自动指向本地网关并联动项目联网搜索状态），写入前自动生成快照备份支持一键回滚；
+             - 支持第三方 MCP 统一同步、全局 Prompts 管理（含本机原内容防丢失回填）与 Skills 跨 CLI 分发，独立存储于 data\cli_manager.db 与 data\cli_skills\，不污染 Stravia 主库。
           "@
           [System.IO.File]::WriteAllText("$outDir/使用说明.txt", $readme, [System.Text.UTF8Encoding]::new($true))
 
-          New-Item -ItemType Directory -Force -Path "dist-portable-zip" | Out-Null
-          Compress-Archive -Path "$outDir/*" -DestinationPath "dist-portable-zip/Stravia-v0.8.1-win11-amd64-desktop-portable.zip" -Force
-
-      - name: Upload Win11 amd64 Portable Desktop ZIP artifact
+      - name: Upload Win11 amd64 Portable Desktop artifact (single-layer ZIP)
         uses: actions/upload-artifact@v4
         with:
           name: Stravia-v0.8.1-win11-amd64-desktop-portable
-          path: dist-portable-zip/Stravia-v0.8.1-win11-amd64-desktop-portable.zip
+          path: dist-portable/Stravia-v0.8.1-win11-amd64-desktop-portable
           retention-days: 30

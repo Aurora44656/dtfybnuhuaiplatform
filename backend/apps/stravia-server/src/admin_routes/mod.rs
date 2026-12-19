@@ -670,7 +670,8 @@ fn create_router_inner(
             }
         }),
     );
-    api = api.merge(capabilities_route);
+    api = api.merge(capabilities_route)
+        .nest("/cli-manager", stravia_cli_manager::router(gateway.clone()));
     if let Some(auth_state) = auth.clone() {
         api = api.layer(middleware::from_fn_with_state(auth_state, require_admin));
     }

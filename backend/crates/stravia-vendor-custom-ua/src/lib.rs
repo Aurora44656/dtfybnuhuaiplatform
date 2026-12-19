@@ -1,14 +1,16 @@
 //! 自定义客户端 User-Agent 与附加请求头供应商插件。
 //!
-//! 适用于仅允许主流 Coding CLI（如 Claude Code、Codex、OpenCode、DeepSeek Harness、Pi 等）
-//! 访问的 OpenAI / Anthropic 兼容中转站，支持自由切换协议、选择 UA 预设或手动填写任意
-//! `User-Agent` 及附加 HTTP 请求头，并全链路透传至对话推理、模型发现与连接检测。
+//! 适用于仅允许主流 Coding CLI（如 Claude Code、Codex、OpenCode、Antigravity、Kiro、
+//! Command Code、DeepSeek Harness、Pi 等）访问的 OpenAI / Anthropic 兼容中转站。
+//! 支持自由切换协议、选择同步自 Stravia 官方插件的 UA 与伴随请求头预设、联网搜索穿透，
+//! 并内置 Open Responses 中转兼容清洗层。
 
 mod messages {
     include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 }
 
 mod responses_normalizer;
+mod web_search;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,10 +36,82 @@ const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 const MAX_MODELS_BODY: usize = 4 * 1024 * 1024;
 
 const OPENAI_CHAT_PROTOCOL: &str = "openai-compatible/chat-completions/v1";
-const OPEN_RESPONSES_PROTOCOL: &str = "open-responses/responses/2026-04-24";
-const ANTHROPIC_PROTOCOL: &str = "anthropic-messages/messages/2023-06-01";
+pub(crate) const OPEN_RESPONSES_PROTOCOL: &str = "open-responses/responses/2026-04-24";
+pub(crate) const ANTHROPIC_PROTOCOL: &str = "anthropic-messages/messages/2023-06-01";
 
-fn setting<'a>(provider: &'a ProviderSnapshot, key: &str) -> Option<&'a str> {
+// ── 官方插件同步常量（合并上游时须按 MODIFICATION_GUIDE.md 检查同步） ──────
+// stravia-vendor-claudecode/src/request.rs
+const CLAUDE_CODE_SDK_VERSION: &str = "0.128.0";
+const CLAUDE_CODE_UA: &str = "claude-cli/2.1.346 (external, cli)";
+
+// stravia-vendor-codex/src/lib.rs & codex.rs
+const CODEX_ORIGINATOR: &str = "codex-tui";
+const CODEX_CLIENT_VERSION: &str = "0.177.3";
+const CODEX_UA: &str = "codex-tui/0.177.3 (Linux Unknown; x86_64) unknown (codex-tui; 0.177.3)";
+
+// stravia-vendor-opencode-free/src/lib.rs & native_identity.rs
+const OPENCODE_UA: &str = "opencode/latest/2.4.2/cli";
+
+// stravia-vendor-antigravity/src/lib.rs
+const ANTIGRAVITY_UA: &str = "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown)";
+
+// stravia-vendor-kiro/src/transport.rs
+const KIRO_UA: &str = "aws-sdk-js/1.0.0 lang/js m/N KiroCLI/3.10.2 KAS/0.66.159 os/linux app/AmazonQ-For-CLI acp-client/kiro-cli";
+const KIRO_X_AMZ_UA: &str = "aws-sdk-js/1.0.0 KiroCLI/3.10.2 KAS/0.66.159";
+
+// stravia-vendor-command-code/src/lib.rs
+const COMMAND_CODE_VERSION: &str = "1.82.1";
+
+struct PresetIdentity {
+    user_agent: &'static str,
+    companion_headers: &'static [(&'static str, &'static str)],
+}
+
+fn preset_identity(preset: &str) -> Option<PresetIdentity> {
+    match preset {
+        "claude-code" => Some(PresetIdentity {
+            user_agent: CLAUDE_CODE_UA,
+            companion_headers: &[
+                ("x-app", "cli"),
+                ("x-stainless-package-version", CLAUDE_CODE_SDK_VERSION),
+            ],
+        }),
+        "codex" => Some(PresetIdentity {
+            user_agent: CODEX_UA,
+            companion_headers: &[
+                ("originator", CODEX_ORIGINATOR),
+                ("version", CODEX_CLIENT_VERSION),
+            ],
+        }),
+        "opencode" => Some(PresetIdentity {
+            user_agent: OPENCODE_UA,
+            companion_headers: &[("x-opencode-client", "cli")],
+        }),
+        "antigravity" => Some(PresetIdentity {
+            user_agent: ANTIGRAVITY_UA,
+            companion_headers: &[],
+        }),
+        "kiro" => Some(PresetIdentity {
+            user_agent: KIRO_UA,
+            companion_headers: &[("x-amz-user-agent", KIRO_X_AMZ_UA)],
+        }),
+        "command-code" => Some(PresetIdentity {
+            user_agent: "cli",
+            companion_headers: &[("x-command-code-version", COMMAND_CODE_VERSION)],
+        }),
+        "deepseek-harness" => Some(PresetIdentity {
+            user_agent: "deepseek-harness/1.0.0",
+            companion_headers: &[],
+        }),
+        "pi" => Some(PresetIdentity {
+            user_agent: "pi-coding-agent/1.0.0",
+            companion_headers: &[],
+        }),
+        _ => None,
+    }
+}
+
+pub(crate) fn setting<'a>(provider: &'a ProviderSnapshot, key: &str) -> Option<&'a str> {
     provider
         .credentials
         .get(key)
@@ -55,26 +129,12 @@ fn resolved_protocol(provider: &ProviderSnapshot) -> &'static str {
     }
 }
 
-fn resolved_user_agent(provider: &ProviderSnapshot) -> Option<String> {
-    if let Some(custom) = setting(provider, "customUserAgent") {
-        return Some(custom.to_owned());
-    }
-    match setting(provider, "userAgentPreset").unwrap_or("claude-code") {
-        "claude-code" => Some("claude-cli/2.1.323 (external, cli)".to_owned()),
-        "codex" => Some("codex_cli_rs/0.172.0".to_owned()),
-        "opencode" => Some("opencode/latest/2.4.2/cli".to_owned()),
-        "deepseek-harness" => Some("deepseek-harness/1.0.0".to_owned()),
-        "pi" => Some("pi-coding-agent/1.0.0".to_owned()),
-        _ => None,
-    }
-}
-
-fn set_header(headers: &mut Fields, name: &str, value: String) {
+pub(crate) fn set_header(headers: &mut Fields, name: &str, value: String) {
     headers.remove(name);
     headers.append(name, value.into_bytes());
 }
 
-fn apply_auth_and_identity(
+pub(crate) fn apply_auth_and_identity(
     provider: &ProviderSnapshot,
     protocol: &str,
     headers: &mut Fields,
@@ -91,8 +151,19 @@ fn apply_auth_and_identity(
 
     set_header(headers, "accept-encoding", "gzip, deflate, br, zstd".to_owned());
 
-    if let Some(ua) = resolved_user_agent(provider) {
-        set_header(headers, "user-agent", ua);
+    let preset_name = setting(provider, "userAgentPreset").unwrap_or("claude-code");
+    let preset = preset_identity(preset_name);
+
+    if let Some(ref p) = preset {
+        for &(k, v) in p.companion_headers {
+            set_header(headers, k, v.to_owned());
+        }
+    }
+
+    if let Some(custom_ua) = setting(provider, "customUserAgent") {
+        set_header(headers, "user-agent", custom_ua.to_owned());
+    } else if let Some(ref p) = preset {
+        set_header(headers, "user-agent", p.user_agent.to_owned());
     }
 
     if let Some(extra) = setting(provider, "extraHeaders") {
@@ -112,7 +183,7 @@ fn apply_auth_and_identity(
     }
 }
 
-fn net_options_for_headers(headers: &Fields) -> net::Options {
+pub(crate) fn net_options_for_headers(headers: &Fields) -> net::Options {
     let mut options = net::Options::new();
     let ae = headers
         .iter()
@@ -208,6 +279,52 @@ fn execute_inference(
     }
 }
 
+fn build_discovered_models(value: &Value, search_enabled: bool) -> Vec<DiscoveredModel> {
+    value
+        .get("data")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry.get("id").and_then(Value::as_str)?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let display_name = entry
+                .get("display_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id);
+            let mut metadata = BTreeMap::new();
+            if let Some(modalities) = entry.get("modalities").filter(|v| v.is_object()) {
+                metadata.insert("modalities".to_owned(), modalities.clone());
+            } else {
+                metadata.insert(
+                    "modalities".to_owned(),
+                    json!({ "input": ["text"], "output": ["text"] }),
+                );
+            }
+            let capabilities = if search_enabled {
+                vec![
+                    Capability::Infer.as_str().to_owned(),
+                    Capability::Search.as_str().to_owned(),
+                ]
+            } else {
+                Vec::new()
+            };
+            Some(DiscoveredModel {
+                id: id.to_owned(),
+                display_name: display_name.to_owned(),
+                family: None,
+                selector: None,
+                capabilities,
+                metadata,
+            })
+        })
+        .collect()
+}
+
 fn discover(host: &GuestHost, provider: &ProviderSnapshot) -> Result<OperationOutput, PluginError> {
     let protocol = resolved_protocol(provider);
     let url = common::model_discovery_url(&provider.base_url)?;
@@ -233,41 +350,8 @@ fn discover(host: &GuestHost, provider: &ProviderSnapshot) -> Result<OperationOu
     }
     let value: Value = serde_json::from_slice(&body)
         .map_err(|_| common::plugin_error(ErrorKind::Invalid, "model list is not valid JSON"))?;
-    let models = value
-        .get("data")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| {
-            let id = entry.get("id").and_then(Value::as_str)?.trim();
-            if id.is_empty() {
-                return None;
-            }
-            let display_name = entry
-                .get("display_name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(id);
-            let mut metadata = BTreeMap::new();
-            if let Some(modalities) = entry.get("modalities").filter(|v| v.is_object()) {
-                metadata.insert("modalities".to_owned(), modalities.clone());
-            } else {
-                metadata.insert(
-                    "modalities".to_owned(),
-                    json!({ "input": ["text"], "output": ["text"] }),
-                );
-            }
-            Some(DiscoveredModel {
-                id: id.to_owned(),
-                display_name: display_name.to_owned(),
-                family: None,
-                selector: None,
-                capabilities: Vec::new(),
-                metadata,
-            })
-        })
-        .collect();
+    let search_enabled = web_search::resolved_web_search_mode(provider) != web_search::WebSearchMode::Disabled;
+    let models = build_discovered_models(&value, search_enabled);
     Ok(OperationOutput::Discover(DiscoverResponse {
         models,
         next_cursor: None,
@@ -335,6 +419,10 @@ pub fn execute(
             check_provider(channel, &provider)?;
             discover(host, &provider)
         }
+        OperationInput::Search { provider, request } if operation == Operation::Search => {
+            check_provider(channel, &provider)?;
+            web_search::execute_search(host, &provider, request)
+        }
         other => Err(common::unsupported(
             other.operation().as_str(),
             VENDOR_ID,
@@ -344,7 +432,11 @@ pub fn execute(
 }
 
 pub fn descriptor() -> VendorDescriptor {
-    let capabilities = BTreeSet::from([Capability::Infer, Capability::ModelDiscovery]);
+    let capabilities = BTreeSet::from([
+        Capability::Infer,
+        Capability::ModelDiscovery,
+        Capability::Search,
+    ]);
     VendorDescriptor {
         egress_shapes: Vec::new(),
         vendor_id: VENDOR_ID.into(),
@@ -353,7 +445,7 @@ pub fn descriptor() -> VendorDescriptor {
         display_name: "自定义客户端中转 (Custom UA)".into(),
         icon_svg: None,
         description: Some(
-            "OpenAI / Anthropic 兼容中转插件，支持自定义 User-Agent 预设与附加 HTTP 请求头。"
+            "OpenAI / Anthropic 兼容中转插件，支持同步自官方插件的 User-Agent 与伴随请求头、Open Responses 中转兼容清洗及联网搜索穿透。"
                 .into(),
         ),
         authors: vec!["Stravia Custom".into()],
@@ -367,7 +459,7 @@ pub fn descriptor() -> VendorDescriptor {
             icon_svg: None,
             display_name: "自定义客户端中转 (Custom UA)".into(),
             description: Some(
-                "支持自定义 User-Agent（内置 Claude Code / Codex / OpenCode / DeepSeek Harness / Pi 等预设）与附加请求头。"
+                "支持自定义 User-Agent（内置 Claude Code / Codex / OpenCode / Antigravity / Kiro / Command Code 等最新预设）、附加请求头与官 Key 渠道联网搜索穿透。"
                     .into(),
             ),
             channels: vec![ChannelDescriptor {
@@ -469,6 +561,18 @@ pub fn descriptor() -> VendorDescriptor {
                                 label: messages::ua_preset_opencode(),
                             },
                             EnumOption {
+                                value: "antigravity".into(),
+                                label: messages::ua_preset_antigravity(),
+                            },
+                            EnumOption {
+                                value: "kiro".into(),
+                                label: messages::ua_preset_kiro(),
+                            },
+                            EnumOption {
+                                value: "command-code".into(),
+                                label: messages::ua_preset_command_code(),
+                            },
+                            EnumOption {
                                 value: "deepseek-harness".into(),
                                 label: messages::ua_preset_deepseek_harness(),
                             },
@@ -522,6 +626,40 @@ pub fn descriptor() -> VendorDescriptor {
                     pattern: None,
                     visible_when: None,
                 },
+                ConfigField {
+                    key: "webSearchMode".into(),
+                    label: messages::web_search_mode(),
+                    description: Some(messages::web_search_mode_description()),
+                    kind: ConfigFieldKind::Enum {
+                        options: vec![
+                            EnumOption {
+                                value: "disabled".into(),
+                                label: messages::web_search_disabled(),
+                            },
+                            EnumOption {
+                                value: "openai-responses".into(),
+                                label: messages::web_search_openai_responses(),
+                            },
+                            EnumOption {
+                                value: "deepseek-responses".into(),
+                                label: messages::web_search_deepseek_responses(),
+                            },
+                            EnumOption {
+                                value: "anthropic-messages".into(),
+                                label: messages::web_search_anthropic_messages(),
+                            },
+                        ],
+                    },
+                    required: true,
+                    default_json: Some(json!("disabled")),
+                    group: Some("client".into()),
+                    secret: false,
+                    min: None,
+                    max: None,
+                    max_length: None,
+                    pattern: None,
+                    visible_when: None,
+                },
             ],
             network: NetworkDeclaration::default(),
             data_compat: DataCompatibility::default(),
@@ -572,39 +710,96 @@ stravia_vendor_sdk::export_vendor!(CustomUaVendor);
 mod tests {
     use super::*;
 
+    fn snapshot(options: BTreeMap<String, Value>) -> ProviderSnapshot {
+        ProviderSnapshot {
+            provider_id: VENDOR_ID.into(),
+            channel: CHANNEL_ID.into(),
+            base_url: "https://relay.example.com/v1".into(),
+            protocol: "openai-compatible".into(),
+            options,
+            credentials: BTreeMap::from([("apiKey".into(), json!("sk-test"))]),
+            model: Some("test-model".into()),
+            operation_metadata: BTreeMap::new(),
+            client_headers: Vec::new(),
+            model_metadata: None,
+        }
+    }
+
+    fn header_val<'a>(headers: &'a Fields, name: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(name))
+            .and_then(|f| std::str::from_utf8(&f.bytes).ok())
+    }
+
     #[test]
     fn descriptor_is_valid() {
         let desc = descriptor();
         assert_eq!(desc.vendor_id, VENDOR_ID);
         assert_eq!(desc.providers.len(), 1);
         assert_eq!(desc.providers[0].channels.len(), 1);
-        assert!(!desc.providers[0].config_fields.is_empty());
+        assert!(desc.providers[0].capabilities.contains(&Capability::Search));
+        assert!(
+            desc.providers[0]
+                .config_fields
+                .iter()
+                .any(|f| f.key == "webSearchMode")
+        );
     }
 
     #[test]
-    fn headers_always_match_response_decoding() {
-        let provider = ProviderSnapshot {
-            provider_id: VENDOR_ID.into(),
-            channel: CHANNEL_ID.into(),
-            base_url: "https://relay.example.com/v1".into(),
-            protocol: "openai-compatible".into(),
-            options: BTreeMap::from([
-                ("protocolMode".into(), json!("openai-chat")),
-                ("userAgentPreset".into(), json!("claude-code")),
-                ("extraHeaders".into(), json!("x-app: cli")),
-            ]),
-            credentials: BTreeMap::from([("apiKey".into(), json!("sk-test"))]),
-            model: Some("deepseek-v4.1-flash-1017".into()),
-            model_metadata: None,
-            client_headers: Vec::new(),
-            operation_metadata: BTreeMap::new(),
-        };
+    fn claude_code_and_codex_presets_include_official_ua_and_companion_headers() {
+        let cc = snapshot(BTreeMap::from([
+            ("protocolMode".into(), json!("anthropic-messages")),
+            ("userAgentPreset".into(), json!("claude-code")),
+        ]));
+        let mut cc_headers = Fields::new();
+        apply_auth_and_identity(&cc, ANTHROPIC_PROTOCOL, &mut cc_headers);
+        assert_eq!(header_val(&cc_headers, "user-agent"), Some(CLAUDE_CODE_UA));
+        assert!(CLAUDE_CODE_UA.contains("2.1.346"));
+        assert_eq!(header_val(&cc_headers, "x-app"), Some("cli"));
+        assert_eq!(
+            header_val(&cc_headers, "x-stainless-package-version"),
+            Some(CLAUDE_CODE_SDK_VERSION)
+        );
+
+        let codex = snapshot(BTreeMap::from([
+            ("protocolMode".into(), json!("openai-responses")),
+            ("userAgentPreset".into(), json!("codex")),
+        ]));
+        let mut codex_headers = Fields::new();
+        apply_auth_and_identity(&codex, OPEN_RESPONSES_PROTOCOL, &mut codex_headers);
+        assert_eq!(header_val(&codex_headers, "user-agent"), Some(CODEX_UA));
+        assert_eq!(header_val(&codex_headers, "originator"), Some(CODEX_ORIGINATOR));
+        assert_eq!(header_val(&codex_headers, "version"), Some(CODEX_CLIENT_VERSION));
+    }
+
+    #[test]
+    fn custom_ua_and_extra_headers_override_presets() {
+        let p = snapshot(BTreeMap::from([
+            ("userAgentPreset".into(), json!("codex")),
+            ("customUserAgent".into(), json!("my-custom-agent/9.9")),
+            ("extraHeaders".into(), json!("version: 9.9.9\nx-trace: abc")),
+        ]));
         let mut headers = Fields::new();
-        apply_auth_and_identity(&provider, OPENAI_CHAT_PROTOCOL, &mut headers);
-        assert!(headers.iter().any(|f| f.name.eq_ignore_ascii_case("accept-encoding")));
-        assert!(headers.iter().any(|f| f.name.eq_ignore_ascii_case("user-agent") && f.bytes == b"claude-cli/2.1.323 (external, cli)"));
-        assert!(headers.iter().any(|f| f.name.eq_ignore_ascii_case("x-app") && f.bytes == b"cli"));
-        let opts = net_options_for_headers(&headers);
-        assert!(opts.iter().any(|(k, v)| k == net::keys::RESPONSE_DECODING && v.contains("gzip")));
+        apply_auth_and_identity(&p, OPEN_RESPONSES_PROTOCOL, &mut headers);
+        assert_eq!(header_val(&headers, "user-agent"), Some("my-custom-agent/9.9"));
+        assert_eq!(header_val(&headers, "version"), Some("9.9.9"));
+        assert_eq!(header_val(&headers, "originator"), Some(CODEX_ORIGINATOR));
+        assert_eq!(header_val(&headers, "x-trace"), Some("abc"));
+    }
+
+    #[test]
+    fn discovery_adds_search_capability_only_when_web_search_enabled() {
+        let payload = json!({ "data": [{ "id": "deepseek-v4.1-flash-1214" }] });
+        let disabled = build_discovered_models(&payload, false);
+        assert!(disabled[0].capabilities.is_empty());
+        assert_eq!(
+            disabled[0].metadata.get("modalities"),
+            Some(&json!({ "input": ["text"], "output": ["text"] }))
+        );
+
+        let enabled = build_discovered_models(&payload, true);
+        assert_eq!(enabled[0].capabilities, vec!["infer", "search"]);
     }
 }
