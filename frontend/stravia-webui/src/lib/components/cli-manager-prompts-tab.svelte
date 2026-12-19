@@ -75,6 +75,9 @@ async function handleSave(activateAfter: boolean): Promise<void> {
       onBackupsChanged?.()
     } else {
       toast.success(`提示词预设「${saved.prompt.name}」已保存`)
+      if (saved.prompt.is_active) {
+        onBackupsChanged?.()
+      }
     }
     await promptsQuery.refetch()
   } catch (err) {

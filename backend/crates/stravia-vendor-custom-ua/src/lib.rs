@@ -167,16 +167,32 @@ pub(crate) fn apply_auth_and_identity(
     }
 
     if let Some(extra) = setting(provider, "extraHeaders") {
-        for raw_line in extra.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            if let Some((k, v)) = line.split_once(':') {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(extra) {
+            for (k, v) in map {
                 let name = k.trim();
-                let val = v.trim();
-                if !name.is_empty() && !val.is_empty() {
-                    set_header(headers, name, val.to_owned());
+                let val = v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if !name.is_empty()
+                    && let Some(val) = val
+                {
+                    set_header(headers, name, val);
+                }
+            }
+        } else {
+            for raw_line in extra.lines() {
+                let line = raw_line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    let name = k.trim();
+                    let val = v.trim();
+                    if !name.is_empty() && !val.is_empty() {
+                        set_header(headers, name, val.to_owned());
+                    }
                 }
             }
         }
@@ -292,14 +308,18 @@ fn build_discovered_models(value: &Value, search_enabled: bool) -> Vec<Discovere
             }
             let display_name = entry
                 .get("display_name")
+                .or_else(|| entry.get("name"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(id);
-            let mut metadata = BTreeMap::new();
+            let mut metadata = entry
+                .as_object()
+                .map(stravia_vendor_common::thinking::source_metadata)
+                .unwrap_or_default();
             if let Some(modalities) = entry.get("modalities").filter(|v| v.is_object()) {
                 metadata.insert("modalities".to_owned(), modalities.clone());
-            } else {
+            } else if !metadata.contains_key("modalities") {
                 metadata.insert(
                     "modalities".to_owned(),
                     json!({ "input": ["text"], "output": ["text"] }),
@@ -787,6 +807,18 @@ mod tests {
         assert_eq!(header_val(&headers, "version"), Some("9.9.9"));
         assert_eq!(header_val(&headers, "originator"), Some(CODEX_ORIGINATOR));
         assert_eq!(header_val(&headers, "x-trace"), Some("abc"));
+
+        let json_p = snapshot(BTreeMap::from([
+            ("userAgentPreset".into(), json!("codex")),
+            (
+                "extraHeaders".into(),
+                json!(r#"{"x-relay-tag": "vip-1", "version": "8.8.8"}"#),
+            ),
+        ]));
+        let mut json_headers = Fields::new();
+        apply_auth_and_identity(&json_p, OPEN_RESPONSES_PROTOCOL, &mut json_headers);
+        assert_eq!(header_val(&json_headers, "x-relay-tag"), Some("vip-1"));
+        assert_eq!(header_val(&json_headers, "version"), Some("8.8.8"));
     }
 
     #[test]

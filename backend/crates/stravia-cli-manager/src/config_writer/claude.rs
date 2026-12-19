@@ -239,7 +239,9 @@ pub fn render_reset(home: &Path) -> anyhow::Result<Vec<FileDiffPreview>> {
 pub fn reset(home: &Path) -> anyhow::Result<Vec<FileDiffPreview>> {
     let previews = render_reset(home)?;
     for p in &previews {
-        atomic_write_string(Path::new(&p.path), &p.after)?;
+        if p.existed {
+            atomic_write_string(Path::new(&p.path), &p.after)?;
+        }
     }
     Ok(previews)
 }

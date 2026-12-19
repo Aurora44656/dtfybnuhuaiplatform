@@ -414,19 +414,69 @@ pub fn render_reset(home: &Path) -> anyhow::Result<Vec<FileDiffPreview>> {
     let (auth_existed, auth_before, mut auth_obj) = read_auth_object(&auth_path)?;
 
     let active_provider = table
-        .remove("model_provider")
-        .and_then(|v| v.as_str().map(str::to_owned));
+        .get("model_provider")
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned);
+    let mut removed_active = false;
+    let mut removed_required_openai_auth = false;
+    let mut removed_tokens: Vec<String> = Vec::new();
+    let mut record_removed = |val: &toml::Value| {
+        if let Some(tbl) = val.as_table() {
+            if tbl.get("requires_openai_auth").and_then(toml::Value::as_bool) == Some(true) {
+                removed_required_openai_auth = true;
+            }
+            if let Some(tok) = tbl
+                .get("experimental_bearer_token")
+                .and_then(toml::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                removed_tokens.push(tok.to_owned());
+            }
+        }
+    };
+
     if let Some(providers) = table
         .get_mut("model_providers")
         .and_then(toml::Value::as_table_mut)
     {
-        providers.remove("stravia");
-        if let Some(ref custom) = active_provider {
-            providers.remove(custom);
+        if let Some(removed) = providers.remove("stravia") {
+            record_removed(&removed);
+            if active_provider.as_deref() == Some("stravia") {
+                removed_active = true;
+            }
+        }
+        if let Some(ref custom) = active_provider
+            && custom != "stravia"
+        {
+            // 仅当自定义 provider 明确由 Stravia 托管时才移除，避免误删用户自配的第三方中转（如 88vip）
+            let is_stravia_managed = providers
+                .get(custom)
+                .and_then(toml::Value::as_table)
+                .is_some_and(|p| {
+                    p.get("model_catalog_url")
+                        .and_then(toml::Value::as_str)
+                        .is_some_and(|u| u.trim_end_matches('/').ends_with("/codex/models"))
+                        || p.get("http_headers")
+                            .and_then(toml::Value::as_table)
+                            .is_some_and(|h| {
+                                h.keys()
+                                    .any(|k| k.eq_ignore_ascii_case(SKIP_INJECTION_HEADER))
+                            })
+                });
+            if is_stravia_managed
+                && let Some(removed) = providers.remove(custom)
+            {
+                record_removed(&removed);
+                removed_active = true;
+            }
         }
         if providers.is_empty() {
             table.remove("model_providers");
         }
+    }
+    if removed_active || active_provider.as_deref() == Some("stravia") {
+        table.remove("model_provider");
     }
 
     let mut previews = vec![FileDiffPreview {
@@ -436,7 +486,18 @@ pub fn render_reset(home: &Path) -> anyhow::Result<Vec<FileDiffPreview>> {
         after: toml::to_string_pretty(&table)?,
     }];
 
-    if auth_existed && auth_obj.remove("OPENAI_API_KEY").is_some() {
+    // 仅当被移除的 Stravia 托管 provider 曾开启 requires_openai_auth，
+    // 或 auth.json 中的 OPENAI_API_KEY 与被移除的 Stravia token 一致时，才清理 auth.json；
+    // 避免误删用户原本保存的官方/第三方 OPENAI_API_KEY。
+    let should_strip_auth_key = auth_existed
+        && (removed_required_openai_auth
+            || auth_obj
+                .get("OPENAI_API_KEY")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .is_some_and(|k| removed_tokens.iter().any(|t| t == k)));
+
+    if should_strip_auth_key && auth_obj.remove("OPENAI_API_KEY").is_some() {
         let auth_after = format!(
             "{}\n",
             serde_json::to_string_pretty(&JsonValue::Object(auth_obj))?

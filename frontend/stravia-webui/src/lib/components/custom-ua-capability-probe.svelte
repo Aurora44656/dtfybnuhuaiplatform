@@ -8,9 +8,9 @@ import {
   type CustomUaProbeResponse,
   type CustomUaProbeStatus,
 } from '#lib/admin-client.js'
+import ModelCombobox, { type ModelComboboxOption } from '#lib/components/model-combobox.svelte'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
-import { Input } from '#lib/components/ui/input/index.js'
 
 interface Props {
   providerId?: string | null
@@ -31,6 +31,19 @@ let selectedTests = $state<Record<CustomUaProbeKind, boolean>>({
 let probing = $state(false)
 let probeError = $state('')
 let probeResult = $state<CustomUaProbeResponse | null>(null)
+let lastProviderId = $state<string | null | undefined>(undefined)
+let probeGeneration = 0
+
+$effect(() => {
+  if (lastProviderId !== undefined && lastProviderId !== providerId) {
+    probeGeneration += 1
+    probing = false
+    modelInput = ''
+    probeError = ''
+    probeResult = null
+  }
+  lastProviderId = providerId
+})
 
 const modelsQuery = createQuery(() => ({
   queryKey: ['provider-models', providerId ?? ''],
@@ -39,11 +52,13 @@ const modelsQuery = createQuery(() => ({
   staleTime: 30_000,
 }))
 
-const discoveredModelIds = $derived(
-  (modelsQuery.data?.models ?? []).map((m) => m.id).filter(Boolean),
+const discoveredModelOptions = $derived<ModelComboboxOption[]>(
+  (modelsQuery.data?.models ?? [])
+    .filter((m) => Boolean(m.id))
+    .map((m) => ({ id: m.id, name: m.name })),
 )
 
-const datalistId = $derived(`custom-ua-probe-models-${providerId ?? 'draft'}`)
+const inputId = $derived(`custom-ua-probe-model-${providerId ?? 'draft'}`)
 
 const TEST_OPTIONS: { kind: CustomUaProbeKind; label: string }[] = [
   { kind: 'basic', label: '基础连通' },
@@ -102,6 +117,8 @@ async function runProbe(): Promise<void> {
     probeError = '请至少勾选一项探测能力'
     return
   }
+  probeGeneration += 1
+  const generation = probeGeneration
   probeError = ''
   probing = true
   try {
@@ -109,22 +126,27 @@ async function runProbe(): Promise<void> {
       const v = values[key]
       return typeof v === 'string' ? v.trim() : ''
     }
-    probeResult = await cliManagerApi.probeCustomUa({
+    const result = await cliManagerApi.probeCustomUa({
       provider_id: providerId || null,
       base_url: baseUrl.trim(),
       api_key: strVal('apiKey') || null,
       protocol_mode: strVal('protocolMode') || 'openai-chat',
       user_agent_preset: strVal('userAgentPreset') || 'claude-code',
-      custom_user_agent: strVal('customUserAgent') || null,
-      extra_headers: strVal('extraHeaders') || null,
+      custom_user_agent: strVal('customUserAgent'),
+      extra_headers: strVal('extraHeaders'),
       web_search_mode: strVal('webSearchMode') || 'disabled',
       model,
       tests,
     })
+    if (generation !== probeGeneration) return
+    probeResult = result
   } catch (err) {
+    if (generation !== probeGeneration) return
     probeError = err instanceof Error ? err.message : String(err)
   } finally {
-    probing = false
+    if (generation === probeGeneration) {
+      probing = false
+    }
   }
 }
 
@@ -133,9 +155,9 @@ function itemKey(item: CustomUaProbeItemResult): string {
 }
 </script>
 
-<div class="mt-4 rounded-lg border border-border/80 bg-muted/20 p-4">
-  <div class="flex flex-wrap items-center justify-between gap-2">
-    <div>
+<div class="col-span-full mt-4 w-full min-w-0 rounded-lg border border-border/80 bg-muted/20 p-4">
+  <div class="flex flex-wrap items-start justify-between gap-2">
+    <div class="min-w-0 flex-1">
       <div class="text-sm font-medium">渠道模型能力探测</div>
       <p class="mt-0.5 text-xs text-muted-foreground">
         使用上方当前表单的 Base URL、Key、协议与 UA 预设实测指定模型是否支持联网搜索穿透、图片识别与工具调用。
@@ -145,34 +167,32 @@ function itemKey(item: CustomUaProbeItemResult): string {
       type="button"
       size="sm"
       variant="secondary"
+      class="shrink-0"
       disabled={disabled || probing}
       onclick={runProbe}>
       {probing ? '探测中…' : '开始探测'}
     </Button>
   </div>
 
-  <div class="mt-3 grid gap-3 sm:grid-cols-[1fr_auto] sm:items-end">
-    <div class="flex flex-col gap-1">
-      <label class="text-xs font-medium text-muted-foreground" for={`${datalistId}-input`}>
-        测试模型 ID {discoveredModelIds.length > 0 ? `（可下拉选择已同步的 ${discoveredModelIds.length} 个模型，或直接输入）` : '（可直接输入上游模型 ID）'}
+  <div class="mt-3 flex flex-col gap-3">
+    <div class="flex min-w-0 flex-col gap-1.5">
+      <label class="text-xs font-medium text-muted-foreground" for={inputId}>
+        测试模型 ID
+        {#if discoveredModelOptions.length > 0}
+          <span class="font-normal">（可下拉选择已同步的 {discoveredModelOptions.length} 个模型，或直接输入）</span>
+        {:else}
+          <span class="font-normal">（可直接输入上游模型 ID）</span>
+        {/if}
       </label>
-      <Input
-        id={`${datalistId}-input`}
-        list={discoveredModelIds.length > 0 ? datalistId : undefined}
-        class="h-9 font-mono text-xs"
+      <ModelCombobox
+        id={inputId}
         bind:value={modelInput}
+        options={discoveredModelOptions}
         placeholder="例如 gpt-5.4 / claude-sonnet-4-6 / deepseek-v4.1-flash"
         disabled={disabled || probing} />
-      {#if discoveredModelIds.length > 0}
-        <datalist id={datalistId}>
-          {#each discoveredModelIds as mid (mid)}
-            <option value={mid}></option>
-          {/each}
-        </datalist>
-      {/if}
     </div>
 
-    <div class="flex flex-wrap items-center gap-3 pb-1 text-xs">
+    <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
       {#each TEST_OPTIONS as opt (opt.kind)}
         <label class="inline-flex cursor-pointer items-center gap-1.5 select-none">
           <input
@@ -194,13 +214,13 @@ function itemKey(item: CustomUaProbeItemResult): string {
 
   {#if probeResult}
     <div class="mt-3 space-y-2 border-t border-border/60 pt-3">
-      <div class="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+      <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
         <span>模型：<code class="font-mono text-foreground">{probeResult.model}</code></span>
         <span>·</span>
         <span>协议：<code class="font-mono text-foreground">{probeResult.protocol_mode}</code></span>
         {#if probeResult.resolved_user_agent}
           <span>·</span>
-          <span class="truncate" title={probeResult.resolved_user_agent}>
+          <span class="max-w-full truncate" title={probeResult.resolved_user_agent}>
             UA：<code class="font-mono text-foreground">{probeResult.resolved_user_agent}</code>
           </span>
         {/if}
@@ -209,7 +229,7 @@ function itemKey(item: CustomUaProbeItemResult): string {
       <div class="grid gap-2">
         {#each probeResult.results as item (itemKey(item))}
           {@const badge = statusBadge(item.status)}
-          <div class="rounded-md border border-border/70 bg-background/80 p-2.5 text-xs">
+          <div class="min-w-0 rounded-md border border-border/70 bg-background/80 p-2.5 text-xs">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex items-center gap-2">
                 <span class="font-medium">{kindLabel(item.kind)}</span>
@@ -224,10 +244,10 @@ function itemKey(item: CustomUaProbeItemResult): string {
                 <span>{item.latency_ms} ms</span>
               </div>
             </div>
-            <p class="mt-1 text-xs text-muted-foreground">{item.summary}</p>
+            <p class="mt-1 break-words text-xs text-muted-foreground">{item.summary}</p>
             {#if item.detail}
               <details class="mt-1.5">
-                <summary class="cursor-pointer text-[11px] text-muted-foreground hover:text-foreground">
+                <summary class="cursor-pointer break-all text-[11px] text-muted-foreground hover:text-foreground">
                   查看响应摘要（{item.endpoint}）
                 </summary>
                 <pre class="mt-1 max-h-40 overflow-auto rounded bg-muted/40 p-2 font-mono text-[11px] whitespace-pre-wrap break-all">{item.detail}</pre>

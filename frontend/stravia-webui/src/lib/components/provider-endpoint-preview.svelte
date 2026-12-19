@@ -34,6 +34,7 @@ function resolvePreview(
 
   const normalized = trimmed.replace(/\/+$/, '')
   const lower = normalized.toLowerCase()
+  const hasVersionSegment = /\/v\d+[a-z]*$/.test(lower)
   const key = (mode || proto || channel || vendor).toLowerCase()
 
   const isAnthropic =
@@ -47,7 +48,7 @@ function resolvePreview(
     if (lower.endsWith('/v1/messages') || lower.endsWith('/messages')) {
       return { url: normalized, hint: 'Anthropic Messages' }
     }
-    if (lower.endsWith('/v1')) {
+    if (hasVersionSegment) {
       return { url: `${normalized}/messages`, hint: 'Anthropic Messages' }
     }
     return { url: `${normalized}/v1/messages`, hint: 'Anthropic Messages' }
@@ -57,7 +58,7 @@ function resolvePreview(
     if (lower.endsWith('/responses')) {
       return { url: normalized, hint: 'OpenAI Responses' }
     }
-    if (lower.endsWith('/v1')) {
+    if (hasVersionSegment) {
       return { url: `${normalized}/responses`, hint: 'OpenAI Responses' }
     }
     return { url: `${normalized}/v1/responses`, hint: 'OpenAI Responses' }
@@ -67,7 +68,7 @@ function resolvePreview(
     if (lower.includes(':generatecontent')) {
       return { url: normalized, hint: 'Gemini API' }
     }
-    if (lower.endsWith('/v1beta') || lower.endsWith('/v1')) {
+    if (hasVersionSegment) {
       return { url: `${normalized}/models/{model}:generateContent`, hint: 'Gemini API' }
     }
     return { url: `${normalized}/v1beta/models/{model}:generateContent`, hint: 'Gemini API' }
@@ -77,7 +78,7 @@ function resolvePreview(
   if (lower.endsWith('/chat/completions')) {
     return { url: normalized, hint: 'OpenAI Chat Completions' }
   }
-  if (lower.endsWith('/v1')) {
+  if (hasVersionSegment) {
     return { url: `${normalized}/chat/completions`, hint: 'OpenAI Chat Completions' }
   }
   return { url: `${normalized}/v1/chat/completions`, hint: 'OpenAI Chat Completions' }

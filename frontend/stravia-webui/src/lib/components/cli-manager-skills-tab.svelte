@@ -185,6 +185,8 @@ function handleZipFileChange(e: Event): void {
   if (file.size > 20 * 1024 * 1024) {
     toast.error('ZIP 文件大小不能超过 20 MB')
     input.value = ''
+    zipFilename = ''
+    zipBase64 = ''
     return
   }
   zipFilename = file.name

@@ -22,6 +22,7 @@ import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import CliManagerMcpTab from '#lib/components/cli-manager-mcp-tab.svelte'
 import CliManagerPromptsTab from '#lib/components/cli-manager-prompts-tab.svelte'
 import CliManagerSkillsTab from '#lib/components/cli-manager-skills-tab.svelte'
+import ModelCombobox from '#lib/components/model-combobox.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
 import RoutePage from '#lib/components/route-page.svelte'
 import { Badge } from '#lib/components/ui/badge/index.js'
@@ -214,6 +215,23 @@ function handleProjectChange(newProjectId: string): void {
   const proj = projects.find((p) => p.id === newProjectId)
   if (proj && !codexWebSearchManualOverride) {
     codexForm.web_search = proj.web_search_enabled ? 'live' : 'disabled'
+  }
+  const nextKeys = newProjectId
+    ? allApiKeys.filter((k) => k.project_id === newProjectId)
+    : allApiKeys
+  if (nextKeys.length > 0 && !nextKeys.some((k) => k.id === selectedApiKeyId)) {
+    // 切换项目导致目标 API Key 变化时，清空旧磁盘回填的覆盖值，确保注入新项目的 Key
+    claudeForm.api_key = ''
+    codexForm.api_key = ''
+  }
+}
+
+function handleApiKeySelectChange(newKeyId: string): void {
+  selectedApiKeyId = newKeyId
+  if (newKeyId) {
+    // 切换顶部 Stravia Key 时清空旧磁盘回填的覆盖值，确保写入/预览时自动注入新选择的 Key
+    claudeForm.api_key = ''
+    codexForm.api_key = ''
   }
 }
 
@@ -427,7 +445,8 @@ function webSearchBadgeLabel(status: string): string {
           <span class="font-medium text-muted-foreground">自动注入的 Stravia API Key</span>
           <select
             class="h-9 rounded-md border border-input bg-background px-3 text-sm"
-            bind:value={selectedApiKeyId}>
+            value={selectedApiKeyId}
+            onchange={(e) => handleApiKeySelectChange(e.currentTarget.value)}>
             <option value="">（不自动注入，使用下方手动填写或保留原值）</option>
             {#each filteredApiKeys as key (key.id)}
               <option value={key.id}>
@@ -495,50 +514,45 @@ function webSearchBadgeLabel(status: string): string {
               placeholder={selectedApiKeyId ? '已选择 Stravia Key，留空即自动填入' : 'sk-...'} />
           </label>
 
-          <label class="flex flex-col gap-1 text-xs">
+          <div class="flex flex-col gap-1 text-xs">
             <span class="font-medium text-muted-foreground">主模型 (ANTHROPIC_MODEL)</span>
-            <Input
-              class="h-9 font-mono text-xs"
-              list="stravia-cli-models"
+            <ModelCombobox
               bind:value={claudeForm.model}
+              options={models}
               placeholder="例如 claude-sonnet-4-5" />
-          </label>
+          </div>
 
-          <label class="flex flex-col gap-1 text-xs">
+          <div class="flex flex-col gap-1 text-xs">
             <span class="font-medium text-muted-foreground">小快模型 (SMALL_FAST_MODEL)</span>
-            <Input
-              class="h-9 font-mono text-xs"
-              list="stravia-cli-models"
+            <ModelCombobox
               bind:value={claudeForm.small_fast_model}
+              options={models}
               placeholder="留空则不覆盖" />
-          </label>
+          </div>
 
-          <label class="flex flex-col gap-1 text-xs">
+          <div class="flex flex-col gap-1 text-xs">
             <span class="font-medium text-muted-foreground">默认 Haiku 映射</span>
-            <Input
-              class="h-9 font-mono text-xs"
-              list="stravia-cli-models"
+            <ModelCombobox
               bind:value={claudeForm.haiku_model}
+              options={models}
               placeholder="ANTHROPIC_DEFAULT_HAIKU_MODEL" />
-          </label>
+          </div>
 
-          <label class="flex flex-col gap-1 text-xs">
+          <div class="flex flex-col gap-1 text-xs">
             <span class="font-medium text-muted-foreground">默认 Sonnet 映射</span>
-            <Input
-              class="h-9 font-mono text-xs"
-              list="stravia-cli-models"
+            <ModelCombobox
               bind:value={claudeForm.sonnet_model}
+              options={models}
               placeholder="ANTHROPIC_DEFAULT_SONNET_MODEL" />
-          </label>
+          </div>
 
-          <label class="flex flex-col gap-1 text-xs sm:col-span-2">
+          <div class="flex flex-col gap-1 text-xs sm:col-span-2">
             <span class="font-medium text-muted-foreground">默认 Opus 映射</span>
-            <Input
-              class="h-9 font-mono text-xs"
-              list="stravia-cli-models"
+            <ModelCombobox
               bind:value={claudeForm.opus_model}
+              options={models}
               placeholder="ANTHROPIC_DEFAULT_OPUS_MODEL" />
-          </label>
+          </div>
         </div>
 
         <div class="grid gap-2 rounded-md border border-border/70 bg-muted/20 p-3 text-xs sm:grid-cols-2">
@@ -648,14 +662,13 @@ function webSearchBadgeLabel(status: string): string {
               placeholder={selectedApiKeyId ? '已选择 Stravia Key，留空即自动填入' : 'sk-...'} />
           </label>
 
-          <label class="flex flex-col gap-1 text-xs">
+          <div class="flex flex-col gap-1 text-xs">
             <span class="font-medium text-muted-foreground">默认模型 (model)</span>
-            <Input
-              class="h-9 font-mono text-xs"
-              list="stravia-cli-models"
+            <ModelCombobox
               bind:value={codexForm.model}
+              options={models}
               placeholder="例如 gpt-5.3-codex" />
-          </label>
+          </div>
 
           <label class="flex flex-col gap-1 text-xs">
             <span class="font-medium text-muted-foreground">推理强度 (model_reasoning_effort)</span>
@@ -768,11 +781,7 @@ function webSearchBadgeLabel(status: string): string {
       </section>
     </div>
 
-    <datalist id="stravia-cli-models">
-      {#each models as m (m.id)}
-        <option value={m.id}>{m.name}</option>
-      {/each}
-    </datalist>
+
 
     <!-- Diff 预览面板 -->
     {#if diffModalApp && diffFiles.length > 0}

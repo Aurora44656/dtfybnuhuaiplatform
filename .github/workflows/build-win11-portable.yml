@@ -71,6 +71,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          rm -rf target/vendor-plugins target/vendor-plugins-all
           cargo run --locked -p stravia-devtools --no-default-features --bin stravia-build-vendors
 
       - name: Build 8 official standalone Wasm vendor plugins (for portable ZIP plugins/)
@@ -110,12 +111,20 @@ jobs:
 
           Copy-Item "target/release/stravia-desktop.exe" "$outDir/stravia-desktop.exe"
 
-          # Copy the 8 official standalone Wasm plugins with clean readable filenames
+          # Copy the 8 official standalone Wasm plugins + latest custom-ua Wasm with clean readable filenames
           $manifest = Get-Content "target/vendor-plugins-all/manifest.json" -Raw | ConvertFrom-Json
           foreach ($item in $manifest) {
             $src = Join-Path "target/vendor-plugins-all" $item.file
             $dst = Join-Path "$outDir/plugins" ("{0}-v{1}.wasm" -f $item.vendor_id, $item.version)
             Copy-Item $src $dst -Force
+          }
+          $bundledManifest = Get-Content "target/vendor-plugins/manifest.json" -Raw | ConvertFrom-Json
+          foreach ($item in $bundledManifest) {
+            if ($item.vendor_id -eq "custom-ua") {
+              $src = Join-Path "target/vendor-plugins" $item.file
+              $dst = Join-Path "$outDir/plugins" ("{0}-v{1}.wasm" -f $item.vendor_id, $item.version)
+              Copy-Item $src $dst -Force
+            }
           }
 
           Copy-Item "MODIFICATION_GUIDE.md" "$outDir/MODIFICATION_GUIDE.md"

@@ -215,7 +215,7 @@ function exportCsv(): void {
   ]
   const esc = (v: unknown) => {
     const s = v == null ? '' : String(v)
-    return s.includes(',') || s.includes('"') || s.includes('\n') ? `"${s.replaceAll('"', '""')}"` : s
+    return s.includes(',') || s.includes('"') || s.includes('\n') || s.includes('\r') ? `"${s.replaceAll('"', '""')}"` : s
   }
   const lines = [
     headers.join(','),

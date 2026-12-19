@@ -577,7 +577,18 @@ pub async fn import_from_disk(db: &CliManagerDb, home: &Path) -> anyhow::Result<
                     from_codex += 1;
                     discovered
                         .entry(id.clone())
-                        .and_modify(|entry| entry.2 = true)
+                        .and_modify(|entry| {
+                            entry.2 = true;
+                            if entry.0.startup_timeout_sec.is_none() {
+                                entry.0.startup_timeout_sec = spec.startup_timeout_sec;
+                            }
+                            if entry.0.tool_timeout_sec.is_none() {
+                                entry.0.tool_timeout_sec = spec.tool_timeout_sec;
+                            }
+                            if entry.0.bearer_token_env_var.is_none() {
+                                entry.0.bearer_token_env_var = spec.bearer_token_env_var.clone();
+                            }
+                        })
                         .or_insert((spec, false, true));
                 }
             }
@@ -631,8 +642,8 @@ pub fn render_sync(home: &Path, items: &[McpServerItem]) -> anyhow::Result<Vec<F
     for item in items.iter().filter(|i| i.enabled_claude) {
         claude_servers.insert(item.id.clone(), spec_to_claude_json(&item.spec));
     }
-    let claude_after = if !claude_existed && claude_servers.is_empty() {
-        String::new()
+    let claude_after = if claude_servers.is_empty() && !claude_root.contains_key("mcpServers") {
+        claude_before.clone()
     } else {
         claude_root.insert("mcpServers".to_owned(), JsonValue::Object(claude_servers));
         format!("{}\n", serde_json::to_string_pretty(&claude_root)?)

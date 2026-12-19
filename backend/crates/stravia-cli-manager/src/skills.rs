@@ -254,9 +254,11 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> anyhow::Result<()> {
         }
         let src_path = entry.path();
         let dst_path = dst.join(&name);
-        let meta = std::fs::metadata(&src_path)
+        let meta = std::fs::symlink_metadata(&src_path)
             .with_context(|| format!("failed to stat {}", src_path.display()))?;
-        if meta.is_dir() {
+        if meta.file_type().is_symlink() {
+            continue;
+        } else if meta.is_dir() {
             copy_dir_recursive(&src_path, &dst_path)?;
         } else if meta.is_file() {
             std::fs::copy(&src_path, &dst_path).with_context(|| {
@@ -316,8 +318,21 @@ pub fn inspect_target_status(home: &Path, app: CliAppId, skill_id: &str) -> Skil
     }
 }
 
-fn build_skill_view(home: &Path, row: &SkillRow) -> SkillView {
-    let local_dir = PathBuf::from(&row.local_dir);
+/// 兼容便携版整包迁移：若旧绝对路径 `row.local_dir` 不存在，自动回退到当前 `skills_root/<id>`。
+fn resolve_local_dir(skills_root: &Path, row: &SkillRow) -> PathBuf {
+    let recorded = PathBuf::from(&row.local_dir);
+    if recorded.is_dir() {
+        return recorded;
+    }
+    let relocated = skills_root.join(&row.id);
+    if relocated.is_dir() {
+        return relocated;
+    }
+    recorded
+}
+
+fn build_skill_view(skills_root: &Path, home: &Path, row: &SkillRow) -> SkillView {
+    let local_dir = resolve_local_dir(skills_root, row);
     let (_fm_name, description, has_skill_md, file_count) = read_skill_metadata(&local_dir);
     SkillView {
         id: row.id.clone(),
@@ -325,7 +340,7 @@ fn build_skill_view(home: &Path, row: &SkillRow) -> SkillView {
         description,
         source_type: row.source_type.clone(),
         source_uri: row.source_uri.clone(),
-        local_dir: row.local_dir.clone(),
+        local_dir: local_dir.display().to_string(),
         enabled_claude: row.enabled_claude,
         enabled_codex: row.enabled_codex,
         file_count,
@@ -337,21 +352,30 @@ fn build_skill_view(home: &Path, row: &SkillRow) -> SkillView {
     }
 }
 
-pub async fn list_skills_view(db: &CliManagerDb, home: &Path) -> anyhow::Result<Vec<SkillView>> {
+pub async fn list_skills_view(
+    db: &CliManagerDb,
+    skills_root: &Path,
+    home: &Path,
+) -> anyhow::Result<Vec<SkillView>> {
     let rows = db.list_skills().await?;
-    Ok(rows.iter().map(|r| build_skill_view(home, r)).collect())
+    Ok(rows
+        .iter()
+        .map(|r| build_skill_view(skills_root, home, r))
+        .collect())
 }
 
 pub async fn get_skill_detail(
     db: &CliManagerDb,
+    skills_root: &Path,
     home: &Path,
     id: &str,
 ) -> anyhow::Result<Option<SkillDetailView>> {
     let Some(row) = db.get_skill(id).await? else {
         return Ok(None);
     };
-    let summary = build_skill_view(home, &row);
-    let md_path = PathBuf::from(&row.local_dir).join("SKILL.md");
+    let local_dir = resolve_local_dir(skills_root, &row);
+    let summary = build_skill_view(skills_root, home, &row);
+    let md_path = local_dir.join("SKILL.md");
     let skill_md_content = std::fs::read_to_string(&md_path).unwrap_or_default();
     Ok(Some(SkillDetailView {
         summary,
@@ -359,8 +383,8 @@ pub async fn get_skill_detail(
     }))
 }
 
-fn apply_row_to_targets(home: &Path, row: &SkillRow) -> anyhow::Result<()> {
-    let src = PathBuf::from(&row.local_dir);
+fn apply_row_to_targets(skills_root: &Path, home: &Path, row: &SkillRow) -> anyhow::Result<()> {
+    let src = resolve_local_dir(skills_root, row);
     for (app, enabled) in [
         (CliAppId::ClaudeCode, row.enabled_claude),
         (CliAppId::Codex, row.enabled_codex),
@@ -426,10 +450,10 @@ pub async fn upsert_inline_skill(
     };
 
     db.upsert_skill(&row).await?;
-    apply_row_to_targets(home, &row)?;
+    apply_row_to_targets(skills_root, home, &row)?;
 
     Ok(SkillDetailView {
-        summary: build_skill_view(home, &row),
+        summary: build_skill_view(skills_root, home, &row),
         skill_md_content: content,
     })
 }
@@ -528,7 +552,7 @@ pub async fn scan_and_import(
         imported += 1;
     }
 
-    let skills = list_skills_view(db, home).await?;
+    let skills = list_skills_view(db, skills_root, home).await?;
     Ok(SkillScanResult {
         imported,
         updated,
@@ -554,7 +578,7 @@ fn extract_zip_to_staging(
 
     let mut total_written: u64 = 0;
     for i in 0..archive.len() {
-        let mut file = archive.by_index(i)?;
+        let file = archive.by_index(i)?;
         let Some(rel_path) = file.enclosed_name() else {
             continue;
         };
@@ -582,8 +606,9 @@ fn extract_zip_to_staging(
             if let Some(parent) = out_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
+            let remaining = MAX_ZIP_UNCOMPRESSED.saturating_sub(total_written);
             let mut buf = Vec::new();
-            file.read_to_end(&mut buf)?;
+            file.take(remaining.saturating_add(1)).read_to_end(&mut buf)?;
             total_written = total_written.saturating_add(buf.len() as u64);
             if total_written > MAX_ZIP_UNCOMPRESSED {
                 bail!("ZIP 解压总大小超过 50 MB 限制");
@@ -609,7 +634,16 @@ fn extract_zip_to_staging(
     }
 
     if let Some(sub) = subdir_hint.map(str::trim).filter(|s| !s.is_empty()) {
-        let clean_sub = sub.trim_matches('/');
+        let normalized_sub = sub.replace('\\', "/");
+        let clean_sub = normalized_sub.trim_matches('/');
+        if Path::new(clean_sub).components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        }) {
+            bail!("非法的子目录路径：{clean_sub}");
+        }
         let candidate = search_root.join(clean_sub);
         if candidate.is_dir() {
             return Ok(candidate);
@@ -678,26 +712,26 @@ async fn install_from_zip_bytes(
     };
 
     let (fm_name, _, _, _) = read_skill_metadata(&skill_src_dir);
-    let raw_id = explicit_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| fm_name.clone())
-        .or_else(|| {
-            skill_src_dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .filter(|s| !s.starts_with(".staging-"))
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| fallback_name.to_owned());
-
-    let id = match normalize_skill_id(&raw_id) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&staging_parent);
-            return Err(e);
+    let id = if let Some(explicit) = explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
+        match normalize_skill_id(explicit) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&staging_parent);
+                return Err(e);
+            }
         }
+    } else {
+        // 依次尝试 frontmatter name、解压目录名、ZIP/仓库名，避免中文 name 导致安装失败
+        let dir_name = skill_src_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.starts_with(".staging-"));
+        let candidates = [fm_name.as_deref(), dir_name, Some(fallback_name), Some("imported-skill")];
+        candidates
+            .into_iter()
+            .flatten()
+            .find_map(|cand| normalize_skill_id(cand).ok())
+            .unwrap_or_else(|| "imported-skill".to_owned())
     };
 
     let ssot_dir = skills_root.join(&id);
@@ -724,8 +758,8 @@ async fn install_from_zip_bytes(
     };
 
     db.upsert_skill(&row).await?;
-    apply_row_to_targets(home, &row)?;
-    Ok(build_skill_view(home, &row))
+    apply_row_to_targets(skills_root, home, &row)?;
+    Ok(build_skill_view(skills_root, home, &row))
 }
 
 /// 从前端上传的 Base64 ZIP 安装 Skill。
@@ -781,7 +815,14 @@ fn parse_github_spec(
     explicit_branch: Option<&str>,
     explicit_subdir: Option<&str>,
 ) -> anyhow::Result<ParsedGithubSpec> {
-    let trimmed = raw.trim().trim_end_matches('/');
+    let without_suffix = raw
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('/');
+    let trimmed = without_suffix;
     if trimmed.is_empty() {
         bail!("请输入 GitHub 仓库地址（如 owner/repo 或完整 URL）");
     }
@@ -852,7 +893,7 @@ pub async fn install_from_github(
         .build()
         .context("创建 HTTP 客户端失败")?;
 
-    let mut downloaded: Option<(Vec<u8>, String)> = None;
+    let mut downloaded: Option<(Vec<u8>, String, String)> = None;
     let mut last_err = None;
     for branch in &branches_to_try {
         let url = format!(
@@ -860,9 +901,20 @@ pub async fn install_from_github(
             spec.owner, spec.repo, branch
         );
         match client.get(&url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                let bytes = resp.bytes().await.context("读取 GitHub ZIP 响应失败")?;
-                downloaded = Some((bytes.to_vec(), url));
+            Ok(mut resp) if resp.status().is_success() => {
+                if let Some(len) = resp.content_length()
+                    && len > MAX_ZIP_BYTES as u64
+                {
+                    bail!("GitHub 仓库压缩包超过 20 MB 大小限制");
+                }
+                let mut buf = Vec::new();
+                while let Some(chunk) = resp.chunk().await.context("读取 GitHub ZIP 响应失败")? {
+                    if buf.len().saturating_add(chunk.len()) > MAX_ZIP_BYTES {
+                        bail!("GitHub 仓库压缩包超过 20 MB 大小限制");
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                downloaded = Some((buf, url, branch.clone()));
                 break;
             }
             Ok(resp) => {
@@ -874,7 +926,7 @@ pub async fn install_from_github(
         }
     }
 
-    let (zip_bytes, final_url) = downloaded.ok_or_else(|| {
+    let (zip_bytes, final_url, matched_branch) = downloaded.ok_or_else(|| {
         last_err.unwrap_or_else(|| anyhow!("无法从 GitHub 下载仓库压缩包，请检查网络或分支名"))
     })?;
 
@@ -891,7 +943,7 @@ pub async fn install_from_github(
         spec.repo,
         spec.subdir
             .as_deref()
-            .map(|s| format!("/tree/{}/{s}", spec.branch.as_deref().unwrap_or("main")))
+            .map(|s| format!("/tree/{matched_branch}/{s}"))
             .unwrap_or_default()
     );
     tracing::info!(url = %final_url, "installing skill from GitHub archive");
@@ -915,6 +967,7 @@ pub async fn install_from_github(
 /// 切换单个 Skill 在 Claude Code / Codex 中的启用状态并即时同步。
 pub async fn toggle_skill_apps(
     db: &CliManagerDb,
+    skills_root: &Path,
     home: &Path,
     id: &str,
     enabled_claude: bool,
@@ -927,19 +980,23 @@ pub async fn toggle_skill_apps(
     row.enabled_codex = enabled_codex;
     row.updated_at = Utc::now().to_rfc3339();
     db.upsert_skill(&row).await?;
-    apply_row_to_targets(home, &row)?;
-    Ok(Some(build_skill_view(home, &row)))
+    apply_row_to_targets(skills_root, home, &row)?;
+    Ok(Some(build_skill_view(skills_root, home, &row)))
 }
 
 /// 全量重新同步所有已托管 Skill 到目标 CLI 目录。
-pub async fn sync_all_skills(db: &CliManagerDb, home: &Path) -> anyhow::Result<SkillSyncSummary> {
+pub async fn sync_all_skills(
+    db: &CliManagerDb,
+    skills_root: &Path,
+    home: &Path,
+) -> anyhow::Result<SkillSyncSummary> {
     let rows = db.list_skills().await?;
     let mut claude_synced = 0;
     let mut codex_synced = 0;
     let mut removed = 0;
 
     for row in &rows {
-        let src = PathBuf::from(&row.local_dir);
+        let src = resolve_local_dir(skills_root, row);
         let claude_dst = app_skills_dir(home, CliAppId::ClaudeCode).join(&row.id);
         if row.enabled_claude {
             sync_skill_dir(&src, &claude_dst)?;
@@ -959,7 +1016,7 @@ pub async fn sync_all_skills(db: &CliManagerDb, home: &Path) -> anyhow::Result<S
         }
     }
 
-    let skills = list_skills_view(db, home).await?;
+    let skills = list_skills_view(db, skills_root, home).await?;
     Ok(SkillSyncSummary {
         claude_synced,
         codex_synced,
@@ -969,7 +1026,12 @@ pub async fn sync_all_skills(db: &CliManagerDb, home: &Path) -> anyhow::Result<S
 }
 
 /// 删除 Skill：移除 Claude Code / Codex 分发目标、清理 SSOT 目录并删除数据库记录。
-pub async fn delete_skill(db: &CliManagerDb, home: &Path, id: &str) -> anyhow::Result<bool> {
+pub async fn delete_skill(
+    db: &CliManagerDb,
+    skills_root: &Path,
+    home: &Path,
+    id: &str,
+) -> anyhow::Result<bool> {
     let Some(row) = db.get_skill(id).await? else {
         return Ok(false);
     };
@@ -977,7 +1039,8 @@ pub async fn delete_skill(db: &CliManagerDb, home: &Path, id: &str) -> anyhow::R
         let dst = app_skills_dir(home, app).join(&row.id);
         let _ = remove_path_any(&dst);
     }
-    let _ = remove_path_any(Path::new(&row.local_dir));
+    let local_dir = resolve_local_dir(skills_root, &row);
+    let _ = remove_path_any(&local_dir);
     db.delete_skill(id).await
 }
 
@@ -1003,5 +1066,14 @@ mod tests {
         assert_eq!(b.repo, "skills-pack");
         assert_eq!(b.branch.as_deref(), Some("main"));
         assert_eq!(b.subdir.as_deref(), Some("skills/code-review"));
+
+        let c = parse_github_spec(
+            "https://github.com/acme/skills-pack?tab=readme-ov-file#install",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(c.owner, "acme");
+        assert_eq!(c.repo, "skills-pack");
     }
 }

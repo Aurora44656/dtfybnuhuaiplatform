@@ -85,7 +85,7 @@ pub(crate) fn execute_search(
                 "include": ["web_search_call.action.sources"],
                 "stream": false
             });
-            (OPEN_RESPONSES_PROTOCOL, "/responses", payload)
+            (OPEN_RESPONSES_PROTOCOL, "/v1/responses", payload)
         }
         WebSearchMode::DeepSeekResponses => {
             let payload = json!({
@@ -95,7 +95,7 @@ pub(crate) fn execute_search(
                 "tools": [{ "type": "deepseek_web_search" }],
                 "stream": false
             });
-            (OPEN_RESPONSES_PROTOCOL, "/responses", payload)
+            (OPEN_RESPONSES_PROTOCOL, "/v1/responses", payload)
         }
         WebSearchMode::AnthropicMessages => {
             let mut tool = json!({
@@ -114,7 +114,7 @@ pub(crate) fn execute_search(
                 "tools": [tool],
                 "stream": false
             });
-            (ANTHROPIC_PROTOCOL, "/messages", payload)
+            (ANTHROPIC_PROTOCOL, "/v1/messages", payload)
         }
         WebSearchMode::Disabled => unreachable!(),
     };
@@ -252,6 +252,7 @@ pub(crate) fn parse_responses_search_body(
     } else {
         // SSE fallback
         let text = String::from_utf8_lossy(bytes);
+        let mut saw_sse = false;
         for raw_line in text.lines() {
             let line = raw_line.trim();
             let Some(data) = line.strip_prefix("data:") else {
@@ -264,6 +265,7 @@ pub(crate) fn parse_responses_search_body(
             let Ok(event) = serde_json::from_str::<Value>(data) else {
                 continue;
             };
+            saw_sse = true;
             match event.get("type").and_then(Value::as_str) {
                 Some("response.output_text.delta") => {
                     if let Some(delta) = event.get("delta").and_then(Value::as_str) {
@@ -286,6 +288,7 @@ pub(crate) fn parse_responses_search_body(
                 Some("response.completed") => {
                     if let Some(resp) = event.get("response") {
                         let mut scratch = String::new();
+                        let mut completed_calls: u32 = 0;
                         let target_answer = if answer.is_empty() { &mut answer } else { &mut scratch };
                         extract_from_responses_object(
                             resp,
@@ -293,13 +296,20 @@ pub(crate) fn parse_responses_search_body(
                             &mut sources,
                             &mut seen,
                             &mut usage,
-                            &mut search_calls,
+                            &mut completed_calls,
                             max_sources,
                         );
+                        search_calls = search_calls.max(completed_calls);
                     }
                 }
                 _ => {}
             }
+        }
+        if !saw_sse {
+            return Err(common::plugin_error(
+                ErrorKind::Invalid,
+                "responses search response is not valid JSON or SSE",
+            ));
         }
     }
 
@@ -376,7 +386,7 @@ fn extract_from_responses_output_item(
     collect_text: bool,
 ) {
     match item.get("type").and_then(Value::as_str) {
-        Some("web_search_call") => {
+        Some(t) if t.contains("web_search") => {
             *search_calls = search_calls.saturating_add(1);
             if let Some(arr) = item
                 .get("action")
@@ -436,13 +446,85 @@ pub(crate) fn parse_anthropic_search_body(
     max_sources: u32,
 ) -> Result<SearchResponse, PluginError> {
     let max_sources = max_sources as usize;
-    let value: Value = serde_json::from_slice(bytes).map_err(|_| {
-        common::plugin_error(ErrorKind::Invalid, "anthropic search response is not valid JSON")
-    })?;
-
     let mut answer = String::new();
     let mut sources = Vec::new();
     let mut seen = HashMap::new();
+
+    let value: Value = match serde_json::from_slice(bytes) {
+        Ok(v) => v,
+        Err(_) => {
+            // 兼容部分中转站即便收到 stream=false 仍强制返回 Anthropic SSE
+            let text = String::from_utf8_lossy(bytes);
+            let mut saw_sse = false;
+            for raw_line in text.lines() {
+                let Some(data) = raw_line.trim().strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data.is_empty() || data == "[DONE]" {
+                    continue;
+                }
+                let Ok(ev) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
+                saw_sse = true;
+                match ev.get("type").and_then(Value::as_str) {
+                    Some("content_block_delta") => {
+                        if let Some(t) = ev.pointer("/delta/text").and_then(Value::as_str) {
+                            answer.push_str(t);
+                        }
+                        if let Some(c) = ev.pointer("/delta/citation")
+                            && let Some(url) = c.get("url").and_then(Value::as_str)
+                        {
+                            push_source(
+                                &mut sources,
+                                &mut seen,
+                                url,
+                                c.get("title").and_then(Value::as_str),
+                                c.get("cited_text").and_then(Value::as_str),
+                                None,
+                                max_sources,
+                            );
+                        }
+                    }
+                    Some("content_block_start") => {
+                        if let Some(block) = ev.get("content_block")
+                            && block.get("type").and_then(Value::as_str)
+                                == Some("web_search_tool_result")
+                            && let Some(results) = block.get("content").and_then(Value::as_array)
+                        {
+                            for r in results {
+                                if let Some(url) = r.get("url").and_then(Value::as_str) {
+                                    push_source(
+                                        &mut sources,
+                                        &mut seen,
+                                        url,
+                                        r.get("title").and_then(Value::as_str),
+                                        None,
+                                        r.get("page_age").and_then(Value::as_str),
+                                        max_sources,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !saw_sse {
+                return Err(common::plugin_error(
+                    ErrorKind::Invalid,
+                    "anthropic search response is not valid JSON",
+                ));
+            }
+            return Ok(SearchResponse {
+                answer: answer.trim().to_owned(),
+                sources,
+                limitations: Vec::new(),
+                usage: None,
+            });
+        }
+    };
 
     if let Some(content) = value.get("content").and_then(Value::as_array) {
         for block in content {
@@ -596,5 +678,29 @@ mod tests {
                 .web_search_requests,
             1
         );
+    }
+
+    #[test]
+    fn parses_responses_search_sse_without_double_counting_and_rejects_html() {
+        let sse = concat!(
+            r#"data: {"type":"response.output_item.done","item":{"type":"web_search_call","action":{"sources":[{"url":"https://rust-lang.org","title":"Rust"}]}}}"#, "\n",
+            r#"data: {"type":"response.output_text.delta","delta":"Rust 1.x"}"#, "\n",
+            r#"data: {"type":"response.completed","response":{"output":[{"type":"web_search_call","action":{"sources":[{"url":"https://rust-lang.org","title":"Rust"}]}}],"usage":{"input_tokens":10,"output_tokens":5}}}"#, "\n",
+            "data: [DONE]\n"
+        );
+        let res = parse_responses_search_body(sse.as_bytes(), 10).unwrap();
+        assert_eq!(res.answer, "Rust 1.x");
+        assert_eq!(res.sources.len(), 1);
+        assert_eq!(
+            res.usage
+                .as_ref()
+                .unwrap()
+                .server_tool_use
+                .as_ref()
+                .unwrap()
+                .web_search_requests,
+            1
+        );
+        assert!(parse_responses_search_body(b"<html>502 Bad Gateway</html>", 10).is_err());
     }
 }

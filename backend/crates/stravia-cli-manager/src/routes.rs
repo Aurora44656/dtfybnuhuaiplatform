@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
@@ -122,7 +122,15 @@ fn infer_base_url(headers: &HeaderMap) -> String {
     if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
         let host = host.trim();
         if !host.is_empty() {
-            return format!("http://{host}");
+            let scheme = headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(',').next())
+                .map(str::trim)
+                .filter(|s| s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("http"))
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| "http".to_owned());
+            return format!("{scheme}://{host}");
         }
     }
     "http://127.0.0.1:23471".to_owned()
@@ -346,8 +354,8 @@ async fn apply_app_handler(
         Err(err) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     };
 
-    // 先校验参数并完成 token 注入，再创建备份，避免无效请求产生空备份
-    let prepared = match app {
+    // 先完成 token 注入与配置渲染校验，失败直接返回 400 且不产生无用备份快照
+    let rendered_files = match app {
         CliAppId::ClaudeCode => {
             let Some(mut opts) = payload.claude.take() else {
                 return err_response(StatusCode::BAD_REQUEST, "missing `claude` options");
@@ -357,10 +365,10 @@ async fn apply_app_handler(
             {
                 opts.api_key = tok;
             }
-            (
-                vec![claude::settings_path(&home)],
-                Ok::<_, ()>(EitherOpts::Claude(opts)),
-            )
+            match claude::render_apply(&home, &opts) {
+                Ok(files) => files,
+                Err(err) => return err_response(StatusCode::BAD_REQUEST, err.to_string()),
+            }
         }
         CliAppId::Codex => {
             let Some(mut opts) = payload.codex.take() else {
@@ -371,21 +379,17 @@ async fn apply_app_handler(
             {
                 opts.api_key = tok;
             }
-            let mut targets = vec![codex::config_toml_path(&home)];
-            if opts.write_auth_json {
-                targets.push(codex::auth_json_path(&home));
+            match codex::render_apply(&home, &opts) {
+                Ok(files) => files,
+                Err(err) => return err_response(StatusCode::BAD_REQUEST, err.to_string()),
             }
-            (targets, Ok::<_, ()>(EitherOpts::Codex(opts)))
         }
     };
-    enum EitherOpts {
-        Claude(claude::ClaudeCodeOptions),
-        Codex(codex::CodexOptions),
-    }
-    let (target_paths, Ok(opts_enum)) = prepared else {
-        unreachable!();
-    };
 
+    let target_paths: Vec<PathBuf> = rendered_files
+        .iter()
+        .map(|f| PathBuf::from(&f.path))
+        .collect();
     let backup = match create_backup(&db, &state.backup_root, app.as_str(), "apply", &target_paths)
         .await
     {
@@ -393,15 +397,18 @@ async fn apply_app_handler(
         Err(err) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     };
 
-    let files = match opts_enum {
-        EitherOpts::Claude(opts) => claude::apply(&home, &opts),
-        EitherOpts::Codex(opts) => codex::apply(&home, &opts),
-    };
-
-    match files {
-        Ok(files) => Json(ApplyAppResponse { app, backup: backup.into(), files }).into_response(),
-        Err(err) => err_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    for file in &rendered_files {
+        if let Err(err) = crate::backup::atomic_write_string(std::path::Path::new(&file.path), &file.after) {
+            return err_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+        }
     }
+
+    Json(ApplyAppResponse {
+        app,
+        backup: backup.into(),
+        files: rendered_files,
+    })
+    .into_response()
 }
 
 async fn reset_app_handler(
@@ -558,6 +565,7 @@ async fn delete_mcp_handler(
     Path(id): Path<String>,
     Query(query): Query<DeleteMcpQuery>,
 ) -> impl IntoResponse {
+    let id = id.trim_start_matches('/').to_owned();
     let db = match state.db().await {
         Ok(db) => db,
         Err(err) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
@@ -825,7 +833,7 @@ async fn list_skills_handler(State(state): State<Arc<CliManagerState>>) -> impl 
         Ok(h) => h,
         Err(err) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     };
-    match skills::list_skills_view(&db, &home).await {
+    match skills::list_skills_view(&db, &state.skills_root, &home).await {
         Ok(list) => Json(json!({
             "skills": list,
             "skills_root": state.skills_root.display().to_string(),
@@ -849,7 +857,7 @@ async fn get_skill_handler(
         Ok(h) => h,
         Err(err) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     };
-    match skills::get_skill_detail(&db, &home, &id).await {
+    match skills::get_skill_detail(&db, &state.skills_root, &home, &id).await {
         Ok(Some(detail)) => Json(json!({ "skill": detail })).into_response(),
         Ok(None) => err_response(StatusCode::NOT_FOUND, format!("Skill 不存在: {id}")),
         Err(err) => err_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
@@ -946,6 +954,7 @@ async fn toggle_skill_handler(
     };
     match skills::toggle_skill_apps(
         &db,
+        &state.skills_root,
         &home,
         &id,
         payload.enabled_claude,
@@ -968,7 +977,7 @@ async fn sync_skills_handler(State(state): State<Arc<CliManagerState>>) -> impl 
         Ok(h) => h,
         Err(err) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     };
-    match skills::sync_all_skills(&db, &home).await {
+    match skills::sync_all_skills(&db, &state.skills_root, &home).await {
         Ok(res) => Json(res).into_response(),
         Err(err) => err_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
@@ -986,7 +995,7 @@ async fn delete_skill_handler(
         Ok(h) => h,
         Err(err) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     };
-    match skills::delete_skill(&db, &home, &id).await {
+    match skills::delete_skill(&db, &state.skills_root, &home, &id).await {
         Ok(true) => Json(json!({ "deleted": true, "id": id })).into_response(),
         Ok(false) => err_response(StatusCode::NOT_FOUND, format!("Skill 不存在: {id}")),
         Err(err) => err_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
@@ -1006,7 +1015,7 @@ pub fn build_router(state: Arc<CliManagerState>) -> Router {
         .route("/mcp/import", post(import_mcp_handler))
         .route("/mcp/preview", post(preview_mcp_handler))
         .route("/mcp/sync", post(sync_mcp_handler))
-        .route("/mcp/{id}", delete(delete_mcp_handler))
+        .route("/mcp/{*id}", delete(delete_mcp_handler))
         .route("/prompts", get(list_prompts_handler).post(upsert_prompt_handler))
         .route("/prompts/deactivate", post(deactivate_prompt_handler))
         .route("/prompts/import", post(import_prompt_handler))
@@ -1014,7 +1023,7 @@ pub fn build_router(state: Arc<CliManagerState>) -> Router {
         .route("/prompts/{id}/activate", post(activate_prompt_handler))
         .route("/skills", get(list_skills_handler).post(upsert_inline_skill_handler))
         .route("/skills/scan", post(scan_skills_handler))
-        .route("/skills/import-zip", post(import_zip_skill_handler))
+        .route("/skills/import-zip", post(import_zip_skill_handler).layer(DefaultBodyLimit::max(30 * 1024 * 1024)))
         .route("/skills/install-github", post(install_github_skill_handler))
         .route("/skills/sync", post(sync_skills_handler))
         .route("/probe-custom-ua", post(probe_custom_ua_handler))

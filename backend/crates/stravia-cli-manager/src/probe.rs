@@ -227,21 +227,24 @@ fn build_headers(
     let mut headers = HeaderMap::new();
     headers.insert("content-type", HeaderValue::from_static("application/json"));
 
-    if !api_key.trim().is_empty() {
-        match protocol {
-            WireProtocol::AnthropicMessages => {
-                if let Ok(v) = HeaderValue::from_str(api_key.trim()) {
-                    headers.insert(HeaderName::from_static("x-api-key"), v);
-                }
-                headers.insert(
-                    HeaderName::from_static("anthropic-version"),
-                    HeaderValue::from_static("2023-06-01"),
-                );
+    let trimmed_key = api_key.trim();
+    match protocol {
+        WireProtocol::AnthropicMessages => {
+            if !trimmed_key.is_empty()
+                && let Ok(v) = HeaderValue::from_str(trimmed_key)
+            {
+                headers.insert(HeaderName::from_static("x-api-key"), v);
             }
-            WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses => {
-                if let Ok(v) = HeaderValue::from_str(&format!("Bearer {}", api_key.trim())) {
-                    headers.insert(reqwest::header::AUTHORIZATION, v);
-                }
+            headers.insert(
+                HeaderName::from_static("anthropic-version"),
+                HeaderValue::from_static("2023-06-01"),
+            );
+        }
+        WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses => {
+            if !trimmed_key.is_empty()
+                && let Ok(v) = HeaderValue::from_str(&format!("Bearer {trimmed_key}"))
+            {
+                headers.insert(reqwest::header::AUTHORIZATION, v);
             }
         }
     }
@@ -284,27 +287,54 @@ fn build_headers(
     (headers, resolved_ua)
 }
 
+fn is_version_segment(segment: &str) -> bool {
+    let Some(rest) = segment.strip_prefix('v') else {
+        return false;
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && rest[digits..].bytes().all(|b| b.is_ascii_lowercase())
+}
+
+fn ends_with_version_segment(base: &str) -> bool {
+    let path_part = match base.find("://") {
+        Some(idx) => match base[idx + 3..].find('/') {
+            Some(slash) => &base[idx + 3 + slash..],
+            None => "",
+        },
+        None => base,
+    };
+    path_part
+        .rsplit('/')
+        .find(|seg| !seg.is_empty())
+        .is_some_and(is_version_segment)
+}
+
 fn endpoint_url(base_url: &str, protocol: WireProtocol) -> String {
     let base = base_url.trim().trim_end_matches('/');
+    let has_version = ends_with_version_segment(base);
     match protocol {
         WireProtocol::OpenAiResponses => {
             if base.ends_with("/responses") {
                 base.to_owned()
-            } else {
+            } else if has_version {
                 format!("{base}/responses")
+            } else {
+                format!("{base}/v1/responses")
             }
         }
         WireProtocol::OpenAiChat => {
             if base.ends_with("/chat/completions") {
                 base.to_owned()
-            } else {
+            } else if has_version {
                 format!("{base}/chat/completions")
+            } else {
+                format!("{base}/v1/chat/completions")
             }
         }
         WireProtocol::AnthropicMessages => {
             if base.ends_with("/messages") {
                 base.to_owned()
-            } else if base.ends_with("/v1") {
+            } else if has_version {
                 format!("{base}/messages")
             } else {
                 format!("{base}/v1/messages")
@@ -322,19 +352,24 @@ struct ParsedResponse {
 
 fn collect_signals_from_value(val: &Value, out: &mut ParsedResponse) {
     // 1. OpenAI Responses 格式
-    if let Some(t) = val.get("output_text").and_then(Value::as_str) {
+    if out.text.is_empty()
+        && let Some(t) = val.get("output_text").and_then(Value::as_str)
+    {
         out.text.push_str(t);
     }
-    if let Some(delta) = val.get("delta").and_then(Value::as_str) {
+    let ev_type_opt = val.get("type").and_then(Value::as_str);
+    if ev_type_opt == Some("response.output_text.delta")
+        && let Some(delta) = val.get("delta").and_then(Value::as_str)
+    {
         out.text.push_str(delta);
     }
-    if let Some(ev_type) = val.get("type").and_then(Value::as_str) {
+    if let Some(ev_type) = ev_type_opt {
         if ev_type.contains("web_search") {
             out.saw_web_search = true;
         }
         if ev_type == "response.output_item.added" || ev_type == "response.output_item.done" {
             if let Some(item_type) = val.pointer("/item/type").and_then(Value::as_str) {
-                if item_type == "web_search_call" {
+                if item_type.contains("web_search") {
                     out.saw_web_search = true;
                 } else if item_type == "function_call" {
                     out.saw_tool_call = true;
@@ -360,14 +395,17 @@ fn collect_signals_from_value(val: &Value, out: &mut ParsedResponse) {
     {
         for item in output_arr {
             let itype = item.get("type").and_then(Value::as_str).unwrap_or("");
-            if itype == "web_search_call" {
+            if itype.contains("web_search") {
                 out.saw_web_search = true;
             } else if itype == "function_call" {
                 out.saw_tool_call = true;
             }
             if let Some(content) = item.get("content").and_then(Value::as_array) {
+                let collect_text = ev_type_opt != Some("response.completed") || out.text.is_empty();
                 for part in content {
-                    if let Some(txt) = part.get("text").and_then(Value::as_str) {
+                    if collect_text
+                        && let Some(txt) = part.get("text").and_then(Value::as_str)
+                    {
                         out.text.push_str(txt);
                     }
                     if let Some(anns) = part.get("annotations").and_then(Value::as_array)
@@ -470,33 +508,42 @@ fn truncate_excerpt(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn build_probe_payload(kind: ProbeKind, protocol: WireProtocol, model: &str) -> Value {
+fn build_probe_payload(kind: ProbeKind, protocol: WireProtocol, model: &str, search_tool_type: &str) -> Value {
     match (kind, protocol) {
         (ProbeKind::Basic, WireProtocol::OpenAiResponses) => json!({
             "model": model,
+            "instructions": "You are a concise assistant.",
             "input": "Reply with exactly: OK",
-            "max_output_tokens": 32,
+            "max_output_tokens": 256,
             "stream": false
         }),
         (ProbeKind::Basic, WireProtocol::OpenAiChat) => json!({
             "model": model,
             "messages": [{ "role": "user", "content": "Reply with exactly: OK" }],
-            "max_tokens": 32,
+            "max_tokens": 256,
             "stream": false
         }),
         (ProbeKind::Basic, WireProtocol::AnthropicMessages) => json!({
             "model": model,
-            "max_tokens": 32,
+            "max_tokens": 256,
             "messages": [{ "role": "user", "content": "Reply with exactly: OK" }]
         }),
 
-        (ProbeKind::WebSearch, WireProtocol::OpenAiResponses) => json!({
-            "model": model,
-            "tools": [{ "type": "web_search" }],
-            "input": "Use web search to find the current latest stable version of Rust programming language and reply in one short sentence.",
-            "max_output_tokens": 160,
-            "stream": false
-        }),
+        (ProbeKind::WebSearch, WireProtocol::OpenAiResponses) => {
+            let mut payload = json!({
+                "model": model,
+                "instructions": "You MUST use the web search tool to answer the user's question concisely.",
+                "tools": [{ "type": search_tool_type }],
+                "tool_choice": "auto",
+                "input": "Use web search to find the current latest stable version of Rust programming language and reply in one short sentence.",
+                "max_output_tokens": 512,
+                "stream": false
+            });
+            if search_tool_type == "web_search" {
+                payload["include"] = json!(["web_search_call.action.sources"]);
+            }
+            payload
+        }
         (ProbeKind::WebSearch, WireProtocol::OpenAiChat) => json!({
             "model": model,
             "web_search_options": {},
@@ -504,12 +551,12 @@ fn build_probe_payload(kind: ProbeKind, protocol: WireProtocol, model: &str) -> 
                 "role": "user",
                 "content": "Use web search to find the current latest stable version of Rust programming language and reply in one short sentence."
             }],
-            "max_tokens": 160,
+            "max_tokens": 512,
             "stream": false
         }),
         (ProbeKind::WebSearch, WireProtocol::AnthropicMessages) => json!({
             "model": model,
-            "max_tokens": 200,
+            "max_tokens": 512,
             "tools": [{
                 "type": "web_search_20250305",
                 "name": "web_search",
@@ -523,6 +570,7 @@ fn build_probe_payload(kind: ProbeKind, protocol: WireProtocol, model: &str) -> 
 
         (ProbeKind::Vision, WireProtocol::OpenAiResponses) => json!({
             "model": model,
+            "instructions": "You are a concise vision assistant.",
             "input": [{
                 "role": "user",
                 "content": [
@@ -530,7 +578,7 @@ fn build_probe_payload(kind: ProbeKind, protocol: WireProtocol, model: &str) -> 
                     { "type": "input_image", "image_url": format!("data:image/png;base64,{RED_PNG_8X8_BASE64}") }
                 ]
             }],
-            "max_output_tokens": 32,
+            "max_output_tokens": 256,
             "stream": false
         }),
         (ProbeKind::Vision, WireProtocol::OpenAiChat) => json!({
@@ -542,12 +590,12 @@ fn build_probe_payload(kind: ProbeKind, protocol: WireProtocol, model: &str) -> 
                     { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{RED_PNG_8X8_BASE64}") } }
                 ]
             }],
-            "max_tokens": 32,
+            "max_tokens": 256,
             "stream": false
         }),
         (ProbeKind::Vision, WireProtocol::AnthropicMessages) => json!({
             "model": model,
-            "max_tokens": 32,
+            "max_tokens": 256,
             "messages": [{
                 "role": "user",
                 "content": [
@@ -569,6 +617,7 @@ fn build_probe_payload(kind: ProbeKind, protocol: WireProtocol, model: &str) -> 
 
         (ProbeKind::ToolCalling, WireProtocol::OpenAiResponses) => json!({
             "model": model,
+            "instructions": "You are a helpful assistant that calls tools when requested.",
             "tools": [{
                 "type": "function",
                 "name": "get_weather",
@@ -581,7 +630,7 @@ fn build_probe_payload(kind: ProbeKind, protocol: WireProtocol, model: &str) -> 
             }],
             "tool_choice": "required",
             "input": "Call get_weather for Tokyo.",
-            "max_output_tokens": 80,
+            "max_output_tokens": 256,
             "stream": false
         }),
         (ProbeKind::ToolCalling, WireProtocol::OpenAiChat) => json!({
@@ -600,12 +649,12 @@ fn build_probe_payload(kind: ProbeKind, protocol: WireProtocol, model: &str) -> 
             }],
             "tool_choice": "auto",
             "messages": [{ "role": "user", "content": "Call get_weather for Tokyo." }],
-            "max_tokens": 80,
+            "max_tokens": 256,
             "stream": false
         }),
         (ProbeKind::ToolCalling, WireProtocol::AnthropicMessages) => json!({
             "model": model,
-            "max_tokens": 120,
+            "max_tokens": 256,
             "tools": [{
                 "name": "get_weather",
                 "description": "Get current weather for a city",
@@ -631,10 +680,11 @@ async fn run_single_probe(
     custom_ua: Option<&str>,
     extra_headers_raw: Option<&str>,
     model: &str,
+    search_tool_type: &str,
 ) -> ProbeItemResult {
     let url = endpoint_url(base_url, protocol);
     let (headers, _) = build_headers(protocol, api_key, preset_name, custom_ua, extra_headers_raw);
-    let payload = build_probe_payload(kind, protocol, model);
+    let payload = build_probe_payload(kind, protocol, model, search_tool_type);
     let started = Instant::now();
 
     let resp = match client
@@ -797,13 +847,14 @@ pub async fn run_custom_ua_probe(
             .map(str::trim)
             .is_none_or(str::is_empty);
         if form_key_empty {
-            let mut key = saved.api_key.trim().to_owned();
-            if key.is_empty()
-                && let Ok(Value::Object(creds)) =
-                    serde_json::from_str::<Value>(&saved.adapter_credentials)
-                && let Some(k) = creds.get("apiKey").and_then(Value::as_str)
-            {
-                key = k.trim().to_owned();
+            // 与 stravia-admin 保持一致：优先读取 adapter_credentials["apiKey"]，旧版 saved.api_key 仅作兜底。
+            let mut key = serde_json::from_str::<Value>(&saved.adapter_credentials)
+                .ok()
+                .and_then(|v| v.get("apiKey").and_then(Value::as_str).map(|s| s.trim().to_owned()))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_default();
+            if key.is_empty() {
+                key = saved.api_key.trim().to_owned();
             }
             if !key.is_empty() {
                 req.api_key = Some(key);
@@ -856,10 +907,11 @@ pub async fn run_custom_ua_probe(
         .trim()
         .to_owned();
     let main_protocol = WireProtocol::from_mode(&protocol_mode_str);
-    let search_protocol = match req.web_search_mode.as_deref().map(str::trim) {
-        Some("openai-responses" | "deepseek-responses") => WireProtocol::OpenAiResponses,
-        Some("anthropic-messages") => WireProtocol::AnthropicMessages,
-        _ => main_protocol,
+    let (search_protocol, search_tool_type) = match req.web_search_mode.as_deref().map(str::trim) {
+        Some("deepseek-responses") => (WireProtocol::OpenAiResponses, "deepseek_web_search"),
+        Some("openai-responses") => (WireProtocol::OpenAiResponses, "web_search"),
+        Some("anthropic-messages") => (WireProtocol::AnthropicMessages, "web_search_20250305"),
+        _ => (main_protocol, "web_search"),
     };
 
     let preset_name = req
@@ -918,6 +970,7 @@ pub async fn run_custom_ua_probe(
                 cua.as_deref(),
                 eh.as_deref(),
                 &m,
+                search_tool_type,
             )
             .await
         }));
@@ -936,4 +989,64 @@ pub async fn run_custom_ua_probe(
         resolved_user_agent,
         results,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_url_matches_platform_version_segment_rules() {
+        // 无版本段时统一补 /v1，与宿主 stravia-vendor-platform::urls::endpoint_url 一致
+        assert_eq!(
+            endpoint_url("https://88token.vip", WireProtocol::OpenAiChat),
+            "https://88token.vip/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint_url("https://88token.vip/", WireProtocol::OpenAiResponses),
+            "https://88token.vip/v1/responses"
+        );
+        assert_eq!(
+            endpoint_url("https://88token.vip", WireProtocol::AnthropicMessages),
+            "https://88token.vip/v1/messages"
+        );
+
+        // 末尾含任意版本段（v1 / v4 / v1beta）时不重复拼接 /v1
+        assert_eq!(
+            endpoint_url("https://88token.vip/v1", WireProtocol::OpenAiChat),
+            "https://88token.vip/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint_url("https://open.bigmodel.cn/api/paas/v4", WireProtocol::OpenAiChat),
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+        );
+        assert_eq!(
+            endpoint_url("https://relay.example.com/v1beta/", WireProtocol::AnthropicMessages),
+            "https://relay.example.com/v1beta/messages"
+        );
+
+        // 已含完整端点后缀时保持原样
+        assert_eq!(
+            endpoint_url("https://relay.example.com/custom/responses", WireProtocol::OpenAiResponses),
+            "https://relay.example.com/custom/responses"
+        );
+    }
+
+    #[test]
+    fn anthropic_headers_always_include_version_even_without_api_key() {
+        let (headers, _) = build_headers(
+            WireProtocol::AnthropicMessages,
+            "",
+            "claude-code",
+            None,
+            None,
+        );
+        assert_eq!(
+            headers
+                .get("anthropic-version")
+                .and_then(|v| v.to_str().ok()),
+            Some("2023-06-01")
+        );
+        assert!(headers.get("x-api-key").is_none());
+    }
 }

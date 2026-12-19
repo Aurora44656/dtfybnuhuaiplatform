@@ -147,16 +147,16 @@ async function handleSave(syncNow: boolean): Promise<void> {
               args: parseArgs(formArgsText),
               env: parseKv(formEnvText),
               cwd: formCwd.trim() || null,
-              startup_timeout_sec: Number.isFinite(startupSec) && startupSec ? startupSec : null,
-              tool_timeout_sec: Number.isFinite(toolSec) && toolSec ? toolSec : null,
+              startup_timeout_sec: startupSec !== null && Number.isInteger(startupSec) && startupSec > 0 ? startupSec : null,
+              tool_timeout_sec: toolSec !== null && Number.isInteger(toolSec) && toolSec > 0 ? toolSec : null,
             }
           : {
               type: formTransport,
               url: formUrl.trim(),
               headers: parseKv(formHeadersText),
               bearer_token_env_var: formBearerEnv.trim() || null,
-              startup_timeout_sec: Number.isFinite(startupSec) && startupSec ? startupSec : null,
-              tool_timeout_sec: Number.isFinite(toolSec) && toolSec ? toolSec : null,
+              startup_timeout_sec: startupSec !== null && Number.isInteger(startupSec) && startupSec > 0 ? startupSec : null,
+              tool_timeout_sec: toolSec !== null && Number.isInteger(toolSec) && toolSec > 0 ? toolSec : null,
             },
     }
     await cliManagerApi.upsertMcp(payload)
@@ -435,12 +435,14 @@ async function handleSync(): Promise<void> {
               <span class="text-muted-foreground">Claude</span>
               <Switch
                 checked={item.enabled_claude}
+                disabled={busy}
                 onCheckedChange={(v) => toggleApp(item, 'claude', v)} />
             </label>
             <label class="flex items-center gap-2">
               <span class="text-muted-foreground">Codex</span>
               <Switch
                 checked={item.enabled_codex}
+                disabled={busy}
                 onCheckedChange={(v) => toggleApp(item, 'codex', v)} />
             </label>
             <div class="flex items-center gap-1">

@@ -132,6 +132,53 @@ mod tests {
     }
 
     #[test]
+    fn codex_reset_preserves_unrelated_auth_json_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let codex_dir = home.join(".codex");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        // 用户原本在 auth.json 中保存了官方/第三方 OPENAI_API_KEY
+        std::fs::write(
+            codex_dir.join("auth.json"),
+            r#"{"OPENAI_API_KEY": "sk-user-own-official-key"}"#,
+        )
+        .unwrap();
+
+        // 默认模式（write_auth_json = false）写入 Stravia 配置
+        let opts = codex::CodexOptions {
+            base_url: "http://127.0.0.1:23471/v1".into(),
+            api_key: "sk-stravia-gateway-token".into(),
+            provider_name: "stravia".into(),
+            model: "gpt-5".into(),
+            reasoning_effort: String::new(),
+            web_search: "disabled".into(),
+            wire_api: "responses".into(),
+            disable_response_storage: true,
+            approval_policy: String::new(),
+            sandbox_mode: String::new(),
+            write_auth_json: false,
+        };
+        codex::apply(home, &opts).unwrap();
+
+        // 重置 Stravia 后，用户自己的 auth.json OPENAI_API_KEY 必须完整保留
+        let previews = codex::reset(home).unwrap();
+        assert_eq!(previews.len(), 1, "should not modify unrelated auth.json");
+        let auth_after = std::fs::read_to_string(codex_dir.join("auth.json")).unwrap();
+        assert!(auth_after.contains("sk-user-own-official-key"));
+
+        // 若曾启用 write_auth_json = true，重置时则应正常清理 OPENAI_API_KEY
+        let opts_with_auth = codex::CodexOptions {
+            write_auth_json: true,
+            ..opts
+        };
+        codex::apply(home, &opts_with_auth).unwrap();
+        let previews2 = codex::reset(home).unwrap();
+        assert_eq!(previews2.len(), 2, "should strip Stravia-managed OPENAI_API_KEY");
+        let auth_after2 = std::fs::read_to_string(codex_dir.join("auth.json")).unwrap();
+        assert!(!auth_after2.contains("OPENAI_API_KEY"));
+    }
+
+    #[test]
     fn codex_preserves_mcp_servers_and_links_web_search_default() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
@@ -413,7 +460,7 @@ url = "https://mcp.example.com/sse"
         assert!(skills_root.join("my-local-skill").join("SKILL.md").is_file());
 
         // 2. Toggle local skill onto Codex as well
-        let toggled = crate::skills::toggle_skill_apps(&db, &home, "my-local-skill", true, true)
+        let toggled = crate::skills::toggle_skill_apps(&db, &skills_root, &home, "my-local-skill", true, true)
             .await
             .unwrap()
             .unwrap();
@@ -473,12 +520,54 @@ url = "https://mcp.example.com/sse"
         assert!(from_zip.codex_status.installed);
 
         // 5. Delete ZIP skill -> removed from both CLIs and SSOT
-        let deleted = crate::skills::delete_skill(&db, &home, "sql-tuning")
+        let deleted = crate::skills::delete_skill(&db, &skills_root, &home, "sql-tuning")
             .await
             .unwrap();
         assert!(deleted);
         assert!(!home.join(".claude").join("skills").join("sql-tuning").exists());
         assert!(!home.join(".codex").join("skills").join("sql-tuning").exists());
         assert!(!skills_root.join("sql-tuning").exists());
+    }
+
+    #[tokio::test]
+    async fn skills_zip_with_chinese_frontmatter_name_falls_back_to_ascii_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let skills_root = data_dir.join("cli_skills");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let db = CliManagerDb::open(&data_dir).await.unwrap();
+
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("humanizer-zh/SKILL.md", opts).unwrap();
+            std::io::Write::write_all(
+                &mut zw,
+                "---\nname: 中文润色助手\ndescription: 去除空话\n---\n# 正文\n".as_bytes(),
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(buf.into_inner());
+        let installed = crate::skills::install_from_zip(
+            &db,
+            &skills_root,
+            &home,
+            crate::skills::ZipInstallInput {
+                id: None,
+                filename: Some("humanizer-zh.zip".into()),
+                zip_base64: b64,
+                enabled_claude: true,
+                enabled_codex: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(installed.id, "humanizer-zh");
+        assert_eq!(installed.name, "中文润色助手");
+        assert!(installed.claude_status.installed);
     }
 }

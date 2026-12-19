@@ -1466,11 +1466,25 @@ fn write_snapshot_atomic(path: &Path, snapshot: &PersistedSnapshot) -> Result<()
     }
     let bytes = serde_json::to_vec(snapshot)
         .map_err(|e| format!("failed to serialize token audit snapshot: {e}"))?;
-    let tmp_path = path.with_extension("json.tmp");
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("token-audit-snapshot.json");
+    let tmp_path = path.with_file_name(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4().simple()));
     fs::write(&tmp_path, &bytes)
         .map_err(|e| format!("failed to write token audit temp snapshot: {e}"))?;
-    fs::rename(&tmp_path, path)
-        .map_err(|e| format!("failed to commit token audit snapshot: {e}"))?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        if path.exists() {
+            let _ = fs::remove_file(path);
+            if let Err(err2) = fs::rename(&tmp_path, path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("failed to commit token audit snapshot: {err2}"));
+            }
+        } else {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("failed to commit token audit snapshot: {err}"));
+        }
+    }
     Ok(())
 }
 

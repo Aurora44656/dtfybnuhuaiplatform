@@ -104,7 +104,10 @@ pub async fn upsert_prompt(
 
     let existing = db.get_prompt(&id).await?;
     let (is_active, created_at) = match existing {
-        Some(row) => (row.is_active, row.created_at),
+        Some(row) => (
+            row.is_active && row.app == input.app.as_str(),
+            row.created_at,
+        ),
         None => (false, now.clone()),
     };
 

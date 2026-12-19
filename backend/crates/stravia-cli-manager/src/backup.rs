@@ -54,6 +54,30 @@ pub fn atomic_write_string(path: &Path, content: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 兼容便携版整包迁移：若数据库中记录的旧绝对路径已不存在，自动按当前 `backup_root/<app>/<snapshot>` 解析。
+fn resolve_backup_dir(backup_root: &Path, record: &BackupRecord) -> PathBuf {
+    let recorded = PathBuf::from(&record.backup_dir);
+    if recorded.is_dir() {
+        return recorded;
+    }
+    if let Some(folder) = recorded
+        .file_name()
+        .or_else(|| {
+            record
+                .backup_dir
+                .rsplit(['/', '\\'])
+                .find(|s| !s.is_empty())
+                .map(std::ffi::OsStr::new)
+        })
+    {
+        let relocated = backup_root.join(&record.app).join(folder);
+        if relocated.is_dir() {
+            return relocated;
+        }
+    }
+    recorded
+}
+
 /// 写入前对目标文件组创建快照并记录到 `cli_manager.db`，超限时自动清理旧备份。
 pub async fn create_backup(
     db: &CliManagerDb,
@@ -103,7 +127,8 @@ pub async fn create_backup(
     let existing = db.list_backups(Some(app), 100).await?;
     if existing.len() > MAX_BACKUPS_PER_APP {
         for old in &existing[MAX_BACKUPS_PER_APP..] {
-            let _ = std::fs::remove_dir_all(&old.backup_dir);
+            let old_dir = resolve_backup_dir(backup_root, old);
+            let _ = std::fs::remove_dir_all(&old_dir);
             let _ = db.delete_backup(&old.id).await;
         }
     }
@@ -125,7 +150,7 @@ pub async fn restore_backup(
     let target_paths: Vec<PathBuf> = files.iter().map(|f| PathBuf::from(&f.original_path)).collect();
 
     // 先把待恢复快照内容全部读入内存，避免 pre_restore 轮转清理最旧快照时误删当前正在恢复的目录
-    let dir = PathBuf::from(&record.backup_dir);
+    let dir = resolve_backup_dir(backup_root, &record);
     let mut staged: Vec<(BackedUpFile, Option<String>)> = Vec::with_capacity(files.len());
     for entry in files {
         let content = if entry.existed {
