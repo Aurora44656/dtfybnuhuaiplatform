@@ -1389,6 +1389,40 @@ export interface CodexOptions {
   disable_response_storage: boolean
   approval_policy: string
   sandbox_mode: string
+  write_auth_json?: boolean
+}
+
+export type CustomUaProbeKind = 'basic' | 'web_search' | 'vision' | 'tool_calling'
+export type CustomUaProbeStatus = 'supported' | 'degraded' | 'unsupported' | 'error'
+
+export interface CustomUaProbeRequest {
+  provider_id?: string | null
+  base_url: string
+  api_key?: string | null
+  protocol_mode?: string | null
+  user_agent_preset?: string | null
+  custom_user_agent?: string | null
+  extra_headers?: string | null
+  web_search_mode?: string | null
+  model: string
+  tests?: CustomUaProbeKind[]
+}
+
+export interface CustomUaProbeItemResult {
+  kind: CustomUaProbeKind
+  status: CustomUaProbeStatus
+  http_status: number | null
+  latency_ms: number
+  endpoint: string
+  summary: string
+  detail: string | null
+}
+
+export interface CustomUaProbeResponse {
+  model: string
+  protocol_mode: string
+  resolved_user_agent: string
+  results: CustomUaProbeItemResult[]
 }
 
 export interface CliAppStatusSummary {
@@ -1636,4 +1670,6 @@ export const cliManagerApi = {
     ),
   deleteSkill: (id: string) =>
     request<{ deleted: boolean; id: string }>('DELETE', `/cli-manager/skills/${encodeURIComponent(id)}`),
+  probeCustomUa: (payload: CustomUaProbeRequest) =>
+    request<CustomUaProbeResponse>('POST', '/cli-manager/probe-custom-ua', payload),
 }

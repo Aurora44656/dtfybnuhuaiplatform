@@ -155,18 +155,19 @@ args = ["-y", "custom-mcp"]
     assert_eq!(apply_resp.status(), StatusCode::OK);
     let apply_json: Value = apply_resp.json().await.unwrap();
     assert_eq!(apply_json["app"], "codex");
-    assert_eq!(apply_json["files"].as_array().unwrap().len(), 2);
+    // 默认模式仅修改 config.toml，不创建多余的 auth.json
+    assert_eq!(apply_json["files"].as_array().unwrap().len(), 1);
 
     let toml_after_apply = std::fs::read_to_string(codex_dir.join("config.toml")).unwrap();
     assert!(toml_after_apply.contains("model_provider = \"my-relay\""));
     assert!(toml_after_apply.contains("[model_providers.my-relay]"));
+    assert!(toml_after_apply.contains("experimental_bearer_token = \"sk-stravia-test-key\""));
     assert!(toml_after_apply.contains("web_search = \"live\""));
     assert!(toml_after_apply.contains("[mcp_servers.user_handwritten]"));
-
-    let auth_after_apply: Value =
-        serde_json::from_str(&std::fs::read_to_string(codex_dir.join("auth.json")).unwrap())
-            .unwrap();
-    assert_eq!(auth_after_apply["OPENAI_API_KEY"], "sk-stravia-test-key");
+    assert!(
+        !codex_dir.join("auth.json").exists(),
+        "默认免 auth.json 模式下不应凭空创建 auth.json"
+    );
 
     // 5. POST /apps/codex/reset -> 自定义 provider "my-relay" 必须被清除，手写 MCP 必须保留
     let reset_resp = srv
@@ -539,4 +540,149 @@ async fn e2e_stage3_skills_scan_inline_zip_slip_and_sync() {
     assert_eq!(del_resp.status(), StatusCode::OK);
     assert!(!home.join(".claude/skills/zip-skill").exists());
     assert!(!home.join(".codex/skills/zip-skill").exists());
+}
+
+
+/// 案例 4（Custom UA 渠道模型能力探测 E2E）：
+/// 启动本地模拟中转站，校验 POST /probe-custom-ua 能正确发送官方预设 UA/伴随头，
+/// 并准确识别 basic / web_search（支持与静默忽略两种场景）/ vision / tool_calling 四项能力。
+#[tokio::test]
+async fn e2e_custom_ua_capability_probe() {
+    use axum::http::HeaderMap;
+    use axum::routing::post;
+    use axum::{Json, Router};
+
+    async fn mock_responses(headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
+        let ua = headers
+            .get("user-agent")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ua.contains("codex-tui/"), "应携带 Codex 官方预设 UA，实际: {ua}");
+        assert_eq!(
+            headers.get("originator").and_then(|v| v.to_str().ok()),
+            Some("codex-tui")
+        );
+
+        let has_web_search = body
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|t| t.get("type").and_then(Value::as_str) == Some("web_search")));
+        let has_function_tool = body
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|t| t.get("type").and_then(Value::as_str) == Some("function")));
+        let has_image = body.to_string().contains("input_image");
+
+        if has_web_search {
+            if body.get("model").and_then(Value::as_str) == Some("gpt-no-search") {
+                // 模拟中转站静默忽略搜索工具，仅返回纯文本
+                return Json(json!({
+                    "id": "resp_nos",
+                    "output": [{
+                        "type": "message",
+                        "content": [{ "type": "output_text", "text": "Rust 1.80 is stable." }]
+                    }]
+                }));
+            }
+            return Json(json!({
+                "id": "resp_ws",
+                "output": [
+                    { "type": "web_search_call", "status": "completed" },
+                    {
+                        "type": "message",
+                        "content": [{
+                            "type": "output_text",
+                            "text": "Latest Rust is 1.90.",
+                            "annotations": [{ "type": "url_citation", "url": "https://www.rust-lang.org" }]
+                        }]
+                    }
+                ]
+            }));
+        }
+
+        if has_function_tool {
+            return Json(json!({
+                "id": "resp_tool",
+                "output": [{
+                    "type": "function_call",
+                    "name": "get_weather",
+                    "arguments": "{\"city\":\"Tokyo\"}"
+                }]
+            }));
+        }
+
+        if has_image {
+            return Json(json!({
+                "id": "resp_vis",
+                "output": [{
+                    "type": "message",
+                    "content": [{ "type": "output_text", "text": "red" }]
+                }]
+            }));
+        }
+
+        Json(json!({
+            "id": "resp_ok",
+            "output": [{
+                "type": "message",
+                "content": [{ "type": "output_text", "text": "OK" }]
+            }]
+        }))
+    }
+
+    let mock_router = Router::new().route("/v1/responses", post(mock_responses));
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_handle = tokio::spawn(async move {
+        axum::serve(mock_listener, mock_router).await.unwrap();
+    });
+
+    let srv = spawn_test_server().await;
+
+    // 1. 全能力均支持的模型
+    let resp = srv
+        .client
+        .post(format!("{}/probe-custom-ua", srv.base_url))
+        .json(&json!({
+            "base_url": format!("http://{mock_addr}/v1"),
+            "api_key": "sk-relay-demo",
+            "protocol_mode": "openai-responses",
+            "user_agent_preset": "codex",
+            "web_search_mode": "openai-responses",
+            "model": "gpt-5.4",
+            "tests": ["basic", "web_search", "vision", "tool_calling"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert!(body["resolved_user_agent"].as_str().unwrap().contains("codex-tui/"));
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 4);
+    for item in results {
+        assert_eq!(item["status"], "supported", "意外结果: {item}");
+    }
+
+    // 2. 模拟静默忽略搜索工具的中转模型 -> web_search 应判定为 degraded
+    let resp2 = srv
+        .client
+        .post(format!("{}/probe-custom-ua", srv.base_url))
+        .json(&json!({
+            "base_url": format!("http://{mock_addr}/v1"),
+            "api_key": "sk-relay-demo",
+            "protocol_mode": "openai-responses",
+            "user_agent_preset": "codex",
+            "web_search_mode": "openai-responses",
+            "model": "gpt-no-search",
+            "tests": ["web_search"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let body2: Value = resp2.json().await.unwrap();
+    assert_eq!(body2["results"][0]["status"], "degraded");
+
+    mock_handle.abort();
 }

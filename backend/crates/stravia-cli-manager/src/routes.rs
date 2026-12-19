@@ -14,6 +14,7 @@ use stravia_core::db::models::RoutePurpose;
 
 use crate::backup::{BackedUpFile, create_backup, restore_backup};
 use crate::mcp;
+use crate::probe;
 use crate::prompts;
 use crate::skills;
 use crate::config_writer::{
@@ -370,10 +371,11 @@ async fn apply_app_handler(
             {
                 opts.api_key = tok;
             }
-            (
-                vec![codex::config_toml_path(&home), codex::auth_json_path(&home)],
-                Ok::<_, ()>(EitherOpts::Codex(opts)),
-            )
+            let mut targets = vec![codex::config_toml_path(&home)];
+            if opts.write_auth_json {
+                targets.push(codex::auth_json_path(&home));
+            }
+            (targets, Ok::<_, ()>(EitherOpts::Codex(opts)))
         }
     };
     enum EitherOpts {
@@ -420,7 +422,14 @@ async fn reset_app_handler(
 
     let target_paths: Vec<PathBuf> = match app {
         CliAppId::ClaudeCode => vec![claude::settings_path(&home)],
-        CliAppId::Codex => vec![codex::config_toml_path(&home), codex::auth_json_path(&home)],
+        CliAppId::Codex => {
+            let mut v = vec![codex::config_toml_path(&home)];
+            let auth = codex::auth_json_path(&home);
+            if auth.exists() {
+                v.push(auth);
+            }
+            v
+        }
     };
     let backup = match create_backup(&db, &state.backup_root, app.as_str(), "reset", &target_paths)
         .await
@@ -1008,7 +1017,18 @@ pub fn build_router(state: Arc<CliManagerState>) -> Router {
         .route("/skills/import-zip", post(import_zip_skill_handler))
         .route("/skills/install-github", post(install_github_skill_handler))
         .route("/skills/sync", post(sync_skills_handler))
+        .route("/probe-custom-ua", post(probe_custom_ua_handler))
         .route("/skills/{id}", get(get_skill_handler).delete(delete_skill_handler))
         .route("/skills/{id}/toggle", post(toggle_skill_handler))
         .with_state(state)
+}
+
+async fn probe_custom_ua_handler(
+    State(state): State<Arc<CliManagerState>>,
+    Json(payload): Json<probe::CustomUaProbeRequest>,
+) -> impl IntoResponse {
+    match probe::run_custom_ua_probe(&state.gateway, payload).await {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => err_response(StatusCode::BAD_REQUEST, err.to_string()),
+    }
 }

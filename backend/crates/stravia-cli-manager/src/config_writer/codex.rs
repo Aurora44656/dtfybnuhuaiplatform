@@ -1,6 +1,13 @@
-//! Codex CLI (`~/.codex/config.toml` + `~/.codex/auth.json`) 配置读写器。
-//! 保留用户原有的 `[mcp_servers.*]`、`[projects.*]`、`[features]` 等配置，
-//! 并自动联动 Stravia 项目的联网搜索状态设置 `web_search`。
+//! Codex CLI (`~/.codex/config.toml`，可选兼容 `~/.codex/auth.json`) 配置读写器。
+//!
+//! 默认对齐 Stravia 原生接入规范：
+//! - 使用 `[model_providers.<name>].experimental_bearer_token` 内联鉴权，不创建也不覆写 `~/.codex/auth.json`
+//!   （完整保留用户可能存在的官方 ChatGPT / OpenAI 登录态）；
+//! - 自动配置 `model_catalog_url`、`supports_websockets = true`、`[features].api_key_model_discovery = true`
+//!   及默认 `X-Stravia-Skip-Injection = "web_search.query"`；
+//! - 无损保留用户原有的 `[mcp_servers.*]`、`[projects.*]`、`[features]` 等手调项；
+//! - 自动联动 Stravia 项目的联网搜索状态设置 `web_search`；
+//! - 仅当用户显式勾选 `write_auth_json = true`（旧版客户端兼容模式）时才写入 `auth.json` + `requires_openai_auth = true`。
 
 use std::path::{Path, PathBuf};
 
@@ -10,6 +17,9 @@ use serde_json::{Map, Value as JsonValue};
 
 use crate::backup::atomic_write_string;
 use crate::config_writer::{AppStatusSummary, CliAppId, FileDiffPreview};
+
+const SKIP_INJECTION_HEADER: &str = "X-Stravia-Skip-Injection";
+const DEFAULT_SKIP_INJECTION: &str = "web_search.query";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CodexOptions {
@@ -33,6 +43,10 @@ pub struct CodexOptions {
     pub approval_policy: String,
     #[serde(default)]
     pub sandbox_mode: String,
+    /// 默认 `false`（使用 `experimental_bearer_token`，不触碰 `~/.codex/auth.json`）；
+    /// 仅在旧版客户端需要 `auth.json` 兼容时才显式开启。
+    #[serde(default)]
+    pub write_auth_json: bool,
 }
 
 fn default_provider_name() -> String {
@@ -88,6 +102,12 @@ fn read_auth_object(path: &Path) -> anyhow::Result<(bool, String, Map<String, Js
     Ok((true, raw, obj))
 }
 
+fn derive_catalog_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let host = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+    format!("{host}/codex/models")
+}
+
 pub fn inspect(
     home: &Path,
     stravia_base_url: &str,
@@ -130,6 +150,27 @@ pub fn inspect(
         .and_then(toml::Value::as_str)
         .map(str::to_owned);
 
+    let inline_token = provider_section
+        .and_then(|p| p.get("experimental_bearer_token"))
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let auth_key = auth_obj
+        .get("OPENAI_API_KEY")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    // 只有显式声明了 requires_openai_auth = true 且未配置内联 token 时，才默认勾选 auth.json 模式
+    let write_auth_json = provider_section
+        .and_then(|p| p.get("requires_openai_auth"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false)
+        && inline_token.is_none();
+
     let default_codex_url = format!("{}/v1", stravia_base_url.trim_end_matches('/'));
     let linked_web_search = if default_web_search_enabled {
         "live"
@@ -139,11 +180,7 @@ pub fn inspect(
 
     let options = CodexOptions {
         base_url: current_base_url.clone().unwrap_or(default_codex_url),
-        api_key: auth_obj
-            .get("OPENAI_API_KEY")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("")
-            .to_owned(),
+        api_key: inline_token.or(auth_key).unwrap_or_default(),
         provider_name,
         model: current_model.clone().unwrap_or_default(),
         reasoning_effort: table
@@ -173,6 +210,7 @@ pub fn inspect(
             .and_then(toml::Value::as_str)
             .unwrap_or("")
             .to_owned(),
+        write_auth_json,
     };
 
     let norm_stravia = stravia_base_url.trim_end_matches('/');
@@ -180,13 +218,15 @@ pub fn inspect(
         .as_deref()
         .is_some_and(|u| u.trim_end_matches('/').starts_with(norm_stravia));
 
+    let mut config_paths = vec![toml_path.to_string_lossy().into_owned()];
+    if auth_existed {
+        config_paths.push(auth_path.to_string_lossy().into_owned());
+    }
+
     Ok(AppStatusSummary {
         app: CliAppId::Codex,
         display_name: "Codex CLI".into(),
-        config_paths: vec![
-            toml_path.to_string_lossy().into_owned(),
-            auth_path.to_string_lossy().into_owned(),
-        ],
+        config_paths,
         detected: toml_existed || auth_existed || codex_dir_exists,
         pointing_to_stravia,
         current_base_url,
@@ -206,12 +246,19 @@ fn set_or_remove_toml_str(table: &mut toml::Table, key: &str, val: &str) {
     }
 }
 
+fn ensure_table<'a>(parent: &'a mut toml::Table, key: &str) -> &'a mut toml::Table {
+    let entry = parent
+        .entry(key.to_owned())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    if !entry.is_table() {
+        *entry = toml::Value::Table(toml::Table::new());
+    }
+    entry.as_table_mut().expect("toml table")
+}
+
 pub fn render_apply(home: &Path, opts: &CodexOptions) -> anyhow::Result<Vec<FileDiffPreview>> {
     let toml_path = config_toml_path(home);
-    let auth_path = auth_json_path(home);
-
     let (toml_existed, toml_before, mut table) = read_toml_table(&toml_path)?;
-    let (auth_existed, auth_before, mut auth_obj) = read_auth_object(&auth_path)?;
 
     let provider_name = if opts.provider_name.trim().is_empty() {
         "stravia"
@@ -223,6 +270,8 @@ pub fn render_apply(home: &Path, opts: &CodexOptions) -> anyhow::Result<Vec<File
         "model_provider".into(),
         toml::Value::String(provider_name.to_owned()),
     );
+    // 静态目录优先于 model_catalog_url，移除历史残留指针以恢复实时目录发现
+    table.remove("model_catalog_json");
     set_or_remove_toml_str(&mut table, "model", &opts.model);
     set_or_remove_toml_str(&mut table, "model_reasoning_effort", &opts.reasoning_effort);
 
@@ -239,58 +288,112 @@ pub fn render_apply(home: &Path, opts: &CodexOptions) -> anyhow::Result<Vec<File
     set_or_remove_toml_str(&mut table, "approval_policy", &opts.approval_policy);
     set_or_remove_toml_str(&mut table, "sandbox_mode", &opts.sandbox_mode);
 
-    let providers_val = table
-        .entry("model_providers".to_owned())
-        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-    if !providers_val.is_table() {
-        *providers_val = toml::Value::Table(toml::Table::new());
-    }
-    let providers = providers_val.as_table_mut().expect("providers table");
-
-    let provider_entry = providers
-        .entry(provider_name.to_owned())
-        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-    if !provider_entry.is_table() {
-        *provider_entry = toml::Value::Table(toml::Table::new());
-    }
-    let ptable = provider_entry.as_table_mut().expect("provider table");
-    ptable.insert("name".into(), toml::Value::String(provider_name.to_owned()));
-    ptable.insert(
-        "base_url".into(),
-        toml::Value::String(opts.base_url.trim().trim_end_matches('/').to_owned()),
+    // 对齐 Stravia 原生：防止 ChatGPT 桌面端通过运行时 RPC 关闭模型目录发现
+    let features = ensure_table(&mut table, "features");
+    features.insert(
+        "api_key_model_discovery".into(),
+        toml::Value::Boolean(true),
     );
+
+    let providers = ensure_table(&mut table, "model_providers");
+    let ptable = ensure_table(providers, provider_name);
+
+    let display_provider_name = if provider_name == "stravia" {
+        "Stravia Gateway"
+    } else {
+        provider_name
+    };
+    let clean_base_url = opts.base_url.trim().trim_end_matches('/');
     let wire = if opts.wire_api.trim().is_empty() {
         "responses"
     } else {
         opts.wire_api.trim()
     };
-    ptable.insert("wire_api".into(), toml::Value::String(wire.to_owned()));
-    ptable.insert("requires_openai_auth".into(), toml::Value::Boolean(true));
 
-    if !opts.api_key.trim().is_empty() {
-        auth_obj.insert(
-            "OPENAI_API_KEY".into(),
-            JsonValue::String(opts.api_key.trim().to_owned()),
+    ptable.insert(
+        "name".into(),
+        toml::Value::String(display_provider_name.to_owned()),
+    );
+    ptable.insert(
+        "base_url".into(),
+        toml::Value::String(clean_base_url.to_owned()),
+    );
+    ptable.insert("wire_api".into(), toml::Value::String(wire.to_owned()));
+    ptable.insert(
+        "model_catalog_url".into(),
+        toml::Value::String(derive_catalog_url(clean_base_url)),
+    );
+    ptable.insert("supports_websockets".into(), toml::Value::Boolean(true));
+
+    // 默认补入 X-Stravia-Skip-Injection（若用户尚未在 http_headers / env_http_headers 中自定义）
+    let env_has_skip = ptable
+        .get("env_http_headers")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|h| h.keys().any(|k| k.eq_ignore_ascii_case(SKIP_INJECTION_HEADER)));
+    let http_has_skip = ptable
+        .get("http_headers")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|h| h.keys().any(|k| k.eq_ignore_ascii_case(SKIP_INJECTION_HEADER)));
+    if !env_has_skip && !http_has_skip {
+        let http_headers = ensure_table(ptable, "http_headers");
+        http_headers.insert(
+            SKIP_INJECTION_HEADER.into(),
+            toml::Value::String(DEFAULT_SKIP_INJECTION.into()),
         );
     }
 
-    let toml_after = toml::to_string_pretty(&table)?;
-    let auth_after = format!("{}\n", serde_json::to_string_pretty(&JsonValue::Object(auth_obj))?);
+    let mut previews = Vec::new();
+    let trimmed_key = opts.api_key.trim();
 
-    Ok(vec![
-        FileDiffPreview {
+    if opts.write_auth_json {
+        // 兼容模式：使用 auth.json + requires_openai_auth = true，并清除内联 token 防止新旧 Key 串台
+        ptable.remove("experimental_bearer_token");
+        ptable.insert("requires_openai_auth".into(), toml::Value::Boolean(true));
+
+        let auth_path = auth_json_path(home);
+        let (auth_existed, auth_before, mut auth_obj) = read_auth_object(&auth_path)?;
+        if !trimmed_key.is_empty() {
+            auth_obj.insert(
+                "OPENAI_API_KEY".into(),
+                JsonValue::String(trimmed_key.to_owned()),
+            );
+        }
+        let toml_after = toml::to_string_pretty(&table)?;
+        let auth_after = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&JsonValue::Object(auth_obj))?
+        );
+        previews.push(FileDiffPreview {
             path: toml_path.to_string_lossy().into_owned(),
             existed: toml_existed,
             before: toml_before,
             after: toml_after,
-        },
-        FileDiffPreview {
+        });
+        previews.push(FileDiffPreview {
             path: auth_path.to_string_lossy().into_owned(),
             existed: auth_existed,
             before: auth_before,
             after: auth_after,
-        },
-    ])
+        });
+    } else {
+        // 默认推荐模式（对齐 Stravia 原生）：内联 experimental_bearer_token，不触碰 auth.json
+        ptable.remove("requires_openai_auth");
+        if !trimmed_key.is_empty() {
+            ptable.insert(
+                "experimental_bearer_token".into(),
+                toml::Value::String(trimmed_key.to_owned()),
+            );
+        }
+        let toml_after = toml::to_string_pretty(&table)?;
+        previews.push(FileDiffPreview {
+            path: toml_path.to_string_lossy().into_owned(),
+            existed: toml_existed,
+            before: toml_before,
+            after: toml_after,
+        });
+    }
+
+    Ok(previews)
 }
 
 pub fn apply(home: &Path, opts: &CodexOptions) -> anyhow::Result<Vec<FileDiffPreview>> {
@@ -301,7 +404,8 @@ pub fn apply(home: &Path, opts: &CodexOptions) -> anyhow::Result<Vec<FileDiffPre
     Ok(previews)
 }
 
-/// 清除 Stravia provider 绑定并移除 auth.json 中的 OPENAI_API_KEY，保留其他配置（如 mcp_servers）。
+/// 清除 Stravia / 自定义 provider 绑定，保留其他配置（如 mcp_servers）；
+/// 仅当 `~/.codex/auth.json` 实际存在且包含 `OPENAI_API_KEY` 时才移除该键，不凭空创建文件。
 pub fn render_reset(home: &Path) -> anyhow::Result<Vec<FileDiffPreview>> {
     let toml_path = config_toml_path(home);
     let auth_path = auth_json_path(home);
@@ -324,31 +428,36 @@ pub fn render_reset(home: &Path) -> anyhow::Result<Vec<FileDiffPreview>> {
             table.remove("model_providers");
         }
     }
-    auth_obj.remove("OPENAI_API_KEY");
 
-    let toml_after = toml::to_string_pretty(&table)?;
-    let auth_after = format!("{}\n", serde_json::to_string_pretty(&JsonValue::Object(auth_obj))?);
+    let mut previews = vec![FileDiffPreview {
+        path: toml_path.to_string_lossy().into_owned(),
+        existed: toml_existed,
+        before: toml_before,
+        after: toml::to_string_pretty(&table)?,
+    }];
 
-    Ok(vec![
-        FileDiffPreview {
-            path: toml_path.to_string_lossy().into_owned(),
-            existed: toml_existed,
-            before: toml_before,
-            after: toml_after,
-        },
-        FileDiffPreview {
+    if auth_existed && auth_obj.remove("OPENAI_API_KEY").is_some() {
+        let auth_after = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&JsonValue::Object(auth_obj))?
+        );
+        previews.push(FileDiffPreview {
             path: auth_path.to_string_lossy().into_owned(),
             existed: auth_existed,
             before: auth_before,
             after: auth_after,
-        },
-    ])
+        });
+    }
+
+    Ok(previews)
 }
 
 pub fn reset(home: &Path) -> anyhow::Result<Vec<FileDiffPreview>> {
     let previews = render_reset(home)?;
     for p in &previews {
-        atomic_write_string(Path::new(&p.path), &p.after)?;
+        if p.existed || !p.after.trim().is_empty() {
+            atomic_write_string(Path::new(&p.path), &p.after)?;
+        }
     }
     Ok(previews)
 }

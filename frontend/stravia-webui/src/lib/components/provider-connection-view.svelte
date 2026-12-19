@@ -22,6 +22,7 @@ import type { Provider, ProviderValidationIssue, UpdateProvider } from '#lib/typ
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
 import EditorActions from '#lib/components/editor-actions.svelte'
 import FormSection from '#lib/components/form-section.svelte'
+import CustomUaCapabilityProbe from '#lib/components/custom-ua-capability-probe.svelte'
 import ProviderConfigFields from '#lib/components/provider-config-fields.svelte'
 import ProviderEndpointPreview from '#lib/components/provider-endpoint-preview.svelte'
 import ProviderConnectionStatus from '#lib/components/provider-connection-status.svelte'
@@ -353,6 +354,13 @@ async function testConnection(): Promise<void> {
               vendorName={descriptor.display_name}
               disabled={busy}
               onChanged={configurationChanged} />
+            {#if descriptor.provider_id === 'custom-ua'}
+              <CustomUaCapabilityProbe
+                providerId={provider.id}
+                baseUrl={draft.fields.baseUrl || provider.base_url}
+                values={draft.fields.values}
+                disabled={busy} />
+            {/if}
           {/if}
         </Field.Group>
 

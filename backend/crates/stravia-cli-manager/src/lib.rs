@@ -9,6 +9,7 @@ pub mod backup;
 pub mod config_writer;
 pub mod db;
 pub mod mcp;
+pub mod probe;
 pub mod prompts;
 pub mod routes;
 pub mod skills;
@@ -168,6 +169,7 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
             disable_response_storage: true,
             approval_policy: "on-request".into(),
             sandbox_mode: "workspace-write".into(),
+            write_auth_json: false,
         };
         codex::apply(home, &opts).unwrap();
 
@@ -179,11 +181,26 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
             saved_toml["mcp_servers"]["filesystem"]["command"].as_str(),
             Some("npx")
         );
-
-        let saved_auth: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(codex::auth_json_path(home)).unwrap())
-                .unwrap();
-        assert_eq!(saved_auth["OPENAI_API_KEY"], "sk-stravia-codex");
+        assert_eq!(
+            saved_toml["model_providers"]["stravia"]["experimental_bearer_token"].as_str(),
+            Some("sk-stravia-codex")
+        );
+        assert_eq!(
+            saved_toml["model_providers"]["stravia"]["model_catalog_url"].as_str(),
+            Some("http://127.0.0.1:23471/codex/models")
+        );
+        assert_eq!(
+            saved_toml["model_providers"]["stravia"]["supports_websockets"].as_bool(),
+            Some(true)
+        );
+        assert!(
+            saved_toml["model_providers"]["stravia"].get("requires_openai_auth").is_none(),
+            "默认模式不应设置 requires_openai_auth"
+        );
+        assert!(
+            !codex::auth_json_path(home).exists(),
+            "默认模式不应创建 ~/.codex/auth.json"
+        );
     }
 
     #[tokio::test]

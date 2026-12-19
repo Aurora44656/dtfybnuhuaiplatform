@@ -67,6 +67,7 @@ let codexForm = $state<CodexOptions>({
   disable_response_storage: true,
   approval_policy: '',
   sandbox_mode: '',
+  write_auth_json: false,
 })
 let codexWebSearchManualOverride = $state(false)
 
@@ -606,7 +607,7 @@ function webSearchBadgeLabel(status: string): string {
               {/if}
             </div>
             <p class="mt-1 font-mono text-xs text-muted-foreground">
-              {codexSummary?.config_paths.join(' · ') ?? '~/.codex/config.toml · ~/.codex/auth.json'}
+              {codexSummary?.config_paths.join(' · ') ?? '~/.codex/config.toml'}
             </p>
           </div>
           <Button variant="ghost" size="sm" onclick={() => hydrateCodexFromDisk(true)}>
@@ -638,7 +639,7 @@ function webSearchBadgeLabel(status: string): string {
 
           <label class="flex flex-col gap-1 text-xs sm:col-span-2">
             <span class="font-medium text-muted-foreground">
-              OPENAI_API_KEY（写入 auth.json，留空则自动注入上方所选 Stravia Key）
+              API Key（默认写入 config.toml 的 experimental_bearer_token，不触碰 auth.json；留空则自动注入上方所选 Stravia Key）
             </span>
             <Input
               class="h-9 font-mono text-xs"
@@ -723,6 +724,16 @@ function webSearchBadgeLabel(status: string): string {
         <div class="flex items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/20 p-3 text-xs">
           <span>关闭服务端响应存储 (disable_response_storage，中转站强烈推荐开启)</span>
           <Switch bind:checked={codexForm.disable_response_storage} />
+        </div>
+
+        <div class="flex items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/20 p-3 text-xs">
+          <div class="flex flex-col gap-0.5">
+            <span>同时写入 ~/.codex/auth.json（旧版客户端兼容模式，默认关闭）</span>
+            <span class="text-[11px] text-muted-foreground">
+              默认对齐 Stravia 原生方式使用 experimental_bearer_token，不创建 auth.json，保留官方 ChatGPT 登录态。
+            </span>
+          </div>
+          <Switch bind:checked={codexForm.write_auth_json} />
         </div>
 
         <p class="text-xs text-muted-foreground">

@@ -37,6 +37,7 @@ import {
 
 import type { CreateProvider, Provider, ProviderValidationIssue } from '#lib/types.js'
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
+import CustomUaCapabilityProbe from '#lib/components/custom-ua-capability-probe.svelte'
 import ProviderConfigFields from '#lib/components/provider-config-fields.svelte'
 import ProviderEndpointPreview from '#lib/components/provider-endpoint-preview.svelte'
 import ProviderOAuthAuthorization from '#lib/components/provider-oauth-authorization.svelte'
@@ -519,6 +520,12 @@ function saveProvider(): void {
               vendorName={selectedOption.metadata.display_name}
               disabled={draft.submitting}
               onChanged={handleConfigChanged} />
+            {#if selectedOption.metadata.provider_id === 'custom-ua'}
+              <CustomUaCapabilityProbe
+                baseUrl={draft.fields.baseUrl}
+                values={draft.fields.values}
+                disabled={draft.submitting} />
+            {/if}
           </Field.Group>
 
           {#if oauthProvider}
