@@ -25,8 +25,8 @@ pub(crate) fn execute(
         host,
         Request {
             method: "POST".into(),
-            url: client::endpoint(host, provider, "fetchAvailableModels"),
-            headers: client::headers(provider)?,
+            url: client::endpoint(provider, "fetchAvailableModels"),
+            headers: client::inventory_headers(provider)?,
             body,
         },
     )?;

@@ -276,6 +276,19 @@ pub struct ProviderAllowanceVerification {
     pub learn_more_url: Option<String>,
 }
 
+impl ProviderAllowanceVerification {
+    pub(crate) fn hold_reason(&self) -> stravia_vendor_sdk::AccountHoldReason {
+        match self.kind {
+            ProviderAllowanceVerificationKind::Verify => {
+                stravia_vendor_sdk::AccountHoldReason::VerificationRequired
+            }
+            ProviderAllowanceVerificationKind::Appeal => {
+                stravia_vendor_sdk::AccountHoldReason::AppealRequired
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProviderAllowanceError {
     pub category: ProviderAllowanceErrorCategory,
@@ -287,6 +300,12 @@ pub struct ProviderAllowanceError {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderAllowanceErrorCategory {
+    /// Upstream explicitly disabled the display of quota readings.
+    VisibilityDisabled,
+    /// The check succeeded without reporting a usable quota reading.
+    NoData,
+    /// The allowance request was denied; no inference about credential validity.
+    PermissionDenied,
     Authentication,
     VerificationRequired,
     RateLimited,

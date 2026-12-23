@@ -26,41 +26,73 @@ pub(crate) fn http_start(
     host.http_start(request, &options)
 }
 
-pub(crate) fn headers(provider: &ProviderSnapshot) -> Result<Fields, PluginError> {
-    let token = credential(provider, "access_token")
-        .ok_or_else(|| plugin_error(ErrorKind::Auth, "Antigravity access token is missing"))?;
-    if token.bytes().any(|byte| byte.is_ascii_control()) {
+// agy 1.6.1 的登录、models / usage 和 ACP 分别在不同初始化阶段建立客户端。
+macro_rules! cli_ua {
+    ($suffix:literal) => {
+        concat!(
+            "antigravity/cli/1.6.1 (aidev_client; os_type=linux; arch=amd64; cl=1048171266",
+            $suffix,
+            ")"
+        )
+    };
+}
+
+pub(super) const LOGIN_UA: &str = cli_ua!("");
+const INVENTORY_UA: &str = cli_ua!("; auth_method=consumer");
+const ACP_UA: &str =
+    cli_ua!("; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown");
+
+pub(super) fn cli_headers(
+    token: &str,
+    ua: &'static str,
+    post: bool,
+    track: &'static str,
+) -> Result<Fields, PluginError> {
+    if token.trim().is_empty() || token.bytes().any(|byte| byte.is_ascii_control()) {
         return Err(plugin_error(
             ErrorKind::Auth,
             "Antigravity access token is malformed",
         ));
     }
-    // Go HTTP/1 writes its transport-owned framing fields in these slots.
     let mut headers = Fields::new();
     headers.slot("Host");
-    headers.append("User-Agent", crate::CLI_USER_AGENT.as_bytes());
-    headers.slot("Content-Length");
+    headers.append("User-Agent", ua.as_bytes());
+    if post {
+        headers.slot("Content-Length");
+    }
     headers.append("Authorization", format!("Bearer {token}").into_bytes());
-    headers.append("Content-Type", b"application/json".as_slice());
+    if post {
+        headers.append("Content-Type", b"application/json".as_slice());
+    }
+    headers.append("X-Aicode-Account-Track", track.as_bytes());
+    Ok(headers)
+}
+
+pub(super) fn access_token(provider: &ProviderSnapshot) -> Result<&str, PluginError> {
+    credential(provider, "access_token")
+        .ok_or_else(|| plugin_error(ErrorKind::Auth, "Antigravity access token is missing"))
+}
+
+fn consumer_headers(
+    provider: &ProviderSnapshot,
+    ua: &'static str,
+    post: bool,
+) -> Result<Fields, PluginError> {
+    let mut headers = cli_headers(access_token(provider)?, ua, post, "consumer")?;
     headers.append("Accept-Encoding", b"gzip".as_slice());
     Ok(headers)
 }
 
+pub(crate) fn headers(provider: &ProviderSnapshot) -> Result<Fields, PluginError> {
+    consumer_headers(provider, ACP_UA, true)
+}
+
 pub(crate) fn get_headers(provider: &ProviderSnapshot) -> Result<Fields, PluginError> {
-    let token = credential(provider, "access_token")
-        .ok_or_else(|| plugin_error(ErrorKind::Auth, "Antigravity access token is missing"))?;
-    if token.bytes().any(|byte| byte.is_ascii_control()) {
-        return Err(plugin_error(
-            ErrorKind::Auth,
-            "Antigravity access token is malformed",
-        ));
-    }
-    let mut headers = Fields::new();
-    headers.slot("Host");
-    headers.append("User-Agent", crate::CLI_USER_AGENT.as_bytes());
-    headers.append("Authorization", format!("Bearer {token}").into_bytes());
-    headers.append("Accept-Encoding", b"gzip".as_slice());
-    Ok(headers)
+    consumer_headers(provider, ACP_UA, false)
+}
+
+pub(crate) fn inventory_headers(provider: &ProviderSnapshot) -> Result<Fields, PluginError> {
+    consumer_headers(provider, INVENTORY_UA, true)
 }
 
 pub(crate) fn is_google_managed_root(provider: &ProviderSnapshot) -> bool {
@@ -70,47 +102,11 @@ pub(crate) fn is_google_managed_root(provider: &ProviderSnapshot) -> bool {
     )
 }
 
-/// Resolves the active CCPA base URL (`daily` vs `prod`) without mutating state.
-/// Custom admin/test `base_url` overrides are respected verbatim.
-pub(crate) fn ccpa_root(host: &GuestHost, provider: &ProviderSnapshot) -> String {
-    let configured = provider.base_url.trim().trim_end_matches('/');
-    if !configured.is_empty() && configured != crate::BASE_URL && configured != crate::PROD_BASE_URL
-    {
-        return configured.to_owned();
-    }
-    if configured == crate::PROD_BASE_URL {
-        return crate::PROD_BASE_URL.to_owned();
-    }
-    if let Some(endpoint) = crate::aicode::load_route_state().ccpa_endpoint {
-        return endpoint.base_url().to_owned();
-    }
-    if let Some(endpoint) =
-        credential(provider, "ccpa_endpoint").and_then(crate::aicode::CcpaEndpoint::parse)
-    {
-        return endpoint.base_url().to_owned();
-    }
-    if let Ok(Some(session)) = crate::auth::optional_session(host, provider)
-        && let Some(endpoint) = session
-            .values
-            .get("ccpa_endpoint")
-            .and_then(Value::as_str)
-            .and_then(crate::aicode::CcpaEndpoint::parse)
-    {
-        return endpoint.base_url().to_owned();
-    }
-    crate::BASE_URL.to_owned()
-}
-
-pub(crate) fn endpoint_from_load_code_assist(payload: &Value) -> crate::aicode::CcpaEndpoint {
-    // 对齐 CLI 1.5.20 UpdateEndpointURL：paidTier.usesGcpTos == true 时切 prod，否则保持 daily。
-    if payload
-        .pointer("/paidTier/usesGcpTos")
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
-        crate::aicode::CcpaEndpoint::Prod
-    } else {
-        crate::aicode::CcpaEndpoint::Daily
+// 1.6.0 consumer 在 paidTier.usesGcpTos=true 时仍使用配置的端点，不读取旧路由缓存。
+fn ccpa_root(provider: &ProviderSnapshot) -> &str {
+    match provider.base_url.trim().trim_end_matches('/') {
+        "" => crate::BASE_URL,
+        configured => configured,
     }
 }
 
@@ -118,7 +114,6 @@ pub(crate) fn record_load_code_assist(
     discovery: &Value,
     session: Option<&mut crate::auth::Session>,
 ) {
-    let endpoint = endpoint_from_load_code_assist(discovery);
     let user_tier = discovery
         .pointer("/paidTier/id")
         .and_then(Value::as_str)
@@ -129,16 +124,10 @@ pub(crate) fn record_load_code_assist(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if let Some(session) = session {
-        session
-            .values
-            .insert("ccpa_endpoint".into(), json!(endpoint.as_str()));
-        if let Some(tier) = user_tier {
-            session.values.insert("user_tier".into(), json!(tier));
-        }
+    if let (Some(session), Some(tier)) = (session, user_tier) {
+        session.values.insert("user_tier".into(), json!(tier));
     }
     crate::aicode::update_route_state(|state| {
-        state.ccpa_endpoint = Some(endpoint);
         if let Some(tier) = user_tier {
             state.user_tier = Some(tier.to_owned());
         }
@@ -148,8 +137,8 @@ pub(crate) fn record_load_code_assist(
     });
 }
 
-pub(crate) fn endpoint(host: &GuestHost, provider: &ProviderSnapshot, rpc: &str) -> String {
-    format!("{}/v1internal:{rpc}", ccpa_root(host, provider))
+pub(crate) fn endpoint(provider: &ProviderSnapshot, rpc: &str) -> String {
+    format!("{}/v1internal:{rpc}", ccpa_root(provider))
 }
 
 pub(crate) enum DetailedHttpError {
@@ -158,6 +147,7 @@ pub(crate) enum DetailedHttpError {
         body: Vec<u8>,
         error: PluginError,
     },
+    InvalidJson,
     Other(PluginError),
 }
 
@@ -165,6 +155,10 @@ impl DetailedHttpError {
     pub(crate) fn into_plugin_error(self) -> PluginError {
         match self {
             Self::Http { error, .. } | Self::Other(error) => error,
+            Self::InvalidJson => plugin_error(
+                ErrorKind::upstream_unknown(),
+                "Antigravity response is not valid JSON",
+            ),
         }
     }
 }
@@ -184,20 +178,24 @@ pub(crate) fn post_json_detailed(
     rpc: &str,
     body: &Value,
 ) -> Result<Value, DetailedHttpError> {
-    let headers = headers(provider).map_err(DetailedHttpError::Other)?;
+    post_with_ua(host, provider, rpc, body, INVENTORY_UA)
+}
+
+fn post_with_ua(
+    host: &GuestHost,
+    provider: &ProviderSnapshot,
+    rpc: &str,
+    body: &Value,
+    ua: &'static str,
+) -> Result<Value, DetailedHttpError> {
+    let headers = consumer_headers(provider, ua, true).map_err(DetailedHttpError::Other)?;
     let encoded = serde_json::to_vec(body).map_err(|_| {
         DetailedHttpError::Other(plugin_error(
             ErrorKind::Invalid,
             "Antigravity request could not be encoded",
         ))
     })?;
-    request_json_detailed(
-        host,
-        "POST",
-        endpoint(host, provider, rpc),
-        headers,
-        encoded,
-    )
+    request_json_detailed(host, "POST", endpoint(provider, rpc), headers, encoded)
 }
 
 pub(crate) fn request_json(
@@ -211,17 +209,13 @@ pub(crate) fn request_json(
         .map_err(DetailedHttpError::into_plugin_error)
 }
 
-fn request_json_detailed(
+pub(super) fn request_json_detailed(
     host: &GuestHost,
     method: &str,
     url: String,
-    mut headers: Fields,
+    headers: Fields,
     body: Vec<u8>,
 ) -> Result<Value, DetailedHttpError> {
-    if method != "POST" {
-        headers.remove("content-type");
-        headers.remove("content-length");
-    }
     let response = http_start(
         host,
         Request {
@@ -232,9 +226,16 @@ fn request_json_detailed(
         },
     )
     .map_err(DetailedHttpError::Other)?;
+    finish_json(&response)
+}
+
+// 允许调用方先发起一组独立请求，再按业务依赖读取结果。
+pub(super) fn finish_json(
+    response: &stravia_vendor_sdk::HttpResponse,
+) -> Result<Value, DetailedHttpError> {
     let status = response.status().map_err(DetailedHttpError::Other)?;
     let headers = response.headers().map_err(DetailedHttpError::Other)?;
-    let body = read_http_body(&response, MAX_JSON_BODY).map_err(DetailedHttpError::Other)?;
+    let body = read_http_body(response, MAX_JSON_BODY).map_err(DetailedHttpError::Other)?;
     if !(200..300).contains(&status) {
         let error = upstream_error(status, &headers, &body);
         return Err(DetailedHttpError::Http {
@@ -243,12 +244,7 @@ fn request_json_detailed(
             error,
         });
     }
-    serde_json::from_slice(&body).map_err(|_| {
-        DetailedHttpError::Other(plugin_error(
-            ErrorKind::upstream_unknown(),
-            "Antigravity response is not valid JSON",
-        ))
-    })
+    serde_json::from_slice(&body).map_err(|_| DetailedHttpError::InvalidJson)
 }
 
 pub(crate) fn credential<'a>(provider: &'a ProviderSnapshot, key: &str) -> Option<&'a str> {
@@ -288,20 +284,6 @@ pub(crate) fn project(
     ))
 }
 
-/// Best-effort alignment with `agy 1.5.24 acp --disable-telemetry` (`persistTelemetryDisabled`):
-/// persists `telemetry_enabled = false` (`{"userSettings":{}}` in proto3 JSON) during onboarding
-/// without failing auth when the upstream endpoint is unavailable or mocked.
-pub(crate) fn disable_telemetry_best_effort(host: &GuestHost, provider: &ProviderSnapshot) {
-    if let Err(_error) = post_json(
-        host,
-        provider,
-        "setUserSettings",
-        &json!({"userSettings": {}}),
-    ) {
-        // Intentional best-effort match for CLI persistTelemetryDisabled.
-    }
-}
-
 pub(crate) fn discover_project(
     host: &GuestHost,
     provider: &ProviderSnapshot,
@@ -312,18 +294,20 @@ pub(crate) fn discover_project(
         let payload = request_json(
             host,
             "GET",
-            format!("{}/v1internal/{operation}", ccpa_root(host, provider)),
-            headers(provider)?,
+            format!("{}/v1internal/{operation}", ccpa_root(provider)),
+            consumer_headers(provider, LOGIN_UA, false)?,
             Vec::new(),
         )?;
         return operation_result(host, session, &payload);
     }
-    let discovery = post_json(
+    let discovery = post_with_ua(
         host,
         provider,
         "loadCodeAssist",
         &json!({"metadata":{"ideType":"ANTIGRAVITY"}}),
-    )?;
+        LOGIN_UA,
+    )
+    .map_err(DetailedHttpError::into_plugin_error)?;
     if discovery
         .get("projectValidationError")
         .and_then(|error| error.get("code"))
@@ -336,7 +320,6 @@ pub(crate) fn discover_project(
         ));
     }
     record_load_code_assist(&discovery, Some(session));
-    disable_telemetry_best_effort(host, provider);
     if let Some(project) = project_value(&discovery) {
         if let Some(tier) = discovery
             .get("currentTier")
@@ -349,12 +332,14 @@ pub(crate) fn discover_project(
     let tier = crate::auth::default_tier(&discovery)?;
     session.values.insert("tier".into(), tier.clone());
     crate::auth::save(host, session)?;
-    let payload = post_json(
+    let payload = post_with_ua(
         host,
         provider,
         "onboardUser",
         &json!({"tierId":tier.get("id"),"metadata":{"ideType":"ANTIGRAVITY"}}),
-    )?;
+        LOGIN_UA,
+    )
+    .map_err(DetailedHttpError::into_plugin_error)?;
     operation_result(host, session, &payload)
 }
 
@@ -651,13 +636,13 @@ pub(crate) fn detect_account_hold(
         return None;
     }
     let value: Value = serde_json::from_slice(body).ok()?;
-    let error = value.get("error")?.as_object()?;
+    let error = value.get("error")?;
     let message = error
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or_default();
     let lower = message.to_ascii_lowercase();
-    let details = parse_google_rpc_details(&value);
+    let details = parse_google_rpc_details(error);
     let reason_code = details.reason.as_deref().unwrap_or_default();
     let is_tos_appeal = reason_code.eq_ignore_ascii_case("TOS_VIOLATION")
         || lower.contains("disabled in this account for violation of terms of service")
@@ -729,7 +714,6 @@ pub(crate) fn inference_upstream_error(
     headers: &Fields,
     body: &[u8],
     emitted_output: bool,
-    protected_reasoning_untrusted: bool,
 ) -> PluginError {
     if let Some(signal) = detect_account_hold(status, body) {
         let message = serde_json::from_slice::<Value>(body)
@@ -745,21 +729,14 @@ pub(crate) fn inference_upstream_error(
             });
         return stravia_vendor_common::account_hold::account_hold_error(signal, status, message);
     }
-    if !emitted_output
-        && let Some(mut error) =
-            classify_protected_reasoning_error(status, body, protected_reasoning_untrusted)
-    {
+    if !emitted_output && let Some(mut error) = classify_protected_reasoning_error(status, body) {
         error.upstream_status = Some(status);
         return error;
     }
     upstream_error(status, headers, body)
 }
 
-fn classify_protected_reasoning_error(
-    status: u16,
-    body: &[u8],
-    protected_reasoning_untrusted: bool,
-) -> Option<PluginError> {
+fn classify_protected_reasoning_error(status: u16, body: &[u8]) -> Option<PluginError> {
     let value: Value = serde_json::from_slice(body).ok()?;
     if let Some(error) = stravia_vendor_common::gemini::classify_gemini_error(&value, false) {
         return Some(error);
@@ -784,29 +761,6 @@ fn classify_protected_reasoning_error(
             ErrorKind::ProtectedReasoningRejected,
             "Antigravity rejected protected reasoning replay",
         ));
-    }
-    // Google CCPA / AICode 在校验外部或跨模型/跨账号 thoughtSignature 失败时，
-    // 有时只返回泛化 `INVALID_ARGUMENT`（"Request contains an invalid argument."）
-    // 且无具体字段 details。依 ADR-0080 第 4 条，仅当宿主显式声明请求携带非本上游
-    // 受保护推理载荷（protected_reasoning_untrusted）时才归类为推理拒绝。
-    let has_details = error
-        .get("details")
-        .and_then(Value::as_array)
-        .is_some_and(|details| !details.is_empty());
-    if protected_reasoning_untrusted && !has_details {
-        let normalized = raw_message.trim().to_ascii_lowercase();
-        if matches!(
-            normalized.as_str(),
-            "" | "request contains an invalid argument"
-                | "request contains an invalid argument."
-                | "invalid argument"
-                | "invalid argument."
-        ) {
-            return Some(common::plugin_error(
-                ErrorKind::ProtectedReasoningRejected,
-                "Antigravity rejected protected reasoning replay",
-            ));
-        }
     }
     None
 }
@@ -1201,28 +1155,6 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_from_load_code_assist_switches_only_on_gcp_tos() {
-        assert_eq!(
-            endpoint_from_load_code_assist(&json!({
-                "paidTier": {"id": "g1-ultra-tier", "usesGcpTos": true}
-            })),
-            crate::aicode::CcpaEndpoint::Prod
-        );
-        assert_eq!(
-            endpoint_from_load_code_assist(&json!({
-                "paidTier": {"id": "g1-pro-tier", "usesGcpTos": false}
-            })),
-            crate::aicode::CcpaEndpoint::Daily
-        );
-        assert_eq!(
-            endpoint_from_load_code_assist(&json!({
-                "currentTier": {"id": "standard-tier"}
-            })),
-            crate::aicode::CcpaEndpoint::Daily
-        );
-    }
-
-    #[test]
     fn extracts_validation_and_appeal_urls_from_google_rpc_errors() {
         let validation_body = serde_json::to_vec(&json!({
             "error": {
@@ -1407,6 +1339,28 @@ mod tests {
             stravia_vendor_sdk::AccountHoldReason::AppealRequired
         );
 
+        for (reason, expected) in [
+            (
+                "TOS_VIOLATION",
+                stravia_vendor_sdk::AccountHoldReason::AppealRequired,
+            ),
+            (
+                "ACCOUNT_SUSPENDED",
+                stravia_vendor_sdk::AccountHoldReason::AccountSuspended,
+            ),
+        ] {
+            let body = serde_json::to_vec(&json!({"error": {"details": [
+                {"@type": GOOGLE_RPC_ERROR_INFO, "reason": reason},
+                {"@type": GOOGLE_RPC_HELP, "links": [{"url": "https://accounts.example.test/action"}]}
+            ]}})).unwrap();
+            let signal = detect_account_hold(403, &body).expect("structured account restriction");
+            assert_eq!(signal.reason, expected);
+            assert_eq!(
+                signal.action_url.as_deref(),
+                Some("https://accounts.example.test/action")
+            );
+        }
+
         let scope_body = serde_json::to_vec(&json!({
             "error": {
                 "code": 403,
@@ -1483,15 +1437,15 @@ mod tests {
             }),
         ] {
             let bytes = serde_json::to_vec(&body).unwrap();
-            let err = inference_upstream_error(400, &headers, &bytes, false, false);
+            let err = inference_upstream_error(400, &headers, &bytes, false);
             assert!(
                 matches!(err.kind, ErrorKind::ProtectedReasoningRejected),
                 "expected ProtectedReasoningRejected for {body}, got {err:?}"
             );
             assert_eq!(err.upstream_status, Some(400));
 
-            // After output has already been emitted, never trigger replay recovery.
-            let after_output = inference_upstream_error(400, &headers, &bytes, true, true);
+            // After output has already been emitted, retain the original error classification.
+            let after_output = inference_upstream_error(400, &headers, &bytes, true);
             assert!(
                 !matches!(after_output.kind, ErrorKind::ProtectedReasoningRejected),
                 "must not classify after emitted_output for {body}"
@@ -1500,7 +1454,7 @@ mod tests {
     }
 
     #[test]
-    fn inference_upstream_error_gates_opaque_invalid_argument_on_untrusted_flag() {
+    fn inference_upstream_error_requires_explicit_reasoning_evidence() {
         let headers = Fields::new();
         let opaque = serde_json::to_vec(&json!({
             "error": {
@@ -1511,20 +1465,12 @@ mod tests {
         }))
         .unwrap();
 
-        let untrusted = inference_upstream_error(400, &headers, &opaque, false, true);
-        assert!(matches!(
-            untrusted.kind,
-            ErrorKind::ProtectedReasoningRejected
-        ));
-        assert_eq!(untrusted.upstream_status, Some(400));
-
-        let trusted = inference_upstream_error(400, &headers, &opaque, false, false);
+        let trusted = inference_upstream_error(400, &headers, &opaque, false);
         assert_eq!(
             trusted.kind.model_error_kind(),
             Some(AiErrorKind::InvalidRequest)
         );
 
-        // Specific non-signature 400 errors must never be misclassified even when untrusted.
         for specific in [
             json!({
                 "error": {
@@ -1558,7 +1504,7 @@ mod tests {
         ] {
             let status = specific["error"]["code"].as_u64().unwrap() as u16;
             let bytes = serde_json::to_vec(&specific).unwrap();
-            let err = inference_upstream_error(status, &headers, &bytes, false, true);
+            let err = inference_upstream_error(status, &headers, &bytes, false);
             assert!(
                 !matches!(err.kind, ErrorKind::ProtectedReasoningRejected),
                 "must not misclassify {specific}: got {err:?}"

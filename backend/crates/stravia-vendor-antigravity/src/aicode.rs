@@ -21,37 +21,6 @@ const SCOPE_COOLDOWN_MS: i64 = 60 * 60 * 1000;
 #[cfg(target_arch = "wasm32")]
 const MAX_CAS_ATTEMPTS: usize = 8;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum CcpaEndpoint {
-    Daily,
-    Prod,
-}
-
-impl CcpaEndpoint {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Daily => "daily",
-            Self::Prod => "prod",
-        }
-    }
-
-    pub(crate) fn parse(raw: &str) -> Option<Self> {
-        match raw.trim() {
-            "daily" => Some(Self::Daily),
-            "prod" => Some(Self::Prod),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn base_url(self) -> &'static str {
-        match self {
-            Self::Daily => crate::BASE_URL,
-            Self::Prod => crate::PROD_BASE_URL,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ApiBackend {
     Auto,
@@ -82,8 +51,6 @@ impl ApiBackend {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RouteState {
-    #[serde(default)]
-    pub ccpa_endpoint: Option<CcpaEndpoint>,
     #[serde(default)]
     pub migration_enabled: bool,
     #[serde(default)]
@@ -188,6 +155,10 @@ pub(crate) fn update_route_state(mut mutate: impl FnMut(&mut RouteState)) {
             let Ok(bytes) = serde_json::to_vec(&state) else {
                 return;
             };
+            // 同一份已加载的路由状态无需再等写租约；变更仍按原修订号 CAS。
+            if snapshot.payload.as_deref() == Some(bytes.as_slice()) {
+                return;
+            }
             match cell.compare_exchange(snapshot.revision, Some(&bytes)) {
                 Ok(()) => return,
                 Err(stravia_vendor_sdk::state::Error::Conflict) => continue,
@@ -581,13 +552,7 @@ pub(crate) fn build_request_body(
             if let Some(value) = source.get(key) {
                 let mut cloned = value.clone();
                 if key == "generationConfig" {
-                    enforce_thinking_mutual_exclusion(&mut cloned);
-                    // 对齐 CLI 1.5.24 aicode 抓包：generationConfig 显式保留 responseMimeType（默认空串）。
-                    if let Some(gen_cfg) = cloned.as_object_mut() {
-                        gen_cfg
-                            .entry("responseMimeType")
-                            .or_insert_with(|| Value::String(String::new()));
-                    }
+                    align_generation_config(&mut cloned);
                 }
                 out.insert(key.into(), cloned);
             }
@@ -600,7 +565,13 @@ pub(crate) fn build_request_body(
     Value::Object(out)
 }
 
-fn enforce_thinking_mutual_exclusion(gen_config: &mut Value) {
+/// 两个 AICode 服务都显式保留 responseMimeType，且 level 与 budget 不能同时提交。
+pub(super) fn align_generation_config(gen_config: &mut Value) {
+    if let Some(config) = gen_config.as_object_mut() {
+        config
+            .entry("responseMimeType")
+            .or_insert_with(|| Value::String(String::new()));
+    }
     let Some(thinking) = gen_config
         .get_mut("thinkingConfig")
         .and_then(Value::as_object_mut)
@@ -628,7 +599,6 @@ pub(crate) fn infer(
     labels: &Value,
     forced: bool,
     tool_name_map: Option<&crate::acp::ToolNameMap>,
-    protected_reasoning_untrusted: bool,
     state: &mut RouteState,
 ) -> Result<InferOutcome, PluginError> {
     let experience = resolve_experience(state, model).to_owned();
@@ -682,15 +652,10 @@ pub(crate) fn infer(
                 &resp_headers,
                 &err_bytes,
                 false,
-                protected_reasoning_untrusted,
             ));
         }
-        let (decoded, terminal_deltas) = crate::wire::read_inference_response(
-            host,
-            response,
-            tool_name_map,
-            protected_reasoning_untrusted,
-        )?;
+        let (decoded, terminal_deltas) =
+            crate::wire::read_inference_response(host, response, tool_name_map)?;
         return Ok(InferOutcome::Completed(Box::new(decoded), terminal_deltas));
     }
     unreachable!("bounded AICode inference loop always returns within two attempts")
@@ -722,23 +687,28 @@ fn is_orchestrator_experience(name: &str, exp: &serde_json::Map<String, Value>) 
         .is_some_and(selector::is_plan_execute_experiment)
 }
 
-/// Maps `GET /v1alpha:fetchConfig` (`availableExperiences` + `agySurfaceConfig`) into
-/// Stravia's `DiscoverResponse` for `api_backend = "aicode"`.
+/// Map the personal fetchConfig inventory to a catalog.
 pub(crate) fn discover_from_config(payload: &Value) -> Option<DiscoverResponse> {
     let experiences = payload.get("availableExperiences")?.as_array()?;
     let mut by_name: BTreeMap<&str, &serde_json::Map<String, Value>> = BTreeMap::new();
     for exp in experiences {
         let obj = exp.as_object()?;
         let name = obj.get("name")?.as_str()?.trim();
-        if !name.is_empty() {
+        if !name.is_empty() && !is_orchestrator_experience(name, obj) {
             by_name.insert(name, obj);
         }
     }
 
     let surface = payload.get("agySurfaceConfig");
-    let extract_names = |pointer: &str| -> Vec<&str> {
-        surface
-            .and_then(|s| s.pointer(pointer))
+    let extract_group = |key: &str| {
+        let group = surface.and_then(|s| s.get(key));
+        let default = group
+            .and_then(|g| g.get("defaultExperienceName"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let names: Vec<&str> = group
+            .and_then(|g| g.get("experienceNames"))
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
@@ -747,20 +717,16 @@ pub(crate) fn discover_from_config(payload: &Value) -> Option<DiscoverResponse> 
                     .filter(|s| !s.is_empty())
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        (names, default)
     };
 
-    let mut agent_names = extract_names("/agentExperiences/experienceNames");
+    let (mut agent_names, default_name) = extract_group("agentExperiences");
     if agent_names.is_empty() {
-        agent_names = by_name.keys().copied().collect();
+        agent_names.extend(by_name.keys().copied());
     }
-    let image_names = extract_names("/imageGenerationExperiences/experienceNames");
-    let search_names = extract_names("/webSearchExperiences/experienceNames");
-    let default_name = surface
-        .and_then(|s| s.pointer("/agentExperiences/defaultExperienceName"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let (image_names, _) = extract_group("imageGenerationExperiences");
+    let (search_names, _) = extract_group("webSearchExperiences");
 
     let mut seen_agents = BTreeSet::new();
     let mut families: BTreeMap<String, Vec<Variant>> = BTreeMap::new();
@@ -771,9 +737,6 @@ pub(crate) fn discover_from_config(payload: &Value) -> Option<DiscoverResponse> 
         let Some(exp) = by_name.get(name) else {
             continue;
         };
-        if is_orchestrator_experience(name, exp) {
-            continue;
-        }
         let metadata = experience_metadata(exp);
         let slug = selector::user_facing_slug(name);
         let (family, effort) = selector::family_and_effort(slug);
@@ -849,9 +812,6 @@ pub(crate) fn discover_from_config(payload: &Value) -> Option<DiscoverResponse> 
         let Some(exp) = by_name.get(name) else {
             continue;
         };
-        if is_orchestrator_experience(name, exp) {
-            continue;
-        }
         if let Some(model) = models.iter_mut().find(|m| m.id == name) {
             if !model.capabilities.iter().any(|c| c == "media_image") {
                 model.capabilities.push("media_image".into());
@@ -883,9 +843,6 @@ pub(crate) fn discover_from_config(payload: &Value) -> Option<DiscoverResponse> 
         let Some(exp) = by_name.get(name) else {
             continue;
         };
-        if is_orchestrator_experience(name, exp) {
-            continue;
-        }
         let search_meta = json!({"model_id": name});
         if let Some(model) = models.iter_mut().find(|m| m.id == name) {
             if !model.capabilities.iter().any(|c| c == "search") {

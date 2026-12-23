@@ -94,6 +94,9 @@ pub struct PluginPreview {
     pub is_downgrade: bool,
     pub inherits_credentials: bool,
     pub affected_providers: Vec<PluginProvider>,
+    /// 仅指本次升级移除且要求管理员先清理的通道连接。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub retired_channel_providers: Vec<PluginProvider>,
     pub network_permissions: Vec<PluginNetworkPermission>,
     pub removed_network_permissions: Vec<String>,
     pub discarded_data: Vec<PluginDataDiscard>,
@@ -119,6 +122,17 @@ pub struct PluginSummary {
     pub builtin_version: Option<String>,
     pub capabilities: Vec<String>,
     pub affected_bindings: Vec<PluginBindingImpact>,
+    pub pending_update: Option<PluginPreview>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon_svg: Option<String>,
+}
+
+/// 当前程序随附但尚未安装的供应商插件摘要，用于恢复入口与待确认预览展示。
+#[derive(Clone, Debug, Serialize)]
+pub struct BundledPluginSummary {
+    pub vendor_id: String,
+    pub name: String,
+    pub version: String,
     pub pending_update: Option<PluginPreview>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon_svg: Option<String>,

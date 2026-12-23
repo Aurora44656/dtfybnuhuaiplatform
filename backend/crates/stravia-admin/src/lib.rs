@@ -51,6 +51,7 @@ pub mod workers;
 
 pub use runtime::{AdminRuntime, GatewayAdminExt, GatewayBuilderAdminExt, PreparedGatewayAdminExt};
 
+pub use api_keys::{CreateManagedApiKey, KeyOwnership};
 pub use money::{ProviderCostPlanInput, provider_cost_plan_value};
 pub use projects::ProjectModel;
 pub use provider_connection::{
@@ -142,6 +143,13 @@ impl AdminService {
     pub(crate) fn oauth_refresh(&self) -> std::sync::Arc<OAuthRefreshRuntime> {
         runtime::runtime_state_from_gateway(&self.gw, |s| std::sync::Arc::clone(&s.oauth_refresh))
     }
+}
+
+/// 判断完整错误链中是否有数据库或 I/O 故障，供管理服务与 HTTP 适配层区分输入错误。
+pub fn is_storage_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<sqlx::Error>() || cause.is::<std::io::Error>())
 }
 
 pub(crate) fn coded_error(code: &str, message: &str, params: Value) -> anyhow::Error {

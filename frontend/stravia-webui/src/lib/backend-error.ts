@@ -101,6 +101,12 @@ function resolveErrorPayload(error: unknown): { raw: string; payload: ErrorPaylo
   return { raw, payload: direct ?? parseErrorPayload(raw) }
 }
 
+/** 从批量绑定错误中读取提交数组的零基位置；不把整批或无效错误归到某一行。 */
+export function batchBindErrorIndex(error: unknown): number | null {
+  const index = resolveErrorPayload(error).payload?.params?.item_index
+  return typeof index === 'number' && Number.isSafeInteger(index) && index >= 0 ? index : null
+}
+
 export function extractBackendErrorCode(error: unknown): string | null {
   const code = resolveErrorPayload(error).payload?.code
   return typeof code === 'string' && code.length > 0 ? code : null
@@ -133,6 +139,8 @@ export function catalogSelectionStale(error: unknown): boolean {
 export function localizeMarketplaceError(error: unknown, locale: Locale = getLocale()): string {
   const options = { locale }
   switch (resolveErrorPayload(error).payload?.code) {
+    case 'retired_channel_in_use':
+      return m.market_auto_update_retired_channel({}, options)
     case 'data_reset_required':
       return m.market_auto_update_data_reset({}, options)
     case 'network_permission_expansion':
@@ -270,6 +278,14 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
       return m.backend_error_web_provider_delete_forbidden({}, options)
     case 'WEB_PROVIDER_NAME_CONFLICT':
       return m.backend_error_web_provider_name_conflict({ name }, options)
+    case 'BATCH_BIND_REFRESH_FAILED':
+      return m.provider_batch_refresh_failed({}, options)
+    case 'BATCH_BIND_INVALID_SIZE':
+      return m.provider_batch_invalid_size({}, options)
+    case 'PROVIDER_MODEL_NOT_FOUND':
+      return m.backend_error_provider_model_not_found({}, options)
+    case 'PROVIDER_MODEL_UNAVAILABLE':
+      return m.backend_error_provider_model_unavailable({}, options)
     case 'PROVIDER_MODEL_INVALID_CHANGES': {
       const detail = extractString(payload.params, 'error')
       return m.backend_error_unknown({ message: detail || payload.message || raw }, options)
@@ -470,6 +486,24 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
       return m.backend_error_auth_session_required({}, options)
     case 'AUTH_COMPLETION_IN_PROGRESS':
       return m.backend_error_auth_completion_in_progress({}, options)
+    case 'AUTH_CODE_EXCHANGE_FAILED':
+      return m.backend_error_auth_code_exchange_failed({}, options)
+    case 'AUTH_PROFILE_FAILED':
+      return m.backend_error_auth_profile_failed({}, options)
+    case 'AUTH_PERMISSIONS_FAILED':
+      return m.backend_error_auth_permissions_failed({}, options)
+    case 'AUTH_IDENTITY_MISMATCH':
+      return m.backend_error_auth_identity_mismatch({}, options)
+    case 'AUTH_LICENSES_FAILED':
+      return m.backend_error_auth_licenses_failed({}, options)
+    case 'AUTH_LICENSE_SELECTION_REQUIRED':
+      return m.backend_error_auth_license_selection_required({}, options)
+    case 'AUTH_LICENSE_DENIED':
+      return m.backend_error_auth_license_denied({}, options)
+    case 'AUTH_LICENSE_SERVICE_DISABLED':
+      return m.backend_error_auth_license_service_disabled({}, options)
+    case 'AUTH_NO_LICENSE':
+      return m.backend_error_auth_no_license({}, options)
     case 'AUTH_EXCHANGE_REJECTED':
       return m.backend_error_auth_exchange_rejected({}, options)
     case 'AUTH_EXCHANGE_RETRYABLE':

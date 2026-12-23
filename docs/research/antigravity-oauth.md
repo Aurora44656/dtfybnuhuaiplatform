@@ -1,12 +1,12 @@
 # Antigravity CLI OAuth 与模型协议调研
 
-从 2026-10-04 的初次调研到 2026-12-12 的 CLI 1.5.30 隔离验证，本文按操作和采样版本区分证据。
+从 2026-10-04 的初次调研到 2026-12-20 的 CLI 1.6.1 隔离验证，本文按操作和采样版本区分证据。
 
-[1.5.30 模拟登录与分叉](#2026-12-12agy-1530-模拟登录流式思考与指定轮次分叉) · [OAuth 契约](#3-oauth-契约) · [项目、模型与额度](#4-项目模型与额度) · [模型映射](antigravity-model-mapping.md) · [网页搜索](antigravity-cli-web-search.md) · [条款与风险](#7-条款与运营风险)
+[1.6.1 隔离验证](#2026-12-20agy-161-隔离验证) · [1.6.0 历史验证](#2026-12-18agy-160-隔离验证) · [OAuth 契约](#3-oauth-契约) · [项目、模型与额度](#4-项目模型与额度) · [模型映射](antigravity-model-mapping.md) · [网页搜索](antigravity-cli-web-search.md) · [条款与风险](#7-条款与运营风险)
 
 ## 结论与证据边界
 
-Stravia 使用独立 `antigravity` Vendor Plugin 提供 consumer Google OAuth、账号模型发现、Gemini 形态的模型推理及账号共享额度监控。默认构建仍只内嵌 `base`；管理员本地导入专属 Wasm 后才有此接入。
+当前 `antigravity` Vendor Plugin 提供个人 `oauth` 和 `google-ai-ultra` 两个通道。默认构建只内嵌 `base`，管理员需另行安装专属 Wasm。下文未特别注明时描述个人 `oauth` 通道；[Business / Teams](#business--teams) 记录的是官方客户端和旧插件的历史样本，当前插件已撤销组织 `business` 通道。
 
 **公开 CLI 仓库不是 CLI 网络层的开源源码。** [Antigravity CLI 仓库固定提交](https://github.com/google-antigravity/antigravity-cli/tree/65a3c69e388148c9327f307efe82ddb1c0c8d7d4) 提供 README、CHANGELOG、examples 和 demo，未提供所需的 OAuth、HTTP client 或序列化实现。初次调研先分析开源代理与监控源码，再静态分析实际 CLI 1.2.16 发布包：恢复 Go 函数名、反汇编 OAuth/请求头/序列化函数，解码内嵌 protobuf `FileDescriptorProto`。初次静态调研没有执行下载的 CLI 或读取本机凭据；此后的经授权真实运行、官方 CLI 抓包、隔离 Stravia 验证和证据边界分别记录于第 6 节及[模型映射调研](antigravity-model-mapping.md)。本文不能替代未公开的官方 CLI 源码或证明未采集版本的行为。
 
@@ -53,7 +53,7 @@ d4247430e04cebdbe1ca93d9ccb483cd2f3daeb4cdb0ace5a71cd130e0bdab84
 
 ## 3. OAuth 契约
 
-| 项目 | CLI 1.2.16 consumer 配置 |
+| 项目 | CLI 1.6.0 consumer 配置 |
 | --- | --- |
 | authorize | `https://accounts.google.com/o/oauth2/auth` |
 | token/refresh | `https://oauth2.googleapis.com/token` |
@@ -61,10 +61,10 @@ d4247430e04cebdbe1ca93d9ccb483cd2f3daeb4cdb0ace5a71cd130e0bdab84
 | grant | 授权码；PKCE `S256`；`access_type=offline`、`prompt=consent` |
 | 交互 | Google 网站回调后复制授权码，粘贴到 Stravia；不监听本地端口 |
 | token body | `application/x-www-form-urlencoded` |
-| 交换字段 | `grant_type=authorization_code`、`client_id`、公开 native-client `client_secret`、`code`、`redirect_uri`、`code_verifier` |
-| 刷新字段 | `grant_type=refresh_token`、`client_id`、公开 native-client `client_secret`、`refresh_token` |
+| 交换字段 | `grant_type=authorization_code`、`client_id`、公开 native-client `client_secret`、`code`、`redirect_uri`、`code_verifier`、`scope` |
+| 刷新字段 | `grant_type=refresh_token`、`client_id`、公开 native-client `client_secret`、`refresh_token`、分阶段的 `scope` |
 
-consumer 使用七个 scope：
+1.6.0 新授权页面请求 `https://www.googleapis.com/auth/flexible-api`。授权码交换只请求 `openid` 和 `userinfo.email`；随后刷新增加 `userinfo.profile`，以该令牌读取 `GET https://www.googleapis.com/oauth2/v2/userinfo`，再换取以下六项 consumer 业务范围。旧连接正常刷新不追加范围；手动导入刷新凭据直接申请业务范围。
 
 ```text
 https://www.googleapis.com/auth/cloud-platform
@@ -73,14 +73,39 @@ https://www.googleapis.com/auth/userinfo.profile
 https://www.googleapis.com/auth/cclog
 https://www.googleapis.com/auth/experimentsandconfigs
 https://www.googleapis.com/auth/aicode
-openid
 ```
 
-社区实现常见的五个 scope、`/o/oauth2/v2/auth` 和 `http://localhost:51121/oauth-callback` 不等于本版本 CLI 的原生配置。本实现采用二进制核对的 consumer application 参数，不提供 GCP/企业登录，不接受下游覆盖 OAuth 地址、scope 或回调。代码中的公开 native-client application 参数不是用户令牌，不应据此声称 Stravia 是 Google 官方客户端。
+社区实现常见的五个 scope、`/o/oauth2/v2/auth` 和 `http://localhost:51121/oauth-callback` 不等于本版本 CLI 的个人账号配置。插件不接受下游覆盖 OAuth 地址、scope 或回调。代码中的公开 native-client application 参数不是用户令牌，不应据此声称 Stravia 是 Google 官方客户端。
 
 宿主允许 `AuthorizationCode + callback=None + manual_input.type=text`；这仍是 OAuth 授权码流程，不伪装成只保存静态 secret 的 `Manual`。SDK 拒绝没有 callback 且没有手动 text 输入的授权码描述符。Server 返回有效模式 `manual`、`listener_state=not_required`、无端口；现有 WebUI 根据描述符展示 secret 输入框，不增加 Antigravity 专属 UI 分支。
 
 插件生成独立 state 和 verifier，忽略下游自报 state/redirect。回调 URL 输入必须匹配固定 redirect、state，拒绝重复参数和畸形编码；手动原始授权码依赖会话 PKCE。刷新不因响应省略 refresh token 而清空原 token，保留账号与 project 绑定；永久 OAuth 拒绝与 HTTP/network 临时错误分开。可选 `id_token` 的身份声明仅作显示/绑定，不参与授权判定，也不保存完整 JWT。
+
+资料读取暂时失败时，续办沿用已换取的资料令牌；若返回 401，续办改用最新的刷新凭据重新申请资料令牌。两者均不再提交授权码。consumer 业务令牌若明确返回不完整的授权范围，插件不向模型服务发送该令牌，也不将其交付为连接凭据。
+
+### Business / Teams
+
+> 以下为官方客户端及旧插件的历史研究，当前插件已撤销此通道。已有连接的处置见[升级说明](../design/vendor-plugins.md#antigravity--antigravity)。
+
+选择 **Antigravity Business / Teams** 新建连接，使用已获组织授权的 Google 账号，不要修改默认地址。个人和组织连接互不转换。粘贴授权码或完整网站回调网址，再确认组织许可证；即使只有一项也需确认。原有授权码或刷新令牌后加空格和项目 ID 的方式仍仅在唯一匹配时绑定；如果部分区域不可达，不能仅凭项目 ID 自动绑定。可通过登录链接选择已返回的许可，或用 `PROJECT_ID/LOCATION/TIER` 指定完整目标。更换组织需重新授权。第三方 OAuth 接入可能违反 Google 条款并导致账号暂停。
+
+2026-12-19 的官方 agy 1.6.1 Linux `login --no-browser` 隔离对照（合成身份与许可，非真实账号）：登录阶段 UA 为 `1.6.1`／`cl=1048171266`。从首次兑换的刷新凭据分别申请资料与业务权限，业务资料与许可证并行查询。资料刷新 403、首次资料 503、业务资料 403 或缺少 ID 不妨碍选择有效许可；身份冲突、业务授权范围不足仍中止。区域不可达或个别许可字段损坏时只呈现可验证的许可。与 CLI 不同，缺项目的许可不能用于登录，不探测个人套餐，不改用其他应用的 OAuth 客户端。存量刷新沿用原客户端及已绑定项目。
+
+`fetchLicenses` 在选择前发出，不带 `X-Goog-User-Project`。若 Google 返回 `403 PERMISSION_DENIED`，且 [ErrorInfo](https://github.com/googleapis/googleapis/blob/master/google/api/error_reason.proto) 指明 `SERVICE_DISABLED`、`service=businessaicode.googleapis.com`，表示请求所用消费项目未启用 Business AI Code API，不是授权码错误或许可证为空。消费项目不一定属于登录用户；改填项目、换码或重试不能启用 API。[Gemini Team](https://antigravity.google/docs/teams/) 无需用户自备 Cloud 项目，官方支持使用[指定客户端的 Google 登录](https://antigravity.google/docs/business/authentication/)。[Cloud 托管 Enterprise 的 API、IAM 与许可证要求](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools-settings)不能替代第三方应用的[OAuth 客户端与回调域授权](https://developers.google.com/identity/protocols/oauth2/policies)。本地插件不能授予准入、开通云服务或替换消费项目。
+
+2026-12-19 复核 [1.6.1 Release](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.6.1)（2026-12-18 21:59 UTC）与默认安装脚本的 Linux amd64 manifest，下载包逐字节相同，SHA-256 `773d7e6bdcd48d5d522e09ffa100b56d3247a95d570f41ad72fe4ce4dd2f963b`、manifest SHA-512 及 `--version` 均吻合。在仅 loopback 的独立网络命名空间、临时 CA、独立 HOME/XDG 和合成 Team 许可下执行 `agy usage --json` 与 `agy usage`。见[额度采集](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-business-usage.json)和[独立复采](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-business-usage.repeat.json)。
+
+- 区域 `fetchConfig`、`fetchQuotaStatus` 的请求 UA 升至 `1.6.1`／`cl=1048171266`，头序与 TLS 形态未变。开关为假、缺失或只有暗发开关时未请求额度；显式为真时观察到额度请求，也出现只读配置而未发额度请求的运行，不据此推断真实账户权益。插件顺序读取配置和额度，不额外查询身份或发遥测。
+- CLI 在 `command.data` 展示摘要、组和窗口说明，按 `groups[].buckets` 输出名称、窗口、禁用状态、剩余比例或数量和重置时刻；同一窗口同时给比例和数量会被拒绝。合成 0.625 在 JSON 保留比例、文本显示 62%，零比例和数量零分别显示 0% 和 0，缺值显示 `quota info unavailable`，禁用项不显示重置时间。仅顶层 `buckets` 的合成响应没有 CLI 摘要。
+- Stravia 保留可验证的顶层读数，按窗口键合并重复项，说明随标签显示；百分比不先取整，数量不猜单位、上限或模型归属。无读数的有名窗口与其他有效项并列时显示暂无数据，全部缺值不覆盖历史。明确禁用项不以零值参与耗尽判断。越界比例、冲突读数、格式错误不作为成功结果。可在供应商详情刷新单个连接，也可在额度总览刷新一个或全部；真实账号和服务准入未经此次隔离对照验证。
+
+以下来自 Linux amd64 官方 agy 1.6.0 的隔离 `login --no-browser`、`models`、`usage --json`、`acp --disable-telemetry`。仅 loopback、临时证书、空工作区和合成身份、许可、实验与模型响应；没有验证真实账号权益、服务端可用性或具体套餐的开放范围。1.6.1 复采见[区域推理样本](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-business.json)和[独立复采](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-business-repeat.json)。
+
+- CLI 会并行探测个人与组织套餐。插件按已选通道只申请相应业务范围：Business 完成两项、三项身份阶段后使用上述前五项范围，不请求 `auth/aicode`。`GET https://businessaicode.googleapis.com/v1beta:fetchLicenses` 带登录 UA 和 `X-Aicode-Account-Track: business`。正常刷新保留已绑定许可，不重复选套餐，不创建项目。
+- 以许可证的 `projectId`、`location` 和 `userTier` 为准，不拿 `processingLocation` 替代区域。缺省区域和 `global` 用全局域名；`us-central1` 等区域使用 `us-central1-businessaicode.googleapis.com`，`us`、`eu` 等多区域使用 `businessaicode.us.rep.googleapis.com`、`businessaicode.eu.rep.googleapis.com`。项目路径为 `/v1beta/projects/{project}/locations/{location}:{rpc}`，`X-Goog-User-Project` 必须与路径一致。项目请求的 UA 含 `auth_method=gcp; datacollection_opt_in=false; telemetry_force_disabled=true`，ACP 另含 `host_path=unknown/unknown`。HTTP/1.1 与个人通道使用同一 TLS 形态。
+- 连接检查只读 `GET :fetchConfig?entitlement.userTier=…`；目录按 `agySurfaceConfig` 的 Agent、网页搜索和生图组选择 `availableExperiences`。仅当 `enable-ge-baic-quota-visibility` 显式开启才查询 `GET :fetchQuotaStatus`，同样带套餐参数。仅有 `dark-launch-aicode-quota-status` 不代表可见；未开放、空响应和剩余 0% 不等价。
+- `POST :streamGenerateContent?alt=sse` 使用扁平请求和响应，`aicode.experience` 是所选档位，`entitlement.userTier` 来自许可证。不发个人信封或 `sessionId`。1.6.1 另加与 `cascade_id` 相同的 `X-Aicode-Conversation-Id`。请求、轨迹和用户轮身份走 `X-Aicode-Request-Id`、`X-Aicode-Trajectory-Id`、`X-Aicode-Prompt-Id`。两次区域样本中父分支步号 0/2/4，首轮后分叉的子分支是 2/4，独立的轨迹及 cascade 继承分叉点的 `last_execution_id`，不发个人分叉标签。同一用户轮工具续跑保留 Prompt 和 Trajectory，递增 Request 序号。
+- `POST :generateContent` 网页搜索使用 `enterpriseWebSearch`，生图使用 `imageConfig.aspectRatio`。两者不带用户轮、轨迹头或 Agent 标签；仅生图带 `image_gen/…` 请求标识。CLI 内部的后台请求不属于插件调用。权限拒绝、额度关闭或许可缺失均不转发到个人服务。
 
 ## 4. 项目、模型与额度
 
@@ -111,22 +136,13 @@ openid
 
 ### 请求头
 
-模型、项目与额度 POST 采用 2026-12-12 在本地模拟服务观测的 agy 1.5.30 Linux/amd64 ACP consumer 业务 UA，由插件固定构造身份与内容类型，宿主协商响应压缩：
+1.6.0 的业务 POST 顺序为 `Host`、`User-Agent`、`Content-Length`、`Authorization`、`Content-Type: application/json`、`X-Aicode-Account-Track: consumer`、`Accept-Encoding: gzip`。GET 没有正文或正文头。不透传下游身份或自定义头。三个场景的 UA 以 `antigravity/cli/1.6.0 (aidev_client; os_type=linux; arch=amd64; cl=1046865824` 开头，按操作追加：
 
-```text
-Authorization: Bearer <this connection's access token>
-Content-Type: application/json
-User-Agent: antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown)
-Accept-Encoding: gzip
-```
+- 登录、项目初始化和轮询：`)`。
+- `models`、`usage` 和插件的只读连接检查：`; auth_method=consumer)`。
+- ACP 流式推理、搜索和生图：`; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown)`。
 
-`/cli/` 不是可省略的展示片段：同一账号、project、端点和请求体下，缺少它时上游仅返回 8 个 Agent 档位；补回后返回 14 个，包含 Gemini 3.7／3.8 Flash。早期最小差分验证表明仅补回 `/cli/` 即可恢复清单，见 [模型映射调研第 9 节](antigravity-model-mapping.md#9-官方有-3738-而-stravia-缺项的根因)。当前版本与构建号取自官方 1.5.30 ACP 实际请求，不从发布标签或其它平台的二进制推测；旧版样本仍按其原始版本保留。
-
-这里的模型后端指 agy 实际访问的 `daily-cloudcode-pa.googleapis.com`，不是另一种客户端。本插件的模型后端操作选择 HTTP/1.1；请求体不压缩，响应只声明 gzip 压缩，未压缩响应也可读取。推理、模型目录、项目、额度和生图均使用定长 JSON。当前宿主网络层不补 `Accept`，推理请求头顺序与同连接 ClientHello 由原生采集 fixture 校验；不是早期 reqwest 默认头路径。1.5.8 的 HTTP ClientHello 新增 `http/1.1` ALPN，内置 `antigravity` shape 升为 revision 2。JSON 排列、TCP 时序及未采集的平台不在一致性承诺内。
-
-OAuth 使用独立的 `oauth2.googleapis.com/token` profile：`Content-Type: application/x-www-form-urlencoded`、`User-Agent: Go-http-client/2.0`、`Accept-Encoding: gzip`，由传输层计算正文长度，当前宿主不补 `Accept`。它不使用模型后端的 CLI UA 或 HTTP/1-only 选项；保持默认 HTTP 协商，历史官方刷新样本使用 HTTP/2。2026-11-13 没有重新验证授权交换或刷新；1.5.13 捕获中的 OAuth HTTP/1.1 与 `Go-http-client/1.1` 受代理强制 HTTP/1.1 限制，不能证明原生默认协议改变。管理员的代理和强制 HTTP/1 配置仍按现有契约生效，不承诺这种非捕获配置下的协议／UA 组合与官方逐字一致。交换和刷新继续使用原有表单认证方式，不新增 Basic 探测或自动重试。
-
-operation GET 不带 JSON Content-Type。二进制 `setHeaders` 没有默认注入社区代理常见的 `X-Goog-Api-Client` 或 `Client-Metadata`；本插件也不注入它们。不读取或合并 ProviderSnapshot.client_headers，不允许下游替换 Bearer、User-Agent 或增加供应商自定义头。Host、Content-Length、HTTP/2 framing 等传输层必需信息由宿主 HTTP 实现负责，不宣称是完整 CLI transport fingerprint。
+`/cli/` 对可见清单的历史差分见[模型映射调研第 9 节](antigravity-model-mapping.md#9-官方有-3738-而-stravia-缺项的根因)。OAuth 和用户资料使用 `Go-http-client/1.1`，不带业务跟踪头。交换与刷新使用定长表单，业务使用定长 JSON；均协商 gzip 响应。
 
 ### 外层与内层
 
@@ -198,6 +214,41 @@ CLI 1.3.2 历史记录中的 Gemini 3.8 Flash Medium/High 预算分别为 `4000`
 依据 [Protobuf field presence](https://protobuf.dev/programming-guides/field_presence/)，上述已存在消息中的隐式 presence 标量省略等于零；缺失整个消息并不等于存在且全零。插件因此仅在已见终态、`usageMetadata` 为对象且报告有效 prompt 与 output/total 计数时，将省略的 `cachedContentTokenCount` 归一化为零。终态前的部分 usage、缺失 usage、无效计数与显式缓存值保持原样。共享 Gemini codec 不采用该私有规则；`thoughtsTokenCount` 独立保留，累计输出包含思考一次，后续累计修订覆盖已有快照。
 
 ## 6. 本地及真实账号验证与限制
+
+### 2026-12-20：agy 1.6.1 隔离验证
+
+发行归档和 manifest 的比对见上文 12 月 19 日记录。本次本地 Linux amd64 安装产物 `agy --version` 为 1.6.1，解包后可执行文件 SHA-256 为 `93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57`，未重新下载归档。仓库上次完整推理基线为 1.6.0；组织登录和额度已是 1.6.1。
+
+每轮使用新建 HOME、XDG 和空工作区，独立网络命名空间只启用 loopback，临时 CA 和不转发的模拟服务仅提供合成响应。个人与组织各两轮，另以不同目录能力复采。保留同一连接的[登录](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-oauth.json)、[个人推理](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-inference.json)和[组织推理](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-business.json)脱敏模式及各自复采，不保留身份、提示词、TLS 随机材料或原始流量。
+
+- 登录表单范围、个人项目和模型目录头序未变。阶段 UA 为 1.6.1／cl=1048171266。HTTP/1.1、ALPN、ClientHello 扩展体形态、密钥组及 JA4 与 1.6.0 样本一致，传输 revision 保持 3。组织 Agent 请求新增 X-Aicode-Conversation-Id，等于当前 cascade，分叉轮换；组织搜索和生图没有该头。
+- 两个通道的模拟搜索和 16:9 生图均走非流式 generateContent；个人 web_search 无 requestId，image_gen 有 requestId，组织请求仍扁平且仅图片带请求号。只验证了请求形态，未验证生成图片成功、上游接受性、实际配额或真实模型可用性。个人 models、usage --json 可读取合成数据；组织 usage 此次未获得有效读数，沿用 12 月 19 日专门样本。
+- ACP 静态提示头及十个工具的顺序未变。个人目录仅 read_file 变更：明确 100 MB 限制；纯文本不宣告媒体参数，图片、PDF、视频分别增加 ImageOptions、DocumentOptions、VideoOptions。单能力与组合目录均按所选档位投影。原目录已经保留每档的输入模态，缺失时按文本处理。更新需重建并导入插件；已有完整档位元数据无需重同步，旧记录缺少模态时需重同步才能启用对应选项。
+
+#### 1.6.1 会话与签名对照
+
+|场景|官方合成请求|网关边界|
+|---|---|---|
+|个人连续轮|同一 C、T，生成序号 0/1，步号 0/2，外层后缀 1/3；sessionId 为 C 的有符号 FNV-1a64|同一连接延续，首轮无 last_execution_id|
+|首轮后 fork|子分支换 C/T/sessionId，从序号 1、步号 2 继续，边界 1，保留上一执行号；父分支继续步号 4|只从所选 checkpoint 继承|
+|Gemini → Claude → Gemini|同一 C/T，三项 used 标志从 FFF 变为 TTT 并保持；Gemini 签名和 thought 在 Claude 请求消失，回到 Gemini 后恢复|只回放匹配签发域的签名；跨域另保留公开摘要，区别于 CLI 丢弃 thought 的行为|
+|单工具续跑|Gemini 步号 8→10，结果角色 model；Claude 17→19，结果角色 user。无签名 Gemini 首个函数调用出现占位签名|占位只用于允许的工具调用，不作为历史签名|
+|503 后重试|生成序号 6 不变，步号 12→13，外层后缀 13→14，上一执行号不变；下一用户轮序号 7、步号 15|结算失败占一步；CAS 重算不代表又向上游发包|
+|跨进程 session/load|上一请求步号 19，重启后 22；模型回到目录默认，生成序号由 9 到 10|原生重新加载与网关重开数据库不同，后者不凭空插入 CLI 步骤|
+|A→Codex→A、A→另一账号 B→A、A→Codex→B|没有相应的原生跨供应商导入入口；只观察到新会话生成序号为 0，Gemini 三项标志 FFF|按[原生计数规则](antigravity-model-mapping.md#13-agy-1511-labels-生命周期静态与离线多轮对照2026-11-19)推导：新段不继承旧生成或执行号，按导入历史计步。未生效的 B 失败退回 A 不产生新段。上述三条、失败回退、CAS 及历史隔离仅由网关离线测试验证|
+
+下节记录保留 1.6.0 的观测；链接中的当前夹具已由 1.6.1 复采替换。
+
+### 2026-12-18：agy 1.6.0 隔离验证
+
+[默认安装脚本](https://antigravity.google/cli/install.sh)的 [Linux amd64 manifest](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json) 与 [官方 Release](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.6.0)（2026-12-17 16:26 UTC）均指向 1.6.0。分别下载的归档逐字节相同，SHA-256 `fa87f972d284c69cc2dad2ed3f080c7a3ef2293ab49798ac6f338acd7db8b4c6` 和 manifest SHA-512 均通过，`--version` 为 `1.6.0`。
+
+两轮独立 HOME、XDG、空工作区和网络命名空间只启用 loopback。临时 CA 只供子进程使用，模拟服务不转发。账号、授权码、套餐、目录、额度、SSE、搜索结果与图片均为合成数据。下列观测证明 CLI 怎样发送和消费这些样本，不证明 Google 线上接受、授权资格或模型可用性。
+
+- `login --no-browser` 的授权、刷新、用户资料和项目请求见[脱敏 OAuth 样本](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-oauth.json)。分别给不同范围分配独立合成令牌，确认 `loadCodeAssist` 用六项 consumer 范围；五项范围用于 Business 探测，插件的个人通道不探测 Business，也不重复 CLI 套餐选择后的刷新。无项目样本触发 `onboardUser` 和 `GET /v1internal/operations/…`。无可选套餐时 CLI 登录失败。
+- `models` / `usage --json` 分别返回模拟清单和 70% 剩余额度。`paidTier.usesGcpTos` 为真和假时 consumer 均使用 daily；不从此标志切换域名。未观察到 `setUserSettings`。升级插件不修改已有账号设置。
+- `acp --disable-telemetry` 的[推理样本](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-inference.json)和重复采集保持相同头序与十项内置工具。父会话两轮、以首轮 `messageId` 分叉两轮、父会话再续一轮，步号分别为父 0/2/4、子 2/4，子边界为 1。另测 Gemini 预算 8192 和 Claude MEDIUM；工具回填分别为 `model` 和 `user`。`search_web` 和 `generate_image` 均触发非流式 `generateContent` 后再流式续轮；搜索在普通和 Vertex 模拟目录分别选 `googleSearch`、`enterpriseWebSearch`，生图只传 `aspectRatio`。CLI 的独立 `checkpoint` 请求不是插件推理操作，不额外发起。未触发 consumer AICode 迁移，`/v1alpha` 分支由 Wasm 模拟宿主验证，不当作此次官方捕获。
+- 所有登录和模型请求均使用 HTTP/1.1，ALPN 仅 `http/1.1`。同连接 ClientHello 的 JA4 为 `t13d1312h1_f57a46bbacb6_3f0b252f59a9`，扩展 50 不再出现，新增 314 字节的随机 ECH GREASE，两个 key share 是 X25519MLKEM768 和独立 P-384。统一使用 `antigravity` revision 3；GREASE 不加密 SNI，不改变证书校验。旧宿主不支持该声明，需要更新宿主后重新导入 Wasm。
 
 ### 2026-12-12：agy 1.5.30 模拟登录、流式思考与指定轮次分叉
 
@@ -386,6 +437,16 @@ Codec 422 个单元测试、Core History Marker 22 个回归及真实 Wasm/loopb
 实际使用两次推理：Responses SSE 返回只读 `read_local_receipt` 工具调用，客户端回填新生成的合成 receipt 后，非流式请求原样回放完整交付历史，不提供 `previous_response_id`。两轮均 completed，最终回答逐字使用工具 receipt；第二轮严格关联第一轮 Generation 节点，普通 Observation 只有一次输入预览。捕获中仅有两次 upstream request，没有恢复重放。
 
 两次实际选择器均为既有 `gemini-3.8-flash-high`，内层均携带 `thinkingConfig: {"includeThoughts": true}`，没有重复强度字段。上游仍只返回真实受保护签名，没有可读 thought 文本；这不构成失败，也没有为取得正文而额外调用。两轮 prompt 合计 224、output 131、其中 reasoning 105；终态 usage 均省略缓存字段，按已核实的私有标量语义得到 cache read 0、净输入 224。临时实例与凭据文件已清理。
+
+### OpenCode 2.6.4：Google AI Ultra
+
+2026-12-19 使用 [GitHub 最新正式版 v2.6.4](https://github.com/anomalyco/opencode/releases/tag/v2.6.4)（2026-12-18 发布）的 Linux x64 官方包，按发布页 SHA-256 校验。对比 2.5.1，[google-ai-plan.ts](https://github.com/anomalyco/opencode/blob/v2.6.4/packages/core/src/plugin/provider/google-ai-plan.ts) 增加了 Google 免费服务条款提示，五个模型及默认顺序不变。该通道独立于 agy 的个人和组织协议。
+
+在隔离目录用合成凭据、回环 HTTPS 和只返回固定文本的本地 MCP `client_read` 驱动 `opencode run --standalone`，禁用全部内置工具。两次独立 `capture-client` 捕获与旧版 ClientHello 和 HTTP/1.1 头序一致，UA 为 `opencode/2.6.4`，shape 仍为 revision 1。另用 mock SSE 验证 Gemini 4 Hydrogen 无工具请求、Gemini 3.5 Flash-Lite `low` 工具调用及 `--continue` 追问。未连接 Google，不能证明账号资格、额度或服务端接受性。
+
+- 三次 `POST /v1beta/interactions:createPerUserQuota` 均为 `stream: true`、`store: false`。会话与项目头稳定，工具续轮沿用 trace 并更换 span，追问更换 trace。
+- [第三次请求样本](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-opencode-google-ai-ultra.multiturn.json) 已替换路径和日期。前三次请求的 `input` 依次为该样本前 1、4、6 步：用户输入；追加带签名的思考摘要、函数调用和结果；再追加模型正文和用户追问。Stravia 开启系统指令桥接时另有前置两步。
+- [Interactions 编解码](https://github.com/anomalyco/opencode/blob/v2.6.4/packages/ai/src/protocols/google-interactions.ts) 允许 `step.start` 自带 `summary` 或 `content`，不能只读取后续增量。工具返回的 JSON 对象保留结构，不编码为字符串。
 
 ## 7. 条款与运营风险
 

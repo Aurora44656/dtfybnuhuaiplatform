@@ -67,6 +67,15 @@ describe('allowance forecast presentation', () => {
     expect(summarizeAllowance({ status: 'fresh', allowances: [disabled], models: [] }).state).toBe('unknown')
   })
 
+  test('previews a remaining count ahead of a window with only a reset time', () => {
+    const missing = allowance({ key: 'a', reset_at: 10 })
+    for (const value of [124, 0]) {
+      const count = allowance({ key: 'b', remaining: { value, unit: 'unknown' } })
+      const summary = summarizeAllowance({ status: 'fresh', allowances: [missing, count], models: [] })
+      expect(summary.windows.map(({ item }) => item)).toEqual([count, missing])
+    }
+  })
+
   test('does not call a flat empty window no-risk', () => {
     const item = allowance({
       used_percent: 100,
@@ -131,6 +140,23 @@ describe('allowance forecast presentation', () => {
     expect(nextRelevantResetAt([healthy, upcoming])).toBe(upcoming.reset_at)
     expect(nextRelevantResetAt([healthy])).toBe(healthy.reset_at)
   })
+})
+
+test('only a persisted hold without account or model readings replaces a failed or missing sample', () => {
+  const held = { reason: 'appeal_required' as const, held_at: '2026-12-01', updated_at: '2026-12-01' }
+  const snapshot = {
+    status: 'error' as const,
+    error: { category: 'verification_required' as const, message: 'Verification required' },
+    account_hold: held,
+    allowances: [],
+    models: [],
+  }
+  expect(summarizeAllowance(snapshot).state).toBe('held')
+  expect(summarizeAllowance(undefined, held).state).toBe('held')
+  expect(summarizeAllowance({ ...snapshot, account_hold: null }).state).toBe('failed')
+  const readings = [allowance({ condition: 'tight' })]
+  expect(summarizeAllowance({ ...snapshot, status: 'stale', allowances: readings }).state).toBe('stale')
+  expect(summarizeAllowance({ ...snapshot, models: [{ model: 'Pro', allowances: readings }] }).state).toBe('stale')
 })
 
 test('ranks a model outage ahead of account forecasts without promoting historical windows to alerts', () => {

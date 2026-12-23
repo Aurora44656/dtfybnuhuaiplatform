@@ -2,8 +2,17 @@ export type ProviderAllowanceStatus = 'fresh' | 'stale' | 'error'
 export type AllowanceKind = 'quota_window' | 'request_allowance' | 'balance'
 export type AllowanceCondition = 'normal' | 'tight' | 'exhausted'
 export type ExhaustionForecastStatus = 'no_risk' | 'will_exhaust' | 'unknown'
+/** Host-classified diagnostics. A denied check is not evidence of an invalid credential. */
 export type ProviderAllowanceErrorCategory =
-  'authentication' | 'verification_required' | 'rate_limited' | 'timeout' | 'upstream_unavailable' | 'invalid_response'
+  | 'visibility_disabled'
+  | 'no_data'
+  | 'permission_denied'
+  | 'authentication'
+  | 'verification_required'
+  | 'rate_limited'
+  | 'timeout'
+  | 'upstream_unavailable'
+  | 'invalid_response'
 
 export type ProviderAllowanceVerificationKind = 'verify' | 'appeal'
 
@@ -65,6 +74,9 @@ export interface ProviderAccountHold {
   held_at: string
   updated_at: string
 }
+
+/** Safe probe links; only an active appeal can supply missing fields from storage. */
+export type ProviderAccountHoldLinks = Pick<ProviderAccountHold, 'action_url' | 'learn_more_url'>
 
 export type ProviderAccountHoldResumeStatus = 'resumed' | 'still_held' | 'not_held'
 

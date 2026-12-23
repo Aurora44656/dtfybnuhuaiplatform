@@ -32,7 +32,16 @@ use stravia_web_search::WebSearchConfig;
 use crate::oauth_callback::OAuthCallbackManager;
 use stravia_core::db::models::*;
 
+/// 为 Desktop 装配与 Server 相同的 CLI 令牌和身份接口，不挂载 Web 批准入口。
+/// 挂在 `/api/v1` 下；仅从直连 Host 恢复实例地址，不信任转发头。
+pub fn desktop_cli_router(auth: stravia_admin::identity::cli::CliAuth) -> Router {
+    crate::AdminEntryPolicy::default().protect(cli::client_router(auth))
+}
+
 mod account_preferences;
+mod cli;
+mod cli_admin;
+mod cli_tools;
 mod connect_clients;
 mod money;
 mod performance;
@@ -314,6 +323,10 @@ fn create_router_inner(
             delete(clear_provider_model_allowance_suspensions_handler),
         )
         .route(
+            "/providers/{id}/account-hold/links",
+            post(provider_account_hold_links_handler),
+        )
+        .route(
             "/providers/{id}/account-hold/resume",
             post(resume_provider_account_hold_handler),
         )
@@ -321,6 +334,7 @@ fn create_router_inner(
             "/currency",
             get(money::get_currency).put(money::put_currency),
         )
+        .route("/user-quota/rpm", get(get_user_rpm).put(put_user_rpm))
         .route("/web-provider-kinds", get(list_web_provider_kinds_handler))
         .route(
             "/web-providers",
@@ -423,6 +437,7 @@ fn create_router_inner(
             get(list_models_handler).post(create_model_handler),
         )
         .route("/models/bind", post(bind_route_handler))
+        .route("/models/bind-batch", post(bind_routes_handler))
         .route("/models/unbind", post(unbind_route_handler))
         .route(
             "/models/{route_id}/target-statuses",
@@ -453,6 +468,11 @@ fn create_router_inner(
         .route("/routes/{route_id}", models_item)
         .route("/spend/preview", post(money::preview_spend_reset))
         .route(
+            "/user-quota/spend",
+            get(money::get_user_spend).put(money::put_user_spend),
+        )
+        .route("/user-quota/spend/reset", post(money::reset_user_spend))
+        .route(
             "/projects",
             get(list_projects_handler).post(create_project_handler),
         )
@@ -469,6 +489,10 @@ fn create_router_inner(
         .route(
             "/projects/{id}/features/web-search",
             put(update_project_web_search_override_handler),
+        )
+        .route(
+            "/projects/{id}/features/web-fetch",
+            put(update_project_web_fetch_override_handler),
         )
         .route(
             "/projects/{id}/features/media-understanding/image",
@@ -603,6 +627,7 @@ fn create_router_inner(
         .route("/stats/providers", get(stats_by_provider))
         .route("/stats/workers", get(stats_by_worker))
         .route("/stats/api-keys", get(stats_by_api_key))
+        .route("/stats/sources", get(stats_by_source))
         .route("/stats/projects", get(stats_by_project))
         .route(
             "/performance/recording",
@@ -670,11 +695,9 @@ fn create_router_inner(
             }
         }),
     );
-    api = api.merge(capabilities_route)
+    api = api
+        .merge(capabilities_route)
         .nest("/cli-manager", stravia_cli_manager::router(gateway.clone()));
-    if let Some(auth_state) = auth.clone() {
-        api = api.layer(middleware::from_fn_with_state(auth_state, require_admin));
-    }
     // Catalog logos are public assets. Debug bundle downloads are separately authorized
     // by a single-use opaque ticket so browser navigation never exposes Admin credentials.
     let mut public_api = Router::new()
@@ -699,6 +722,30 @@ fn create_router_inner(
             get(consume_bundle_ticket),
         )
         .with_state(gateway.clone());
+    if let Some(auth_state) = auth.clone() {
+        let grants = stravia_admin::identity::cli::CliAuth::new(
+            gateway.storage.clone(),
+            auth_state.auth_provider.clone(),
+            auth_state.authorizer.clone(),
+        );
+        api = api.merge(cli::devices_router(grants.clone()));
+        public_api = public_api.merge(cli_tools::router(grants.clone(), gateway.clone()));
+        if auth_state.mode == crate::AdminMode::Server {
+            let flow = stravia_admin::identity::cli::device::DeviceFlow::new(grants.clone());
+            api = api
+                .merge(cli::browser_router(grants.clone()))
+                .merge(cli::device::browser_router(flow.clone()));
+            public_api = public_api
+                .merge(cli::client_router(grants))
+                .merge(cli::device::client_router(flow));
+        }
+        api = api
+            .layer(Extension(auth_state.authorizer.clone()))
+            .layer(middleware::from_fn_with_state(auth_state, require_admin));
+    }
+    if let Some(state) = &auth {
+        public_api = public_api.merge(cli_admin::router(gateway.clone(), state));
+    }
     if let Some(extra_public) = extra_public_routes {
         public_api = public_api.merge(extra_public);
     }
@@ -785,7 +832,7 @@ use updates::*;
 use web::*;
 
 #[cfg(test)]
-mod history_recall_mcp_cutover_tests;
+mod history_recall_catalog_tests;
 #[cfg(test)]
 mod project_features_tests;
 #[cfg(test)]

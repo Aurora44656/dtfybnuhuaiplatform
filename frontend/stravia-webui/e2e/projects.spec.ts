@@ -49,7 +49,7 @@ test('overview returns from global setup and offers only the next missing resour
   await step.getByRole('link', { name: 'Connect a provider' }).click()
   await expect(page).toHaveURL('/admin/providers')
   haveProvider = true
-  await page.getByRole('link', { name: 'Return to project' }).click()
+  await page.getByRole('link', { name: 'Project workspace' }).click()
   await expect(page).toHaveURL('/projects/default')
   await expect(step.getByRole('link')).toHaveAttribute('href', '/admin/models')
   haveModel = true
@@ -101,6 +101,8 @@ test('overview separates billed usage from cost, keeps partial data and switches
           failed_request_count: 1,
           total_input_tokens: 46,
           total_output_tokens: null,
+          total_cache_read_tokens: 54,
+          total_cache_write_tokens: 11,
           currency: { symbol: '$' },
           billing: { amount: '7', known_count: 3, unknown_count: 1 },
           actual_cost: { amount: '19', known_count: 4, unknown_count: 0 },
@@ -114,6 +116,8 @@ test('overview separates billed usage from cost, keeps partial data and switches
               request_count: 6,
               total_input_tokens: 46,
               total_output_tokens: 1,
+              total_cache_read_tokens: 54,
+              total_cache_write_tokens: 11,
             },
           ]
     return route.fulfill({ json: { data } })
@@ -161,7 +165,11 @@ test('overview separates billed usage from cost, keeps partial data and switches
   fail = false
   await retry.click()
   await main.getByRole('tab', { name: 'Tokens' }).click()
-  await expect(main.getByRole('slider', { name: 'Tokens' })).toHaveAttribute('aria-valuetext', /Tokens: 47$/)
+  const trend = main.getByRole('region', { name: 'Traffic trend' })
+  await expect(trend.locator('strong')).toHaveText(['100'])
+  const tokens = trend.getByRole('slider', { name: 'Tokens' })
+  await tokens.hover({ position: { x: 1, y: 40 } })
+  await expect(tokens.locator('.hint')).toContainText('Token: 101')
   await page.getByRole('button', { name: 'Switch project: Team' }).click()
   await page.getByRole('searchbox', { name: 'Search projects' }).fill('beta')
   await page.getByRole('link', { name: 'Beta', exact: true }).click()
@@ -223,7 +231,7 @@ test('overview ranks models against all requests and keeps hidden models reachab
   const ranking = main.getByRole('region', { name: 'Requests by model' })
   await expect(ranking.getByRole('listitem').first()).toContainText('75%')
   await expect(ranking.getByRole('link').first()).toHaveAccessibleName('Route 5')
-  await expect(ranking.getByRole('link').first()).toContainText('75%')
+  await expect(ranking.getByRole('link').first()).toHaveAccessibleDescription(/75%/)
   await expect(ranking.getByRole('link', { name: 'Route 4' })).toHaveCount(0)
   await ranking.getByRole('button', { name: 'View all 6' }).click()
   await expect(ranking.getByRole('link', { name: 'Route 4' })).toHaveAttribute('href', /model=model-4/)
@@ -321,7 +329,7 @@ test('global administration retains the originating task across reload and histo
   await expect(page).toHaveURL(/\/admin$/)
   await nav.getByRole('link', { name: 'Models', exact: true }).click()
   await expect(page).toHaveURL(/\/admin\/models$/)
-  await expect(nav.getByRole('link', { name: 'Return to project' })).toHaveAttribute(
+  await expect(nav.getByRole('link', { name: 'Project workspace' })).toHaveAttribute(
     'href',
     new URL(source).pathname + new URL(source).search,
   )
@@ -333,14 +341,13 @@ test('global administration retains the originating task across reload and histo
   await page.setViewportSize({ width: 320, height: 680 })
   const trigger = page.getByRole('button', { name: 'Open navigation' })
   await trigger.click()
-  await nav.getByRole('link', { name: 'Return to project' }).click()
+  await nav.getByRole('link', { name: 'Project workspace' }).click()
   await expect(page).toHaveURL(source)
   await expect(trigger).toBeFocused()
-  await expect(breadcrumb).toContainText('Team')
-  await expect(breadcrumb).toContainText('API Keys')
+  await expect(breadcrumb.getByRole('button', { name: 'Switch project: Team' })).toHaveText('API Keys')
   await page.goBack()
   await expect(page).toHaveURL(/\/admin\/models$/)
-  await expect(breadcrumb).toContainText('Global administration')
+  await expect(breadcrumb).toHaveText('Models')
 })
 
 test('a direct global deep link keeps its scope without inventing a source project', async ({ page }) => {
@@ -351,7 +358,7 @@ test('a direct global deep link keeps its scope without inventing a source proje
   await breadcrumb.getByRole('link', { name: 'Models' }).click()
   await expect(page).toHaveURL(/\/admin\/models$/)
   const nav = page.getByRole('navigation', { name: 'Primary navigation' })
-  await nav.getByRole('link', { name: 'All projects' }).click()
+  await nav.getByRole('link', { name: 'Project workspace' }).click()
   await expect(page).toHaveURL(/\/projects$/)
 })
 
@@ -638,7 +645,7 @@ test('default project settings preserve allocations and return from the same glo
   await main.getByRole('button', { name: 'Save', exact: true }).click()
   await expect(page.getByText('Project saved', { exact: true })).toBeVisible()
   await page.reload()
-  await page.getByRole('link', { name: 'Return to project' }).click()
+  await page.getByRole('link', { name: 'Project workspace' }).click()
   await expect(page).toHaveURL('/projects/default/settings')
   await expect(main).toContainText('31')
   await expect(main).toContainText('Primary')
@@ -1070,12 +1077,51 @@ const generation = { ...inherited, validation: { valid: false, code: 'media_gene
 const effective = {
   project_id: project.id,
   web_search: inherited,
+  web_fetch: inherited,
   media_understanding: { image: inherited, audio: inherited },
   media_generation: { image: generation, speech: generation },
   reversible_redaction: {
     ...inherited,
     effective: { enabled: false, disabled_builtin_rules: [], global_custom_rule_overrides: {} },
   },
+}
+
+for (const locale of ['en-US', 'zh-CN']) {
+  test(`CLI web reading works without a search route (${locale})`, async ({ page, context }) => {
+    const english = locale === 'en-US'
+    await page.addInitScript((language) => localStorage.setItem('stravia-locale', language), locale)
+    await page.route('**/api/v1/web-search/external-routes', (route) => route.fulfill({ json: { data: [] } }))
+    let fetchView = inherited
+    const view = () => ({ data: { ...effective, web_fetch: fetchView } })
+    await page.route('**/api/v1/projects/team/effective-config', (route) => route.fulfill({ json: view() }))
+    const endpoint = '**/api/v1/projects/team/features/web-fetch'
+    await page.route(endpoint, (route) => {
+      const override = route.request().postDataJSON()
+      fetchView = { mode: override.mode, override, effective: override.config }
+      return route.fulfill({ json: view() })
+    })
+    await page.goto('/projects/team/features/web-search')
+    const section = page.getByRole('region', { name: english ? 'CLI webpage reading' : 'CLI 网页读取' })
+    await expect(page.getByRole('region', { name: english ? 'Web search' : '联网搜索', exact: true })).toBeVisible()
+    await expect(section).toHaveCount(0)
+    const settings = await context.newPage()
+    await prepareApp(settings)
+    await settings.goto('/account#experimental-features')
+    const experiments = settings.locator('#experimental-features-enabled')
+    await experiments.click()
+    await section.getByRole('radio', { name: english ? 'Project override' : '单独配置' }).click()
+    await section.getByRole('switch').click()
+    await experiments.click()
+    await expect(section.getByRole('switch')).toBeChecked()
+    const saved = page.waitForResponse(endpoint)
+    await section.getByRole('button', { name: english ? 'Save' : '保存', exact: true }).click()
+    expect((await saved).request().postDataJSON()).toEqual({ mode: 'override', config: { enabled: true } })
+    await expect(section).toHaveCount(0)
+    await experiments.click()
+    await page.reload()
+    await expect(section.getByRole('switch')).toBeChecked()
+    await expect(page.locator('#proj-ws-route')).toHaveCount(0)
+  })
 }
 
 test('Project can enable search despite a disabled default, then restore inheritance without changing another project', async ({
@@ -1108,7 +1154,8 @@ test('Project can enable search despite a disabled default, then restore inherit
   await expect(link).toContainText('Disabled')
   await link.click()
   await expect(page).toHaveURL(/team\/features\/web-search$/)
-  const mode = page.getByRole('radiogroup', { name: 'Web search' })
+  const searchSection = page.getByRole('region', { name: 'Web search', exact: true })
+  const mode = searchSection.getByRole('radiogroup', { name: 'Web search' })
   const inherit = mode.getByRole('radio', { name: 'Inherit global' })
   const override = mode.getByRole('radio', { name: 'Project override' })
   await expect(inherit).toBeChecked()
@@ -1127,12 +1174,12 @@ test('Project can enable search despite a disabled default, then restore inherit
   await page.keyboard.press('Tab')
   await page.keyboard.press('Shift+Tab')
   await expect(override).toBeFocused()
-  await page.getByRole('switch').click()
-  await page.getByRole('combobox').click()
+  await searchSection.getByRole('switch').click()
+  await searchSection.getByRole('combobox').click()
   await page.getByRole('option', { name: 'Search service' }).click()
   const save = async () => {
     const response = page.waitForResponse(endpoint)
-    await page.getByRole('button', { name: 'Save', exact: true }).click()
+    await searchSection.getByRole('button', { name: 'Save', exact: true }).click()
     return (await response).request().postDataJSON()
   }
   expect(await save()).toEqual({
@@ -1140,7 +1187,7 @@ test('Project can enable search despite a disabled default, then restore inherit
     config: { enabled: true, backend: { kind: 'external', route_id: modelName } },
   })
   await page.reload()
-  await expect(page.getByRole('switch')).toBeChecked()
+  await expect(searchSection.getByRole('switch')).toBeChecked()
   await page.goto('/projects/beta/features')
   await expect(link).toContainText('Disabled')
   await page.goto('/projects/team/features')
@@ -1148,7 +1195,7 @@ test('Project can enable search despite a disabled default, then restore inherit
   await expect(link).toContainText('Enabled')
   await expect(page.getByRole('link', { name: /Credential Protection/ })).toContainText('Inherit global')
   await link.click()
-  await page.getByRole('radio', { name: 'Inherit global' }).click()
+  await inherit.click()
   expect(await save()).toEqual({ mode: 'inherit' })
   await page.goto('/projects/team/features')
   await expect(link).toContainText('Inherit global')

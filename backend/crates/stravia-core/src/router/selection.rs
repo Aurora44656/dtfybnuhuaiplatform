@@ -248,7 +248,8 @@ impl RouteSelector {
             ) => resolved.preferred_target(principal, id),
             _ => None,
         };
-        let cache_affinity_target = if purpose == RoutePurpose::Inference {
+        let cache_affinity_target = if purpose == RoutePurpose::Inference && conversation.is_none()
+        {
             self.cache_affinity
                 .preferred_target(principal, &route.id, request)
                 .await
@@ -1504,9 +1505,7 @@ mod tests {
         UsageStatsStore,
     };
     use stravia_runtime_contract::protocol::ir::request::MediaRoutingMode;
-    use stravia_runtime_contract::protocol::ir::{
-        AiErrorKind, AiItem, MessageContent, Role, Usage,
-    };
+    use stravia_runtime_contract::protocol::ir::{AiErrorKind, AiItem, MessageContent, Role};
 
     fn target(provider: &str, priority: i32) -> TargetConfig {
         TargetConfig {
@@ -1673,14 +1672,6 @@ mod tests {
             .map(|(provider, _)| provider.into())
     }
 
-    fn large_usage() -> Usage {
-        Usage {
-            prompt_tokens: 20_000,
-            required_components_known: true,
-            ..Default::default()
-        }
-    }
-
     /// Storage backed by `MemoryStorage` whose usage snapshot and provider-model
     /// lookup can be shaped per test.
     struct FixtureStorage {
@@ -1780,6 +1771,14 @@ mod tests {
             project_id: Option<&str>,
         ) -> anyhow::Result<Vec<crate::db::models::ApiKeyStats>> {
             self.delegate.stats_by_api_key(window, project_id).await
+        }
+
+        async fn stats_by_source(
+            &self,
+            window: crate::db::models::StatsWindow,
+            project_id: Option<&str>,
+        ) -> anyhow::Result<Vec<crate::db::models::UsageSourceStats>> {
+            self.delegate.stats_by_source(window, project_id).await
         }
 
         async fn stats_by_project(
@@ -2165,16 +2164,13 @@ mod tests {
     #[tokio::test]
     async fn cache_affinity_applies_only_without_conversation_identity() {
         let fixture = fixture(memory(), no_continuation());
-        let seeded = request();
+        let mut seeded = request();
+        seeded
+            .items
+            .extend([AiItem::output_text("reply"), user_item("more")]);
         fixture
             .cache_affinity
-            .record_success(
-                &principal(),
-                "route-id",
-                &seeded,
-                "affinity:model",
-                &large_usage(),
-            )
+            .record_success(&principal(), "route-id", &seeded, "affinity:model")
             .await;
         let route = route(vec![target("primary", 10), target("affinity", 0)]);
 
@@ -2198,9 +2194,16 @@ mod tests {
         assert_eq!(next_provider(&mut policy).as_deref(), Some("affinity"));
         drop(policy);
 
-        // A conversation identity suppresses the cache hint entirely.
-        let mut identified = request();
-        identified.parameters.cache.key = Some("chat-b".into());
+        // A generation parent suppresses the hint even with identical cache controls.
+        let mut identified = seeded;
+        crate::router::stamp_previous_response_id(&mut identified, "parent");
+        assert!(
+            fixture
+                .cache_affinity
+                .preferred_target(&principal(), "route-id", &identified)
+                .await
+                .is_some()
+        );
         let mut identified_policy = {
             register_targets(&fixture.storage, &route).await;
             fixture

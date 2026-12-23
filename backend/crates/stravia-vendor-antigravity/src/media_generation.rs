@@ -31,6 +31,10 @@ struct ImageGenerationEnvelope<'a> {
     request_type: &'static str,
 }
 
+pub(super) fn request_id(timestamp_ms: i64, trajectory_id: uuid::Uuid) -> String {
+    format!("image_gen/{timestamp_ms}/{trajectory_id}/1")
+}
+
 fn build_envelope<'a>(
     project: &'a str,
     model: &'a str,
@@ -40,7 +44,7 @@ fn build_envelope<'a>(
 ) -> ImageGenerationEnvelope<'a> {
     ImageGenerationEnvelope {
         project,
-        request_id: format!("image_gen/{timestamp_ms}/{trajectory_id}/1"),
+        request_id: request_id(timestamp_ms, trajectory_id),
         request,
         model,
         user_agent: "antigravity",
@@ -48,6 +52,7 @@ fn build_envelope<'a>(
     }
 }
 
+/// 按所选模型提交生图请求并解码图片；参数、参考图或上游响应无效时返回错误。
 pub(crate) fn generate(
     host: &GuestHost,
     provider: &ProviderSnapshot,
@@ -74,17 +79,14 @@ pub(crate) fn generate(
     );
     let body = serde_json::to_vec(&envelope)
         .map_err(|_| invalid("Antigravity image request could not be encoded"))?;
-    let headers = client::headers(provider)?;
+    let request = stravia_vendor_sdk::net::Request {
+        method: "POST".into(),
+        url: client::endpoint(provider, "generateContent"),
+        headers: client::headers(provider)?,
+        body,
+    };
     host.emit_started()?;
-    let response = client::http_start(
-        host,
-        stravia_vendor_sdk::net::Request {
-            method: "POST".into(),
-            url: client::endpoint(host, provider, "generateContent"),
-            headers,
-            body,
-        },
-    )?;
+    let response = client::http_start(host, request)?;
     let status = response.status()?;
     let headers = response.headers()?;
     if !(200..300).contains(&status) {

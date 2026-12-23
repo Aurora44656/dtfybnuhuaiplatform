@@ -27,12 +27,13 @@ fn verification_response(
     }
 }
 
+/// Read personal account allowance windows.
 pub(crate) fn execute(
     host: &GuestHost,
     provider: &ProviderSnapshot,
 ) -> Result<AllowanceResponse, PluginError> {
-    let backend = crate::aicode::ApiBackend::from_provider(provider)?;
     let stored = |key: &str| provider.credentials.get(key).and_then(Value::as_str);
+    let backend = crate::aicode::ApiBackend::from_provider(provider)?;
     let account_label = first_account_label([stored("email"), stored("name")]);
     if backend == crate::aicode::ApiBackend::Aicode {
         let payload = match crate::aicode::fetch_quota_status(host, provider) {
@@ -70,6 +71,11 @@ pub(crate) fn execute(
         }
         return Ok(response);
     }
+    let links_only = provider
+        .operation_metadata
+        .get(stravia_vendor_sdk::guest::ACCOUNT_HOLD_LINKS_METADATA_KEY)
+        .and_then(Value::as_bool)
+        == Some(true);
     let project = crate::client::project(host, provider)?;
     let payload = match crate::client::post_json_detailed(
         host,
@@ -87,14 +93,21 @@ pub(crate) fn execute(
                 crate::client::extract_verification_from_error_body(status, &body)
             {
                 let mut plan = None;
-                if verification.url.is_none()
-                    && let Ok(discovery) = crate::client::post_json(
+                if verification.url.is_none() {
+                    let discovery = match crate::client::post_json(
                         host,
                         provider,
                         "loadCodeAssist",
                         &json!({"metadata":{"ideType":"ANTIGRAVITY"}}),
-                    )
-                {
+                    ) {
+                        Ok(discovery) => discovery,
+                        Err(error) if links_only && error.kind.account_hold_signal().is_some() => {
+                            return Err(error);
+                        }
+                        Err(_) => {
+                            return Ok(verification_response(account_label, plan, verification));
+                        }
+                    };
                     plan = plan_label(&discovery);
                     if let Some(fallback) =
                         crate::client::extract_verification_from_load_code_assist(&discovery)
@@ -112,7 +125,7 @@ pub(crate) fn execute(
             }
             return Err(error);
         }
-        Err(crate::client::DetailedHttpError::Other(error)) => return Err(error),
+        Err(error) => return Err(error.into_plugin_error()),
     };
     let mut response = parse(&payload).ok_or_else(|| {
         plugin_error(
@@ -120,16 +133,24 @@ pub(crate) fn execute(
             "Upstream quota summary has no valid allowances or an unsupported shape",
         )
     })?;
-    // 登录时由 Google id_token 的 `email`、`name` 声明保存。
-    response.account_label = account_label;
-    // 等级只是附加展示信息，与 Command Code 的订阅查询一致：该请求失败时不让额度读取失败。
+    // 普通额度读取只附加等级；取链时，即使额度可读也要检查本次账号发现中的申诉证据。
     let discovery = crate::client::post_json(
         host,
         provider,
         "loadCodeAssist",
         &json!({"metadata":{"ideType":"ANTIGRAVITY"}}),
-    )
-    .ok();
+    );
+    if links_only {
+        // HTTP 拒绝已由 upstream_error 提取账号信号（包括仅有 google.rpc.Help 的申诉）。
+        if let Some(verification) =
+            crate::client::extract_verification_from_load_code_assist(&discovery?)
+        {
+            return Ok(verification_response(account_label, None, verification));
+        }
+        return Ok(response);
+    }
+    response.account_label = account_label;
+    let discovery = discovery.ok();
     if let Some(discovery) = discovery.as_ref() {
         crate::client::record_load_code_assist(discovery, None);
     }
@@ -177,6 +198,36 @@ fn text<'a>(object: &'a Map<String, Value>, key: &str) -> Option<Option<&'a str>
 }
 
 fn parse(payload: &Value) -> Option<AllowanceResponse> {
+    parse_windows(payload).filter(has_reading)
+}
+
+fn has_reading(response: &AllowanceResponse) -> bool {
+    response
+        .allowances
+        .iter()
+        .any(|item| item.used_percent.is_some() || item.remaining.is_some())
+}
+
+// 同一共享池的多个来源共用读数；不从显示标签反推状态，也不按分隔符拆解上游文本。
+struct Window {
+    item: AllowanceItem,
+    disabled: bool,
+}
+
+impl Window {
+    fn finish(mut self) -> AllowanceItem {
+        if self.disabled {
+            self.item.label.push_str(" (disabled)");
+        } else if self.item.label.ends_with(" (disabled)") {
+            // 旧界面以 ASCII 空格加后缀识别禁用。普通说明用不换行空格保留原意。
+            let end = self.item.label.len() - " (disabled)".len();
+            self.item.label.replace_range(end..end + 1, "\u{a0}");
+        }
+        self.item
+    }
+}
+
+fn parse_windows(payload: &Value) -> Option<AllowanceResponse> {
     let object = payload.as_object()?;
     let mut items = BTreeMap::new();
     // 先读分组，重复的顶层 bucket 不会抹掉账号共享池的显示标签。
@@ -196,16 +247,10 @@ fn parse(payload: &Value) -> Option<AllowanceResponse> {
             insert(&mut items, bucket, None)?;
         }
     }
-    if !items
-        .values()
-        .any(|item: &AllowanceItem| item.used_percent.is_some() || item.remaining.is_some())
-    {
-        return None;
-    }
     Some(AllowanceResponse {
         resets: None,
         reset_result: None,
-        allowances: items.into_values().collect(),
+        allowances: items.into_values().map(Window::finish).collect(),
         models: Vec::new(),
         plan_label: None,
         account_label: None,
@@ -214,11 +259,7 @@ fn parse(payload: &Value) -> Option<AllowanceResponse> {
     })
 }
 
-fn insert(
-    items: &mut BTreeMap<String, AllowanceItem>,
-    bucket: &Value,
-    group: Option<&str>,
-) -> Option<()> {
+fn insert(items: &mut BTreeMap<String, Window>, bucket: &Value, group: Option<&str>) -> Option<()> {
     let object = bucket.as_object()?;
     let id = text(object, "bucketId")?;
     let window = match text(object, "window")? {
@@ -262,29 +303,26 @@ fn insert(
                 .timestamp_millis(),
         ),
     };
-    // 没有 fraction 不等于额度为零；仅 reset/window 也不是可用额度快照。
     if fraction.is_none() && amount.is_none() && !disabled {
         return Some(());
     }
-    let key = match id {
-        Some(id) => format!("bucket:{id}"),
-        None => format!(
+    let name = display.or(window).or(id).or(group)?;
+    let key = match (id, window) {
+        (Some(id), _) => format!("bucket:{id}"),
+        (None, Some(window)) => format!(
             "window:{}",
-            serde_json::to_string(&(group.unwrap_or(""), window?)).ok()?
+            serde_json::to_string(&(group.unwrap_or(""), window)).ok()?
         ),
+        _ => return None,
     };
-    let name = display.or(window).or(id)?;
     let mut label = match group {
         Some(group) => format!("{group} / {name}"),
-        None => name.to_owned(),
+        _ => name.to_owned(),
     };
     if let Some(window) = window
         && name != window
     {
         label.push_str(&format!(" ({window})"));
-    }
-    if disabled {
-        label.push_str(" (disabled)");
     }
     // 百分比仅表示共享池使用率，不伪造 token 上限或货币单位。
     let used_percent = fraction.map(|fraction| decimal((1.0 - fraction) * 100.0));
@@ -321,46 +359,51 @@ fn insert(
         resets_at_unix_ms: reset,
         condition,
     };
-    if let Some(existing) = items.get_mut(&key) {
-        // 两处允许补齐省略值，但冲突不是可安全覆盖的成功快照。
-        if existing.label.ends_with(" (disabled)") != disabled {
-            return None;
+    match items.entry(key) {
+        std::collections::btree_map::Entry::Vacant(slot) => {
+            slot.insert(Window { item, disabled });
         }
-        merge(&mut existing.used_percent, item.used_percent, |a, b| a == b)?;
-        merge(&mut existing.remaining, item.remaining, |a, b| {
-            a.value == b.value && a.unit == b.unit && a.currency == b.currency
-        })?;
-        merge(
-            &mut existing.resets_at_unix_ms,
-            item.resets_at_unix_ms,
-            |a, b| a == b,
-        )?;
-        merge(&mut existing.window_seconds, item.window_seconds, |a, b| {
-            a == b
-        })?;
-        if !disabled {
-            let used = existing
-                .used_percent
-                .as_deref()
-                .and_then(|value| value.parse::<f64>().ok());
-            let zero = existing
-                .remaining
-                .as_ref()
-                .is_some_and(|value| value.value == "0");
-            existing.condition = if used == Some(100.0) || (used.is_none() && zero) {
-                Some("exhausted".into())
-            } else {
-                used.map(|used| {
-                    if used > 80.0 {
-                        "tight".into()
-                    } else {
-                        "normal".into()
-                    }
-                })
-            };
+        std::collections::btree_map::Entry::Occupied(slot) => {
+            let entry = slot.into_mut();
+            // 两处允许补齐省略值，但冲突不是可安全覆盖的成功快照。
+            if entry.disabled != disabled {
+                return None;
+            }
+            let existing = &mut entry.item;
+            merge(&mut existing.used_percent, item.used_percent, |a, b| a == b)?;
+            merge(&mut existing.remaining, item.remaining, |a, b| {
+                a.value == b.value && a.unit == b.unit && a.currency == b.currency
+            })?;
+            merge(
+                &mut existing.resets_at_unix_ms,
+                item.resets_at_unix_ms,
+                |a, b| a == b,
+            )?;
+            merge(&mut existing.window_seconds, item.window_seconds, |a, b| {
+                a == b
+            })?;
+            if !disabled {
+                let used = existing
+                    .used_percent
+                    .as_deref()
+                    .and_then(|value| value.parse::<f64>().ok());
+                let zero = existing
+                    .remaining
+                    .as_ref()
+                    .is_some_and(|value| value.value == "0");
+                existing.condition = if used == Some(100.0) || (used.is_none() && zero) {
+                    Some("exhausted".into())
+                } else {
+                    used.map(|used| {
+                        if used > 80.0 {
+                            "tight".into()
+                        } else {
+                            "normal".into()
+                        }
+                    })
+                };
+            }
         }
-    } else {
-        items.insert(key, item);
     }
     Some(())
 }

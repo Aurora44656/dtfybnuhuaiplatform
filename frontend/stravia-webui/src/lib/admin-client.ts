@@ -22,6 +22,7 @@ import type { UpdateChannel, UpdateReleaseNotes, UpdateStatus } from '#lib/produ
 import type {
   ApiKey,
   ApiKeySpend,
+  UserSpend,
   SpendResetPolicy,
   AudioUnderstandingOverride,
   CapabilitiesResponse,
@@ -43,6 +44,7 @@ import type {
   PlatformLlmConfigView,
   UpdatePlatformLlmConfig,
   NewProviderCostPlan,
+  ProviderAccountHoldLinks,
   ProviderAccountHoldResumeResult,
   ProviderCostPlan,
   CredentialRuleCatalog,
@@ -287,7 +289,6 @@ export interface ArtifactSettings {
   client_base_url: string
   external_signed_downloads: boolean
   file_public_base_url: string | null
-  upload_prompt_injection: boolean
   s3: ArtifactS3Settings | null
   image_compression: ImageCompressionSettings
 }
@@ -440,6 +441,16 @@ export const admin = {
   /** Resolve the next UTC boundary without saving; rejects invalid schedules and aborted requests. */
   previewSpendReset: (policy: SpendResetPolicy, signal: AbortSignal) =>
     request<{ next_reset_at: string }>('POST', '/spend/preview', policy, true, signal),
+  userSpend: {
+    get: () => request<UserSpend>('GET', '/user-quota/spend'),
+    /** Remove the current user's cap and schedule without clearing spending. Requires global ManageSecurity. */
+    removeLimit: () => request<UserSpend>('PUT', '/user-quota/spend', { spend_limit: null }),
+  },
+  userRpm: {
+    get: () => request<{ rpm_limit: number | null }>('GET', '/user-quota/rpm'),
+    /** Remove only the current user's RPM cap. Requires global ManageSecurity. */
+    removeLimit: () => request<{ rpm_limit: number | null }>('PUT', '/user-quota/rpm', { rpm_limit: null }),
+  },
   currency: {
     /** `null` means the instance still uses USD. */
     get: async (): Promise<CustomCurrency | null> =>
@@ -553,6 +564,9 @@ export const admin = {
     credentials: (id: string) =>
       request<Record<string, unknown>>('GET', `/providers/${encodeURIComponent(id)}/credentials`),
     testModels: (id: string) => request<string[]>('GET', `/providers/${encodeURIComponent(id)}/test-models`),
+    /** Fetch safe links (including retained appeal URLs) without resuming or updating query caches. */
+    accountHoldLinks: (id: string) =>
+      request<ProviderAccountHoldLinks>('POST', `/providers/${encodeURIComponent(id)}/account-hold/links`),
     resumeAccountHold: (id: string, force = false) =>
       request<ProviderAccountHoldResumeResult>('POST', `/providers/${encodeURIComponent(id)}/account-hold/resume`, {
         force,
@@ -697,6 +711,8 @@ export const admin = {
     get: (routeId: string) => request<Route>('GET', `/models/${encodeURIComponent(routeId)}`),
     create: (input: CreateRoute) => request<Route>('POST', '/models', input),
     bind: (input: BindRouteInput) => request<Route>('POST', '/models/bind', input),
+    /** 按顺序原子提交绑定，校验失败时 params.item_index 指向输入项。 */
+    bindBatch: (items: BindRouteInput[]) => request<void>('POST', '/models/bind-batch', { items }),
     unbind: (input: UnbindRouteInput) => request<Route | null>('POST', '/models/unbind', input),
     update: (routeId: string, input: UpdateRoute) =>
       request<Route>('PUT', `/models/${encodeURIComponent(routeId)}`, input),
@@ -870,6 +886,8 @@ export const admin = {
     effectiveConfig: (id: string) =>
       request<EffectiveProjectConfigView>('GET', `/projects/${encodeURIComponent(id)}/effective-config`),
     features: {
+      updateWebFetch: (id: string, input: FeatureOverride<{ enabled: boolean }>) =>
+        request<EffectiveProjectConfigView>('PUT', `/projects/${encodeURIComponent(id)}/features/web-fetch`, input),
       updateWebSearch: (id: string, input: FeatureOverride<WebSearchOverride>) =>
         request<EffectiveProjectConfigView>('PUT', `/projects/${encodeURIComponent(id)}/features/web-search`, input),
       updateMediaUnderstandingImage: (id: string, input: FeatureOverride<ImageUnderstandingOverride>) =>
@@ -1100,7 +1118,6 @@ export const admin = {
           client_base_url: '',
           external_signed_downloads: false,
           file_public_base_url: null,
-          upload_prompt_injection: false,
           s3: null,
           image_compression: { ...DEFAULT_IMAGE_COMPRESSION_SETTINGS },
         }
@@ -1110,7 +1127,6 @@ export const admin = {
         client_base_url: parsed.client_base_url ?? '',
         external_signed_downloads: parsed.external_signed_downloads ?? false,
         file_public_base_url: parsed.file_public_base_url ?? null,
-        upload_prompt_injection: parsed.upload_prompt_injection ?? false,
         s3: parsed.s3 ?? null,
         image_compression: { ...DEFAULT_IMAGE_COMPRESSION_SETTINGS, ...parsed.image_compression },
       }
@@ -1179,10 +1195,10 @@ export function platformLlmQueryOptions() {
   return { queryKey: platformLlmQueryKey, queryFn: admin.platformLlm.get, staleTime: 60_000 }
 }
 
-/** Refresh route-derived catalogs and global/project capability validation after a route or destination mutation. */
-export function invalidateRouteCatalogs(client: QueryClient) {
+/** 刷新路由及关联能力；传入 throwOnError 时将模型列表重读失败交给提交方处理。 */
+export function invalidateRouteCatalogs(client: QueryClient, options?: { throwOnError: boolean }) {
   return Promise.all([
-    client.invalidateQueries({ queryKey: ['models'] }),
+    client.invalidateQueries({ queryKey: ['models'] }, options),
     client.invalidateQueries({ queryKey: ['media-generation-eligible-routes'] }),
     client.invalidateQueries({ queryKey: ['media-generation-config'] }),
     client.invalidateQueries({ queryKey: ['project-effective-config'] }),

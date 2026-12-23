@@ -52,12 +52,12 @@ const CODEX_UA: &str = "codex-tui/0.177.3 (Linux Unknown; x86_64) unknown (codex
 // stravia-vendor-opencode-free/src/lib.rs & native_identity.rs
 const OPENCODE_UA: &str = "opencode/latest/2.4.2/cli";
 
-// stravia-vendor-antigravity/src/lib.rs
-const ANTIGRAVITY_UA: &str = "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown)";
+// stravia-vendor-antigravity/src/client.rs
+const ANTIGRAVITY_UA: &str = "antigravity/cli/1.6.1 (aidev_client; os_type=linux; arch=amd64; cl=1048171266; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown)";
 
 // stravia-vendor-kiro/src/transport.rs
-const KIRO_UA: &str = "aws-sdk-js/1.0.0 lang/js m/N KiroCLI/3.10.2 KAS/0.66.159 os/linux app/AmazonQ-For-CLI acp-client/kiro-cli";
-const KIRO_X_AMZ_UA: &str = "aws-sdk-js/1.0.0 KiroCLI/3.10.2 KAS/0.66.159";
+const KIRO_UA: &str = "aws-sdk-js/1.0.0 lang/js m/N KiroCLI/3.13.0 KAS/0.66.179 os/linux md/appVersion-3.13.0 app/AmazonQ-For-CLI acp-client/kiro-cli";
+const KIRO_X_AMZ_UA: &str = "aws-sdk-js/1.0.0 KiroCLI/3.13.0 KAS/0.66.179 os/linux md/appVersion-3.13.0 app/AmazonQ-For-CLI acp-client/kiro-cli";
 
 // stravia-vendor-command-code/src/lib.rs
 const COMMAND_CODE_VERSION: &str = "1.82.1";
@@ -129,6 +129,37 @@ fn resolved_protocol(provider: &ProviderSnapshot) -> &'static str {
     }
 }
 
+pub(crate) fn resolve_endpoint_url(base_url: &str, path: &str) -> Result<String, PluginError> {
+    let trimmed = base_url.trim();
+    if let Some(exact) = trimmed.strip_suffix('#') {
+        let exact = exact.trim();
+        if exact.is_empty() {
+            return Err(common::plugin_error(
+                ErrorKind::Invalid,
+                "provider base URL is empty",
+            ));
+        }
+        return Ok(exact.to_owned());
+    }
+    let normalized = trimmed.trim_end_matches('/');
+    let suffix = path.trim_start_matches('/');
+    let unversioned_suffix = suffix
+        .strip_prefix("v1/")
+        .unwrap_or(suffix);
+    if !unversioned_suffix.is_empty()
+        && normalized.ends_with(&format!("/{unversioned_suffix}"))
+    {
+        return Ok(normalized.to_owned());
+    }
+    common::endpoint_url(normalized, path)
+}
+
+pub(crate) fn resolve_discovery_url(base_url: &str) -> Result<String, PluginError> {
+    let trimmed = base_url.trim();
+    let stripped = trimmed.strip_suffix('#').map(str::trim).unwrap_or(trimmed);
+    common::model_discovery_url(stripped)
+}
+
 pub(crate) fn set_header(headers: &mut Fields, name: &str, value: String) {
     headers.remove(name);
     headers.append(name, value.into_bytes());
@@ -170,11 +201,15 @@ pub(crate) fn apply_auth_and_identity(
         if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(extra) {
             for (k, v) in map {
                 let name = k.trim();
-                let val = v
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
+                let val = match v {
+                    Value::String(s) => {
+                        let t = s.trim();
+                        if t.is_empty() { None } else { Some(t.to_owned()) }
+                    }
+                    Value::Number(n) => Some(n.to_string()),
+                    Value::Bool(b) => Some(b.to_string()),
+                    _ => None,
+                };
                 if !name.is_empty()
                     && let Some(val) = val
                 {
@@ -269,7 +304,7 @@ fn execute_inference(
     }
     apply_auth_and_identity(provider, protocol, &mut headers);
 
-    let url = common::endpoint_url(&provider.base_url, &encoded.path)?;
+    let url = resolve_endpoint_url(&provider.base_url, &encoded.path)?;
     let body = serde_json::to_vec(&encoded.body).map_err(|error| {
         common::plugin_error(
             ErrorKind::Invalid,
@@ -347,7 +382,7 @@ fn build_discovered_models(value: &Value, search_enabled: bool) -> Vec<Discovere
 
 fn discover(host: &GuestHost, provider: &ProviderSnapshot) -> Result<OperationOutput, PluginError> {
     let protocol = resolved_protocol(provider);
-    let url = common::model_discovery_url(&provider.base_url)?;
+    let url = resolve_discovery_url(&provider.base_url)?;
     let mut headers = Fields::new();
     headers.append("accept", b"application/json".to_vec());
     apply_auth_and_identity(provider, protocol, &mut headers);
@@ -395,7 +430,7 @@ pub fn check_connection(
 ) -> Result<ConnectionCheckResponse, PluginError> {
     check_provider(channel, &provider)?;
     let protocol = resolved_protocol(&provider);
-    let url = common::model_discovery_url(&provider.base_url)?;
+    let url = resolve_discovery_url(&provider.base_url)?;
     let mut headers = Fields::new();
     headers.append("accept", b"application/json".to_vec());
     apply_auth_and_identity(&provider, protocol, &mut headers);
@@ -812,13 +847,35 @@ mod tests {
             ("userAgentPreset".into(), json!("codex")),
             (
                 "extraHeaders".into(),
-                json!(r#"{"x-relay-tag": "vip-1", "version": "8.8.8"}"#),
+                json!(r#"{"x-relay-tag": "vip-1", "version": "8.8.8", "x-tier": 2, "x-flag": true}"#),
             ),
         ]));
         let mut json_headers = Fields::new();
         apply_auth_and_identity(&json_p, OPEN_RESPONSES_PROTOCOL, &mut json_headers);
         assert_eq!(header_val(&json_headers, "x-relay-tag"), Some("vip-1"));
         assert_eq!(header_val(&json_headers, "version"), Some("8.8.8"));
+        assert_eq!(header_val(&json_headers, "x-tier"), Some("2"));
+        assert_eq!(header_val(&json_headers, "x-flag"), Some("true"));
+    }
+
+    #[test]
+    fn resolve_endpoint_url_honors_hash_disable_and_exact_suffix() {
+        assert_eq!(
+            resolve_endpoint_url("https://relay.example.com/custom/chat#", "/v1/chat/completions").unwrap(),
+            "https://relay.example.com/custom/chat"
+        );
+        assert_eq!(
+            resolve_endpoint_url("https://relay.example.com/v1/responses", "/v1/responses").unwrap(),
+            "https://relay.example.com/v1/responses"
+        );
+        assert_eq!(
+            resolve_endpoint_url("https://relay.example.com/v4/", "/v1/chat/completions").unwrap(),
+            "https://relay.example.com/v4/chat/completions"
+        );
+        assert_eq!(
+            resolve_discovery_url("https://relay.example.com/v1#").unwrap(),
+            "https://relay.example.com/v1/models"
+        );
     }
 
     #[test]

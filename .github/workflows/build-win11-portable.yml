@@ -1,4 +1,4 @@
-name: Build Win11 amd64 Portable Desktop (v0.8.1 + Token Audit + Custom UA + CLI Manager)
+name: Build Win11 amd64 Portable Desktop (v0.8.4 + Token Audit + Custom UA + CLI Manager)
 
 on:
   workflow_dispatch:
@@ -31,7 +31,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p .patched_crates target/patch .tmp_crates
-          for spec in "rustls:0.23.48" "rama-http-core:0.4.0" "rama-http-types:0.4.0" "TinyUFO:0.9.1"; do
+          for spec in "rustls:0.23.48" "rama-http-core:0.4.0" "rama-http-types:0.4.0" "TinyUFO:0.9.1" "tauri-plugin-updater:2.14.1"; do
             name="${spec%%:*}"
             ver="${spec##*:}"
             stage=".patched_crates/${name}-${ver}"
@@ -49,7 +49,7 @@ jobs:
       - name: Cache Rust build artifacts (target + registry)
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: win11-portable-desktop-v081-v1
+          shared-key: win11-portable-desktop-v084-v1
           cache-all-crates: true
 
       - name: Ensure patched Cargo crates survive rust-cache restore
@@ -63,9 +63,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.bun/install/cache
-          key: win11-portable-bun-v081-${{ hashFiles('bun.lock') }}
+          key: win11-portable-bun-v084-${{ hashFiles('bun.lock') }}
           restore-keys: |
-            win11-portable-bun-v081-
+            win11-portable-bun-v084-
 
       - name: Build built-in Wasm vendor plugins (Base + Custom UA)
         shell: bash
@@ -105,7 +105,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $outDir = "dist-portable/Stravia-v0.8.1-win11-amd64-desktop-portable"
+          $outDir = "dist-portable/Stravia-v0.8.4-win11-amd64-desktop-portable"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
           New-Item -ItemType Directory -Force -Path "$outDir/plugins" | Out-Null
 
@@ -137,7 +137,7 @@ jobs:
           "@ | Set-Content -Encoding ASCII "$outDir/start-desktop-portable.bat"
 
           $readme = @"
-          StraviaPlatform v0.8.1（便携桌面版 · 多模型分词校验 + 内置自定义 UA 插件 + 8 个独立官方插件）
+          StraviaPlatform v0.8.4（便携桌面版 · 多模型分词校验 + 内置自定义 UA 插件 + 8 个独立官方插件）
           ==========================================================================================
 
           一、启动方式
@@ -161,6 +161,6 @@ jobs:
       - name: Upload Win11 amd64 Portable Desktop artifact (single-layer ZIP)
         uses: actions/upload-artifact@v4
         with:
-          name: Stravia-v0.8.1-win11-amd64-desktop-portable
-          path: dist-portable/Stravia-v0.8.1-win11-amd64-desktop-portable
+          name: Stravia-v0.8.4-win11-amd64-desktop-portable
+          path: dist-portable/Stravia-v0.8.4-win11-amd64-desktop-portable
           retention-days: 30

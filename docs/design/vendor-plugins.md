@@ -69,10 +69,13 @@
 ### Allowance Monitor 与额度守护
 
 额度 Monitor 由宿主调度，读取所选 Profile 的正式额度端点并按连接缓存、采样。
+取验证、申诉或帮助链接时，宿主在 `operation_metadata` 中设置 `account_hold_links: true`。这次只读取当前挑战，不发布额度或解除挂起。Antigravity 个人通道在额度可读时也检查本次 `loadCodeAssist` 返回的验证或申诉链接；这不代表申诉已经通过。
 额度不是本地估算账本；缺字段、未知单位或查询错误不是零，也不等于耗尽。快照中的计费建议见[成本与计费](cost-and-billing.md#provider-成本方式)。
 
+额度显示未开放、没有可展示的数据和上游明确拒绝查询分别报告 `visibility_disabled`、`no_data`、`permission_denied`。只有插件的精确诊断与错误类型、HTTP 事实一致才采用这些分类。已有历史读数时标为旧数据，不延长上次成功结果的有效期。缺少读数的窗口不是解除额度暂停的证据。
+
 - 管理员只可守护账户级条目。新的成功读取显示任一受守护条目耗尽（已用 ≥ 100% 或剩余 ≤ 0）时，持久化暂停该 Provider 所有 Route 上的 Target。
-- 成功读到全部守护条目可用，或移除相应守护，才解除暂停。达到 `reset_at` 只触发强制读取；失败、条目缺失或单次推理 `QuotaExceeded` 不直接改变暂停。
+- 成功读到全部守护条目可用，或移除相应守护，才解除暂停。一个条目缺值或禁用不阻止其他守护条目触发暂停。达到 `reset_at` 只触发强制读取；失败、条目缺失或单次推理 `QuotaExceeded` 不直接改变暂停。
 - 证据必须更新，并绑定凭据版本、连接和组件；配置、凭据或结果过时不能写回新身份。守护独立于启用状态和 Credential Invalid。
 - 保存守护先提交本地配置再安排合并后台读取。移除守护可立即收窄暂停；新增守护不以缓存判耗尽。所有候选都仅因额度暂停不可用时返回额度型 429，不承诺恢复时间。
 
@@ -192,7 +195,14 @@ Target 的 Thinking Level Map 仅包含两类目标控制：映射到上游等�
 - **Default Thinking Level** 是 Route 上仅在客户端完全没给推理控制（且未显式重置推理参数）时生效的默认档；显式客户端控制或重置优先。
 - **Supported Thinking Levels** 是启用 Target 的非隐藏映射并集，供展示和客户端配置导出，不是运行时强制钳制集合。
 - 发现、修改或恢复同步使有效 `reasoning_efforts` 变化时，同事务重算 Generated 行，保留人工覆盖和隐藏。最终映射由所选目标 codec／插件在出口按型号能力编码（Anthropic 新旧代自适应／静态预算与 `max_tokens` 约束、Gemini 3+ `thinkingLevel` 与 2.5 `thinkingBudget` 互斥、开关型供应商翻译等）。
-- 合法受保护思考先试一次；明确拒绝时由宿主只剥离外来或来源不明的载荷并受控重放，不移除本上游载荷。见 [ADR-0080](../adr/0080-try-protected-reasoning-once-and-block-only-foreign-origins.md) 与 [ADR-0100](../adr/0100-simplify-thinking-level-map.md)。
+
+### 思考控制与推理历史
+
+推理和原生压缩都只向原供应商、原签发域回放可核验的受保护载荷。签发域包含供应商、通道、协议、部署地址和凭据身份；Gemini 和未映射到标准协议的私有出口还绑定所选模型。更换路由或代理不改变签发域。每个载荷还须命中私有历史记录的签发清单。旧记录没有清单，或升级后旧指纹不再匹配时，只能回放可读部分。
+
+- 首次出站前移除外来和来源不明的签名、密文及 redacted 块。按出口能力保留公开思考、摘要和明文内容，不能承载时按原顺序转换为正文；不从不透明数据提取文字。纯密文条目省略，工具调用和对应结果保留。
+- 投影不修改权威历史。重新切回原签发域仍可恢复该域签发的载荷。投影改变输入时不用旧的上游续接 ID。明确的推理拒绝按请求错误结束，不剥离重试或记忆拒绝。独立的续接失效和凭据刷新仍按原机制处理。
+- 本规则取代 [ADR-0080](../adr/0080-try-protected-reasoning-once-and-block-only-foreign-origins.md)。思考等级设置见 [ADR-0100](../adr/0100-simplify-thinking-level-map.md)。
 
 ## 动态表单、认证与私有状态
 
@@ -203,6 +213,7 @@ Target 的 Thinking Level Map 仅包含两类目标控制：映射到上游等�
 
 - 派生地址只是建议；显式地址不被默认值覆盖。最终地址与精确 origin 经管理员审阅确认后才能保存；草稿变化使旧确认失效，OAuth 不以未审阅地址授权。
 - OAuth 链接可复制或打开同一已建立会话；由外部浏览器办理。宿主校验 callback 和 state；若 guest 有特定 state 格式，可返回合规替换值，仍由宿主验证。
+- 手动提交后，插件可返回 `Choice`。会话保持 `pending`，界面呈现候选项；管理员确认后，宿主和插件分别核对本会话的候选值。只有最终 `Credentials` 能用于保存连接。授权阶段错误只投影宿主白名单中的错误码，不显示上游原文。
 - 插件作者维护 `messages/en-US.json` 与 `messages/zh-CN.json`；[SDK 构建生成器](../../backend/crates/stravia-vendor-sdk/build-support/messages.rs)校验稳定 key 和具名参数，翻译编入组件，不加载远端语言包。
 - 描述符和校验响应携带纯文本 `LocalizedText`，非空 `en-US` 必填，仓库维护的产品文案同时提供中文。界面精确 locale 匹配，缺失回退英语；不按供应商补译，也不翻译原始上游错误。
 - 语言变化不改变字段 key、枚举 value、分组、协议、错误 code、草稿、焦点或地址确认，不重发插件校验。无效描述符拒绝发布并保留 last-good；翻译变化本身不升级配置数据格式。
@@ -240,6 +251,7 @@ State 资源的 key、payload 和 journal 正文有明确配额；超限失败�
 [Codex 插件](../../backend/crates/stravia-vendor-codex)使用订阅 Responses wire，推理与独立压缩固定流式；非流式客户端由宿主汇总。独立压缩走末尾带 trigger 的流式 Responses，不调用公共 `/responses/compact`。版本对齐与隔离捕获记录见 [Codex 0.172.0 对齐调研](../research/codex-cli-0-172-alignment.md)。
 
 - Responses Lite 当前在插件内硬编码关闭（`ENABLE_RESPONSES_LITE = false`）：即使官方模型 metadata 声明 `use_responses_lite: true`，推理与独立压缩仍走标准 Codex Responses 形态，保留顶层 `tools` 并透传 `parallel_tool_calls`（避免上游 Lite 协议强制 `parallel_tool_calls: false` 阻塞并行工具调用）。Lite 的前缀、托管 `web_search` 拆分与会话 journal 投影代码路径仍保留在插件内，以便未来上游强制要求时恢复。
+- 同步模型时，优先将账号模型目录声明的最大窗口（`max_context_window`）登记为上下文长度；缺失或不是正整数时，沿用目录中的默认窗口（`context_window`）。手动固定的上下文长度不随同步改变。
 - 模型目录声明的本地 CLI 推理别名（`ultra`、`persistent`）不作为公开 wire 档位暴露，若请求显式传入则按模型元数据（`multi_agent_reasoning_effort` 与支持列表）在出站前解析为真实 wire 档位。
 - thread、逻辑轮、window 和 installation 由宿主证明提供。HTTP 不发 WS-only 续接 ID；若拿到仅有增量的输入，先向宿主报告不可用，不删 ID 后照发增量。
 - 支持音频的模型可接收 [Responses 音频输入](open-responses.md#工具媒体与输出控制)，与 Base 的 OpenAI Responses 共用格式。官方 Codex CLI 0.177.3 在隔离的本地服务上通过 HTTP 和 WebSocket 各两次发送了 `input_audio.audio_url` 与 `input_audio.file_id`；这是客户端协议验证，不代表特定订阅账户可以访问指定文件。
@@ -257,23 +269,32 @@ State 资源的 key、payload 和 journal 正文有明确配额；超限失败�
 
 ### Antigravity · `antigravity`
 
-[Antigravity 插件](../../backend/crates/stravia-vendor-antigravity)用网站回调后的手动授权码登录，不依赖 loopback；项目接入未完成应报告 pending，保留账号证据，不猜 project 或 tier。参见 [OAuth 捕获](../research/antigravity-oauth.md)。
+[Antigravity 插件](../../backend/crates/stravia-vendor-antigravity)的个人 `oauth` 通道用网站回调后的手动授权码登录，不依赖 loopback。个人项目接入未完成应报告 pending，保留账号证据，不猜 project 或 tier。参见 [OAuth 捕获](../research/antigravity-oauth.md)。
+
+- 企业版 / 团队版 `business` 已撤注册。[组织样本](../research/antigravity-oauth.md#business--teams)仅用于研究。先升级宿主和管理界面，再预览新插件。若旧插件仍有该通道的连接，升级或卸载后重装时，预览都会列出这些连接并阻止应用；自动更新也不会替你删除。先在「供应商」逐个确认删除，再重新预览并应用。删除连接会移除关联的 Target。受影响的路由若仍有启用的目标，其余目标保留；否则路由及其停用的目标会一并删除。若平台功能正在使用将被删除的路由，系统会阻止删除连接，须先解除绑定。会话历史保留。无绑定时无需额外操作。
 
 - 推理目录只选登录账号 Agent 列表，依据真实重定向、家族和档位生成目标 selector；不按显示名或型号 enum 盲合并。显式档位须有真实映射，不构造模型名或降档。见[模型映射](../research/antigravity-model-mapping.md)。
 - `system_prompt_prefix` 默认开启。仅在本次上游推理中使用 ACP 身份前缀；有调用方顶层、system 或 developer 指令时，对其出站副本执行中性化净化（覆盖已证实触发裸 429 的固定句式、第三方客户端自我身份宣言及无歧义多词专名，跳过代码块、XML 标签、URL、路径、扩展文件名与 `mcp__*` 标识符，不改写成 `Antigravity`）后放入合成的首条 `user` 消息，随后插入 `model` 确认，再接真实历史。没有调用方指令时不插入这两条消息。该开关不改本地历史、普通用户对话、模型历史或工具声明，也不作用于搜索、生图、发现或额度。
 - 内置规则只处理未被技术保护区覆盖的文本，忽略英文大小写并容忍词间空白变化；Codex 身份声明改为中性编程角色，安全授权句仅改措辞、不删除授权要求，RFC 固定声明保留全部规范词。代码示例、引用路径和普通用户消息中的触发短语仍可能被上游拒绝；这些保护优先于扩大过滤范围，不承诺消除所有 429。规则无自定义配置，更新插件后需重新导入 Wasm 才生效；关闭 `system_prompt_prefix` 时不净化。
 - 新建连接或存量旧版迁移走零延迟的本地英文模板随机组合（独立随机英文路径、4096+ 组合的 `mcp_client_*` 白名单与 `<user_information>` 占位路径覆盖指令、极简英文确认回复）；迁移保留既有有效路径与已升级的自定义配置（含 `mcp_client_` 且不含 `{{builtin_tools}}` 或旧中文特征）。手动点击「快速生成独一无二的配置」时调用平台任务模型并注入随机 `style_hint`，返回后执行纯英文、无 `{{builtin_tools}}` / 越狱词、核心锚点与确认词长度强校验；失败自动重试 1 次，仍失败时降级为本地随机模板并提示。持久化存储均为展开后的稳定文本，出站请求按保存值原样发送（运行期若残留 `{{builtin_tools}}` 则回退至新版英文默认指令）。ACP 模式仍按原顺序声明内置工具，但不向调用方转发模型对它们的调用；调用方工具即使同名也不受影响（出站前缀为 `mcp_client_`）。关闭 ACP 前缀则跳过这套工具映射和消息桥接。
 - 开启 ACP 前缀后，模型若仍请求内置工具，支持反馈的宿主不会执行它，而是用原工具名和调用 ID 把错误作为 `functionResponse` 送回模型。只有本次确实声明同名调用方工具且工具选择配置允许时，才提示其实际出站名称；否则提示改用已声明的工具或直接作答。混合调用仍按正常流程交接客户端工具，不代为执行。代理每个推理运行最多因这类反馈自动续跑三轮，内置 Agent 计入原有工具和轮次预算。续轮按正常模型调用计量；无反馈能力时仍拒绝原生调用。
-- 会话累计计数基于宿主持久 Model Turn 事实与 CAS，分支独立；从 checkpoint 分叉时，子分支首轮更换会话、`cascade_id` 与 `trajectory_id`，继承分叉点的计数并记录来源 cascade 和步骤边界。同轮重试不重复轮换，父分支的后续请求仍沿用原身份。每条 Antigravity trajectory 始终使用 5 段式派发 `requestId` 与单调递增的 `labels.request_id` / `last_step_index`（不再退回 2 段 `agent/<uuid>`），冷启动多轮历史按可见步数校准初始步号与保守标志，出站前拦截末条 `model` 轮并净化非法或被篡改的 `thoughtSignature`，遇到历史缺口或跨 Provider 时清除未决工具基线并标记保守模型使用标志。任何归属信息都不能当作上游已执行的证明。
-- 完整搜索与生图按 CLI 1.5.19/1.5.20 实测对齐非流式 `generateContent` 外层形态（均携带 `userAgent: "antigravity"`；`web_search` 无 `requestId` 且保持逐字 `SEARCH_INSTRUCTION`，`image_gen` 使用 4 段 `image_gen/<ms>/<uuid>/1` 且仅发 `aspectRatio`）；搜索用已登记身份，不猜其他工具，不提供外部续接。完整回答缺少网页引用时返回空来源并在 `limitations` 中提示未经核实；损坏的引用仍报错。协议证据见[搜索捕获](../research/antigravity-cli-web-search.md)；生图映射见[媒体生成](media-generation.md)。
+- 宿主只在推理轮次成功发布后更新当前 Vendor 和账号连接。切换后首次进入 Antigravity（包括切回原账号）保留逻辑历史，但新建独立的上游会话，生成序号从零开始，不继承旧执行号、分叉来源或未决工具。导入结构化历史时按可见步数校准初始步号，模型使用标志从当前模型开始累计。这是按[原生生成计数与模型状态](../research/antigravity-model-mapping.md)推导的导入策略，不是 CLI 导入样本。同账号换模型、同轮重试和未生效的其他连接尝试不重置会话。已结束的失败尝试占一步，同一生成重试复用生成序号；仅重新计算预留不增加步数。旧宿主未提供切换事实时仍按原游标规则保守处理。
+- 同一连接从 checkpoint 分叉时，子分支首轮更换 `cascade_id` 与 `trajectory_id`，继承分叉点的计数并记录来源 cascade 和步骤边界。父分支后续请求沿用原身份。个人 CCPA 请求使用 5 段式派发 `requestId` 与段内递增的 `labels.request_id` / `last_step_index`。出站前拦截末条 `model` 轮并净化非法或被篡改的 `thoughtSignature`；历史签名归属不是上游已执行的证明。
+- 个人通道的搜索与生图按 CLI 1.6.1 隔离捕获对齐非流式 `generateContent` 外层形态（均携带 `userAgent: "antigravity"`；`web_search` 无 `requestId` 且保持逐字 `SEARCH_INSTRUCTION`，`image_gen` 使用 4 段 `image_gen/<ms>/<uuid>/1` 且仅发 `aspectRatio`）；搜索用已登记身份，不猜其他工具，不提供外部续接。完整回答缺少网页引用时返回空来源并在 `limitations` 中提示未经核实；损坏的引用仍报错。协议证据见[搜索捕获](../research/antigravity-cli-web-search.md)；生图映射见[媒体生成](media-generation.md)。
 - 搜索默认解析 Google Grounding 中转链接。插件仅对已声明的 `https://vertexaisearch.cloud.google.com/grounding-api-redirect/…` 发起匿名请求，取跳转响应中的 HTTP(S) 来源网址，不访问来源站点。并发最多 6 条，共享 4 秒预算；失败、超时或旧宿主不支持手动跳转时保留原链接。引用编号、标题、顺序不变。来源站点自身的后续跳转由 Web Fetch 在读取时处理。
-- 静态声明 `extra_origins` 包含 `oauth2.googleapis.com`、`cloudcode-pa.googleapis.com` 与 `aicode.googleapis.com`；`loadCodeAssist` 报告 `paidTier.usesGcpTos == true` 时在 Provider 状态内切往 `cloudcode-pa.googleapis.com`（自定义 `base_url` 覆盖不受影响，连接检查保持只读）。AICode `/v1alpha` 双栈路由（`src/aicode.rs`）已就绪并在 `auto` 下遇到 `403 ACCESS_TOKEN_SCOPE_INSUFFICIENT` 时自动记录冷却并回退 CCPA；因当前上游默认未放量，`api_backend` 选项暂不暴露于 `config_fields`（默认走 CCPA）。OAuth token 请求使用 Go HTTP/2 内置 shape `antigravity-oauth`。
+- [agy 1.6.1 隔离验证](../research/antigravity-oauth.md#2026-12-20agy-161-隔离验证)：新登录使用 `flexible-api`，分步获取身份、读取个人资料、申请所选通道的业务范围。不以身份令牌访问模型，不跨通道探测，也不修改账号遥测设置。旧授权连接刷新保留原范围。OAuth 与业务均为 HTTP/1.1，使用插件的 `antigravity` revision 3；请先更新支持 ECH GREASE 和独立 P-384 share 的宿主，再重新导入插件。
+- CCPA 使用配置的 `base_url`（默认 `daily-cloudcode-pa.googleapis.com`），不再因 `paidTier.usesGcpTos` 或旧路由缓存切换服务器。连接检查仅读取已绑定项目的模型清单。AICode `/v1alpha` 仍未作为可选配置公开，`auto` 遇到 `403 ACCESS_TOKEN_SCOPE_INSUFFICIENT` 时记录冷却并回退 CCPA。独立的 Google AI Ultra 通道使用 OpenCode 协议，不套用 agy 的授权和传输配置。
+
+- Google AI Ultra（`google-ai-ultra`）按 [OpenCode 2.6.4 的多轮请求](../research/antigravity-oauth.md#opencode-264google-ai-ultra)使用 Google Interactions。工具结果和后续追问都重放完整历史，保留思考摘要、签名、工具调用及对应结果。按 OpenCode 的登录提示，该通道适用 [Google 免费服务条款](https://ai.google.dev/gemini-api/terms#unpaid-services)，提示词、代码与回复可能用于模型改进和人工审核。
 
 ### Kiro · `kiro`
 
-[Kiro 插件](../../backend/crates/stravia-vendor-kiro)支持 Google、GitHub、Builder ID 和 IAM Identity Center 设备授权；IAM 目录 region 与实际 Kiro profile region 不必相同。推理、模型和额度按账号 profile 路由，不读 CLI 登录文件。
+[Kiro 插件](../../backend/crates/stravia-vendor-kiro)支持 Google、GitHub、Builder ID 和 IAM Identity Center 设备授权；IAM 目录 region 与实际 Kiro profile region 不必相同。推理、模型和额度按账号 profile 路由，不读 CLI 登录文件。回放历史时，Kiro 只把核验通过的原生推理放入 `reasoningContent`；无签名的可见思考、摘要和明文按顺序并入正文，纯密文不转为正文。
 
 模型与强度来自账号目录。只有原生 schema 同时准许 adaptive 和 disabled 才补充对应关闭映射；未知档位不猜。未映射通用控制省略，工具业务 schema 保留，不加载 CLI 内置工具。
+
+Anthropic 消息在同一条助手历史中以内容块和调用列表表达同一工具调用时，Kiro 只发送一次，要求 ID、名称、参数与顺序一致。工具结果按提交顺序发送，按 ID 与上一轮调用配对；重复 ID、缺失或错配结果、未解析的内容项引用均在出站前拒绝。宿主已恢复的历史标记、来源证明、响应分组和助手 `reasoning_content` 不作为额外文本发送，带签名的推理仍从原块回放。文本和工具块上的缓存提示不写入 Kiro 请求，业务参数保持原样。
+
 月度、试用、赠送分开呈现，不合成总余额。参见[请求对齐](../research/kiro-cli-request-alignment.md)、[额度](../research/kiro-cli-credits.md)与 [TLS 捕获](../research/kiro-cli-tls.md)。
 
 ### Grok · `xai-grok`

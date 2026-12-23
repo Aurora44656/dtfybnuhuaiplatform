@@ -1,4 +1,5 @@
 <script lang="ts">
+import { onDestroy } from 'svelte'
 import CheckIcon from '@lucide/svelte/icons/check'
 import CopyIcon from '@lucide/svelte/icons/copy'
 import { toast } from 'svelte-sonner'
@@ -15,6 +16,13 @@ let { baseUrl, protocol = '', protocolMode = '', vendorId = '', channelId = '' }
 
 let copied = $state(false)
 let copyTimer: ReturnType<typeof setTimeout> | undefined
+
+onDestroy(() => {
+  if (copyTimer) {
+    clearTimeout(copyTimer)
+    copyTimer = undefined
+  }
+})
 
 function resolvePreview(
   rawUrl: string,

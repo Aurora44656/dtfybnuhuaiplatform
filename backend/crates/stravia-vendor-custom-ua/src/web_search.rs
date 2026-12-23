@@ -119,7 +119,7 @@ pub(crate) fn execute_search(
         WebSearchMode::Disabled => unreachable!(),
     };
 
-    let url = common::endpoint_url(&provider.base_url, path)?;
+    let url = crate::resolve_endpoint_url(&provider.base_url, path)?;
     let encoded_body = serde_json::to_vec(&body).map_err(|error| {
         common::plugin_error(
             ErrorKind::Invalid,

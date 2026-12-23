@@ -1037,9 +1037,12 @@ test.describe('Interaction Observation canvas', () => {
     await page.getByRole('option', { name: /Cinder.*Running/ }).click()
     const inspector = page.getByRole('complementary', { name: 'Observation details' })
     await expect(inspector.getByRole('log', { name: 'Conversation' })).toContainText('Cinder client-visible answer')
-    const selected = await page.getByRole('button', { name: /^Cinder,/ }).boundingBox()
-    const panel = await inspector.boundingBox()
-    expect(selected!.x + selected!.width).toBeLessThanOrEqual(panel!.x)
+    // The conversation can render before the canvas reframes for the narrower pane.
+    const selected = node(page, 'Cinder', 'running')
+    const panel = (await inspector.boundingBox())!
+    await expect
+      .poll(() => selected.evaluate((element) => element.getBoundingClientRect().right))
+      .toBeLessThanOrEqual(panel.x)
     const sibling = node(page, 'Context One', 'completed')
     await expect(sibling).toBeInViewport()
     const box = (await sibling.boundingBox())!
@@ -1520,7 +1523,7 @@ test.describe('Interaction Observation canvas', () => {
     await expect(runRow(runCount)).toContainText('live-upstream-model · Live Service')
     await expect(runRow(runCount)).toContainText('First token 800 ms')
     // Attempt completion does not end client delivery: the running Run must not borrow the attempt's speed.
-    await expect(runRow(runCount).getByTitle('Token speed', { exact: true })).toHaveText('– tok/s')
+    await expect(runRow(runCount).getByTitle('Token speed', { exact: true })).toHaveText('—')
     await expect(runRow(runCount)).toBeInViewport()
     await expect.poll(() => distanceFromBottom(diagnostics)).toBeLessThanOrEqual(2)
 
@@ -3041,7 +3044,7 @@ test.describe('Interaction Observation canvas', () => {
     await expect(cardUsage.getByTitle('Input')).toContainText('600')
     await expect(cardUsage.getByTitle('Output')).toContainText('86')
     await expect(cardUsage.getByTitle('Cache read')).toContainText('320')
-    await expect(cardUsage.getByTitle('Cache write')).toContainText('–')
+    await expect(cardUsage.getByTitle('Cache write')).toContainText('—')
     await expect(cardUsage).not.toContainText('RSN')
 
     await atlas.getByRole('heading', { name: 'Atlas', exact: true }).click()
@@ -3062,7 +3065,7 @@ test.describe('Interaction Observation canvas', () => {
     await expect(runRow).toContainText('Output 86')
     await expect(runRow).toContainText('Cache read 320')
     // 未报告的用量保持中性，不显示成 0。
-    await expect(runRow.getByTitle('Not reported', { exact: true })).toHaveText('Cache write –')
+    await expect(runRow.getByTitle('Not reported', { exact: true })).toHaveText('Cache write —')
     await expect(runRow).toHaveAttribute('aria-expanded', 'false')
     await expect(inspector.getByText('run-interaction-atlas', { exact: true })).toBeHidden()
     await runRow.click()
@@ -3491,7 +3494,7 @@ test.describe('Interaction Observation canvas', () => {
     const diagnostics = inspector.getByRole('tabpanel', { name: 'Diagnostics', exact: true })
     // This Run is still delivering, so its speed is unknown independently of finished attempts.
     const runRow = diagnostics.locator('button[data-run="run-interaction-cinder"]')
-    await expect(runRow.getByTitle('Token speed', { exact: true })).toHaveText('– tok/s')
+    await expect(runRow.getByTitle('Token speed', { exact: true })).toHaveText('—')
     await runRow.click()
     // Attempt-local output / full duration: 1110 / 18.75 = 59.2; first-token wait is not subtracted.
     const attempt = diagnostics.getByRole('button', { name: /59\.2 tok\/s/ })
@@ -4658,7 +4661,8 @@ test.describe('Interaction Observation canvas', () => {
 
   test('dragging on a card preview pans the canvas without opening tooltip or inspector', async ({ page }) => {
     await page.emulateMedia({ reducedMotion: 'reduce' })
-    await installObservationFixture(page)
+    // 分开验证平移本身与分页重排，两次都不能把拖拽当成悬停。
+    const fixture = await installObservationFixture(page, true)
     await page.goto('/logs')
     const card = node(page, 'Cinder', 'running')
     const output = card.getByRole('button', { name: 'Model output', exact: true })
@@ -4673,8 +4677,27 @@ test.describe('Interaction Observation canvas', () => {
 
     const after = await viewportTransform(page)
     expect(Math.abs(after.x - before.x)).toBeGreaterThan(120)
+    expect((await output.boundingBox())!.x - box.x).toBeGreaterThan(120)
     await expect(page.getByRole('tooltip')).toBeHidden()
     await expect(page.getByRole('complementary', { name: 'Observation details' })).toBeHidden()
+
+    await page.clock.pauseAt(startedAt + 300_000)
+    fixture.releaseRemainingRoots()
+    const nextPreview = node(page, 'Context Three', 'completed').getByRole('button', { name: 'Model output' })
+    await expect
+      .poll(async () => {
+        await page.clock.runFor(16)
+        return nextPreview.evaluateAll((elements) => elements.some((element) => element.matches(':hover')))
+      })
+      .toBe(true)
+    await page.clock.runFor(500)
+    await expect(page.getByRole('tooltip')).toBeHidden()
+    await expect(page.getByRole('complementary', { name: 'Observation details' })).toBeHidden()
+
+    // 不移出再移入：同一预览内主动移动也应恢复悬停。
+    await page.mouse.move(box.x + box.width / 2 + 184, box.y + box.height / 2)
+    await page.clock.runFor(500)
+    await expect(page.getByRole('tooltip')).toContainText('Context Three client-visible answer')
   })
 
   test('a credential discovery link opens its exact observation outside the loaded root batch', async ({ page }) => {

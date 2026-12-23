@@ -81,6 +81,7 @@ test.describe('Login', () => {
       await expect(page.getByRole('heading', { level: 1, name: 'Sign in to Stravia' })).toBeVisible()
       await expect(page.getByRole('heading', { level: 2 })).toHaveCount(0)
       await expectNoApplicationNavigation(page)
+      expect((await box(page, '.shell-titlebar')).height).toBe(40)
 
       const username = await box(page, '#admin-username')
       const submit = await box(page, 'button[type="submit"]')
@@ -679,6 +680,8 @@ test.describe('Server startup', () => {
           ['model_pinning', chinese ? '正在更新自定义供应商模型设置' : 'Updating customized provider model settings'],
           ['usage_backfill', chinese ? '正在更新用量记录' : 'Updating usage records'],
           ['project_key_usage', chinese ? '正在更新项目密钥用量' : 'Updating project key usage'],
+          ['api_key_ownership', chinese ? '正在更新密钥归属' : 'Updating API key ownership'],
+          ['schema_migrations', chinese ? '正在应用数据库更新' : 'Applying database updates'],
         ]) {
           progress.phase = phase
           progress.label = 'Backend fallback must not be displayed for a known phase'

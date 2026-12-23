@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{
-    Arc, OnceLock,
+    Arc, LazyLock, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
@@ -35,6 +35,70 @@ use stravia_vendor_sdk::{
     MediaImageAspectRatio, MediaImageRequest, MediaImageResolution, MediaReference, OperationInput,
     OperationOutput, ProviderSnapshot,
 };
+
+static OAUTH: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("fixtures/antigravity-oauth.json")).unwrap()
+});
+static ACP: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("fixtures/antigravity-inference.json")).unwrap()
+});
+
+// 在 loopback 客户端重排字段前校验 WIT 传出的头序、槽位与传输选择。
+fn assert_consumer_wire(
+    url: &url::Url,
+    request: &stravia_vendor_sdk::net::Request,
+    options: &stravia_vendor_sdk::net::Options,
+) {
+    let oauth = &*OAUTH;
+    let path = url.path();
+    let identity = path == "/token" || path == "/oauth2/v2/userinfo";
+    if !identity && !path.starts_with("/v1internal") && !path.starts_with("/v1alpha:") {
+        return;
+    }
+    assert!(
+        options
+            .iter()
+            .any(|pair| pair == ("shape", "plugin:antigravity"))
+    );
+    assert!(options.iter().any(|pair| pair == ("http.version", "http1")));
+    let template = if identity { oauth } else { &*ACP };
+    let mut actual = request.headers.iter();
+    for header in template["h1"]["headers"].as_array().unwrap() {
+        let name = header["name"].as_str().unwrap();
+        if request.method == "GET" && matches!(name, "Content-Length" | "Content-Type") {
+            if identity && name == "Content-Length" {
+                assert_eq!(actual.next().unwrap().name, "Authorization");
+            }
+            continue;
+        }
+        let field = actual.next().unwrap();
+        assert_eq!(field.name, name, "{path}");
+        let expected = header["value"].as_str().unwrap();
+        if name == "User-Agent" && path == "/v1internal:loadCodeAssist" {
+            // 登录、额度两处均读取项目；具体阶段在流程断言中校验。
+            continue;
+        }
+        let expected = match (name, path) {
+            (
+                "User-Agent",
+                "/v1internal:fetchAvailableModels" | "/v1internal:retrieveUserQuotaSummary",
+            ) => oauth["body_pattern"]["inventory_user_agent"]
+                .as_str()
+                .unwrap(),
+            ("User-Agent", "/v1internal:onboardUser") => {
+                oauth["body_pattern"]["login_user_agent"].as_str().unwrap()
+            }
+            ("User-Agent", path) if path.starts_with("/v1internal/operations/") => {
+                oauth["body_pattern"]["login_user_agent"].as_str().unwrap()
+            }
+            _ => expected,
+        };
+        if expected != "<redacted>" {
+            assert_eq!(field.bytes, expected.as_bytes(), "{path}: {name}");
+        }
+    }
+    assert!(actual.next().is_none(), "unexpected header for {path}");
+}
 
 fn failure(error: reqwest::Error) -> HostFailure {
     HostFailure::new(ErrorKind::upstream_unknown(), error.to_string())
@@ -93,6 +157,8 @@ struct Fixture {
     truncated: AtomicBool,
     error_stream: AtomicBool,
     require_call_signature: AtomicBool,
+    userinfo_error: Mutex<Option<StatusCode>>,
+    consumer_scope: Mutex<Option<String>>,
     image_refusal: Mutex<Option<Value>>,
     search_response: Mutex<Option<(StatusCode, Value)>>,
 }
@@ -116,14 +182,48 @@ async fn upstream(
                 .into_response();
         }
         "/grounding-api-redirect/expired" => return StatusCode::GONE.into_response(),
+        "/oauth2/v2/userinfo" => {
+            assert_eq!(method, axum::http::Method::GET);
+            let error = fixture.userinfo_error.lock().take();
+            assert_eq!(
+                fixture.received.lock().last().unwrap().1["authorization"],
+                if error.is_some() {
+                    "Bearer test-profile"
+                } else {
+                    "Bearer test-profile-renewed"
+                }
+            );
+            if let Some(status) = error {
+                return status.into_response();
+            }
+            json!({"id":"user-test","email":"test@example.invalid","name":"Mock User"})
+        }
         "/token" => {
             let fields: BTreeMap<_, _> = url::form_urlencoded::parse(&body).into_owned().collect();
-            if fields
-                .get("grant_type")
-                .is_some_and(|value| value == "refresh_token")
-            {
-                json!({"access_token":"refreshed-test-token","expires_in":3600})
+            let pattern = &OAUTH["body_pattern"];
+            if fields["grant_type"] == "refresh_token" {
+                if fields["scope"] == pattern["profile_scope"] {
+                    match fields["refresh_token"].as_str() {
+                        "test-refresh" => {
+                            json!({"access_token":"test-profile","refresh_token":"test-rotated","expires_in":3600})
+                        }
+                        "test-rotated" => {
+                            json!({"access_token":"test-profile-renewed","expires_in":3600})
+                        }
+                        _ => panic!("unexpected profile refresh grant"),
+                    }
+                } else {
+                    assert_eq!(pattern["consumer_scope"], fields["scope"]);
+                    assert_eq!(fields["refresh_token"], "test-rotated");
+                    let mut token =
+                        json!({"access_token":"refreshed-test-token","expires_in":3600});
+                    if let Some(scope) = fixture.consumer_scope.lock().take() {
+                        token["scope"] = json!(scope);
+                    }
+                    token
+                }
             } else {
+                assert_eq!(pattern["exchange_scope"], fields["scope"]);
                 if fields
                     .get("code")
                     .is_none_or(|value| value != "test-authorization-code")
@@ -144,10 +244,13 @@ async fn upstream(
                 "paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"}
             })
         }
-        "/v1internal:setUserSettings" => json!({}),
         "/v1internal:onboardUser" => json!({"name":"operations/account-onboarding","done":false}),
         "/v1internal/operations/account-onboarding" => {
-            json!({"name":"operations/account-onboarding","done":true,"response":{"cloudaicompanionProject":"test-project"}})
+            assert_eq!(method, axum::http::Method::GET);
+            json!({"name":"operations/account-onboarding","done":true,"response":{
+                "@type":"type.googleapis.com/google.internal.cloud.code.v1internal.OnboardUserResponse",
+                "cloudaicompanionProject":"test-project"
+            }})
         }
         "/v1internal:fetchAvailableModels" => {
             let mut catalog = json!({
@@ -338,10 +441,12 @@ impl HostServices for Services {
                     | "cloudcode-pa.googleapis.com"
                     | "aicode.googleapis.com"
                     | "oauth2.googleapis.com"
+                    | "www.googleapis.com"
                     | "vertexaisearch.cloud.google.com"
                     | "unverified.example"
             )
         ));
+        assert_consumer_wire(&url, &request, &options);
         if url.host_str() == Some("vertexaisearch.cloud.google.com") {
             assert_eq!(request.method, "GET");
             assert!(request.body.is_empty());
@@ -474,6 +579,7 @@ async fn run(
             .operation_metadata
             .insert("model_turn_mixed_providers".into(), json!(false));
     }
+    let channel = input.provider().channel.clone();
     let (operation, encoded) = input
         .encode_for_host()
         .map_err(|_| stravia_vendor_runtime::RuntimeError::InvalidOutput)?;
@@ -481,7 +587,7 @@ async fn run(
     runtime
         .execute(
             plugin,
-            "oauth",
+            &channel,
             operation,
             encoded,
             OperationScope::new(
@@ -582,8 +688,9 @@ async fn acp_reasoning_fork_inherits_only_the_checkpoint_and_isolates_parent_and
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let root = format!("http://{}", listener.local_addr().unwrap());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let path = "/v1internal:streamGenerateContent";
     let app = Router::new().route(
-        "/v1internal:streamGenerateContent",
+        path,
         axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
             tx.send(body).unwrap();
             (
@@ -671,8 +778,9 @@ async fn acp_reasoning_fork_inherits_only_the_checkpoint_and_isolates_parent_and
         assert_eq!(output.usage.completion_tokens, 2);
         history.extend(output.items);
         let body = rx.try_recv().unwrap();
+        let wire = &body["request"];
         assert_eq!(
-            body["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            wire["generationConfig"]["thinkingConfig"]["thinkingLevel"],
             "LOW"
         );
         body
@@ -717,7 +825,7 @@ async fn acp_reasoning_fork_inherits_only_the_checkpoint_and_isolates_parent_and
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires task build:vendors:all"]
-async fn trusted_model_turn_gap_preserves_five_segment_dispatch_and_conservative_flags() {
+async fn returning_provider_starts_a_new_trajectory_with_imported_history() {
     let fixture = Arc::new(Fixture::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let services = Arc::new(Services {
@@ -818,8 +926,20 @@ async fn trusted_model_turn_gap_preserves_five_segment_dispatch_and_conservative
     provider
         .operation_metadata
         .insert("model_turn_mixed_providers".into(), json!(true));
-    let request = ProtocolTransform::global().bind(endpoint, endpoint).unwrap()
-        .decode_request(json!({"contents":[{"role":"user","parts":[{"text":"first"}]},{"role":"user","parts":[{"text":"after other provider"}]}]})).unwrap();
+    provider
+        .operation_metadata
+        .insert("model_turn_provider_changed".into(), json!(true));
+    let request = ProtocolTransform::global()
+        .bind(endpoint, endpoint)
+        .unwrap()
+        .decode_request(json!({"contents":[
+            {"role":"user","parts":[{"text":"first"}]},
+            {"role":"model","parts":[{"text":"first answer"}]},
+            {"role":"user","parts":[{"text":"second"}]},
+            {"role":"model","parts":[{"text":"other answer"}]},
+            {"role":"user","parts":[{"text":"after other provider"}]}
+        ]}))
+        .unwrap();
     run(
         runtime,
         plugin,
@@ -854,21 +974,33 @@ async fn trusted_model_turn_gap_preserves_five_segment_dispatch_and_conservative
     assert_eq!(dispatch[3], first_labels["trajectory_id"].as_str().unwrap());
     assert_eq!(dispatch[4], "1");
     let labels = &last["request"]["labels"];
+    assert_ne!(labels["cascade_id"], first_labels["cascade_id"]);
+    assert_ne!(labels["trajectory_id"], first_labels["trajectory_id"]);
+    assert_ne!(last["request"]["sessionId"], first["request"]["sessionId"]);
+    assert_eq!(labels["root_cascade_id"], labels["cascade_id"]);
     assert_eq!(
         labels["request_id"],
-        format!("{}-1", first_labels["trajectory_id"].as_str().unwrap())
+        format!("{}-0", labels["trajectory_id"].as_str().unwrap())
     );
-    assert_eq!(labels["last_step_index"], "2");
+    assert_eq!(labels["last_step_index"], "4");
+    for key in [
+        "last_execution_id",
+        "fork_source_cascade_id",
+        "fork_boundary_step_index",
+    ] {
+        assert!(labels.get(key).is_none());
+    }
     assert_eq!(labels["trajectory_source"], "CORTEX_TRAJECTORY_SOURCE_CLI");
-    assert_eq!(labels["used_claude_conservative"], "true");
-    assert_eq!(labels["used_non_gemini_model"], "true");
+    assert_eq!(labels["used_claude"], "false");
+    assert_eq!(labels["used_claude_conservative"], "false");
+    assert_eq!(labels["used_non_gemini_model"], "false");
     let last_dispatch: Vec<_> = last["requestId"].as_str().unwrap().split('/').collect();
     assert_eq!(last_dispatch.len(), 5);
     assert_eq!(last_dispatch[0], "agent");
     assert_eq!(last_dispatch[1], labels["cascade_id"].as_str().unwrap());
     assert!(last_dispatch[2].parse::<i64>().unwrap() > 0);
     assert_eq!(last_dispatch[3], labels["trajectory_id"].as_str().unwrap());
-    assert_eq!(last_dispatch[4], "3");
+    assert_eq!(last_dispatch[4], "5");
     server.abort();
 }
 
@@ -1013,10 +1145,7 @@ async fn search_discovery_grounding_and_errors_at_real_http_boundary() {
         let (path, headers, body) = received.last().unwrap();
         assert_eq!(path, "/v1internal:generateContent");
         assert_eq!(headers["authorization"], "Bearer test-token");
-        assert_eq!(
-            headers["user-agent"],
-            "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown)"
-        );
+        assert_eq!(headers["x-aicode-account-track"], "consumer");
         assert_eq!(headers["accept-encoding"], "gzip");
         assert!(!headers.contains_key("transfer-encoding"));
         assert!(!headers.contains_key("x-downstream-secret"));
@@ -1281,10 +1410,7 @@ async fn native_images_preserve_selected_model_and_references_at_real_http_bound
         let (url, headers, bytes) = received.last().unwrap();
         assert_eq!(url, "/v1internal:generateContent");
         assert_eq!(headers["authorization"], "Bearer test-token");
-        assert_eq!(
-            headers["user-agent"],
-            "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown)"
-        );
+        assert_eq!(headers["x-aicode-account-track"], "consumer");
         assert_eq!(headers["accept-encoding"], "gzip");
         assert!(!headers.contains_key("transfer-encoding"));
         assert!(!headers.contains_key("x-downstream-secret"));
@@ -1552,6 +1678,228 @@ async fn imported_tool_history_continues_without_replacing_native_signatures() {
         assert_eq!(labels["used_claude"], "false");
         assert_eq!(labels["used_claude_conservative"], "true");
         assert_eq!(labels["used_non_gemini_model"], "true");
+    }
+    // 从真实 Gemini 请求解码开始：正文后置签名、工具独立签名、未知签名剥离与公开摘要混排。
+    fixture
+        .require_call_signature
+        .store(false, Ordering::Relaxed);
+    for model in [
+        "gemini-3.8-flash",
+        "gemini-4-neon",
+        "claude-opus-4-6-thinking",
+    ] {
+        let mut profile = provider();
+        profile.model = Some(model.into());
+        profile.credentials = BTreeMap::from([
+            ("access_token".into(), json!("test-token")),
+            ("project_id".into(), json!("test-project")),
+        ]);
+        profile
+            .options
+            .insert("system_prompt_prefix".into(), json!(false));
+        let endpoint = GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
+        let mut request = ProtocolTransform::global().bind(endpoint, endpoint).unwrap()
+            .decode_request(json!({"contents":[
+                {"role":"user","parts":[{"text":"start"}]},
+                {"role":"model","parts":[{"text":"adjacent","thought":true,"thoughtSignature":"foreign-adjacent"}]},
+                {"role":"model","parts":[{"text":"same item","thought":true,"thoughtSignature":"foreign-same"},{"text":"native text plan","thought":true},{"text":"answer","thoughtSignature":"late-answer"}]},
+                {"role":"user","parts":[{"text":"next"}]},
+                {"role":"model","parts":[{"text":"native call plan","thought":true},{"text":"extra plan","thought":true,"thoughtSignature":"foreign-extra"},{"functionCall":{"id":"c","name":"read","args":{}},"thoughtSignature":"late-call"}]},
+                {"role":"user","parts":[{"functionResponse":{"id":"c","name":"read","response":{"result":"ok"}}}]},
+                {"role":"model","parts":[{"text":"untrusted plan","thought":true,"thoughtSignature":"foreign"},{"text":"visible"}]},
+                {"role":"user","parts":[{"text":"standalone"}]},
+                {"role":"model","parts":[{"text":"only plan","thought":true},{"text":"","thought":true,"thoughtSignature":"late-only"}]},
+                {"role":"user","parts":[{"text":"end"}]}
+            ]})).unwrap();
+        let summary = stravia_runtime_contract::protocol::ir::AiItem::reasoning(
+            vec!["public summary".into()],
+            vec!["public detail".into()],
+            Some("foreign-cipher".into()),
+        );
+        request.items.insert(1, summary);
+        // 流式和非流式 Gemini 响应遇到额外字段都保留 Unknown；原始载荷未被宿主签发核验。
+        let extended = |text: &str| {
+            json!({"candidates":[{"content":{"role":"model","parts":[{
+            "text":text,"thought":true,"thoughtSignature":"foreign-raw","privateExtension":"foreign-private"
+        }]},"finishReason":"STOP"}]})
+        };
+        let mut decoder = ProtocolTransform::global().decode_stream(endpoint).unwrap();
+        let mut accumulator =
+            stravia_protocol_codec::accumulator::StreamResponseAccumulator::default();
+        let frame = format!("data: {}\n\n", extended("extended stream"));
+        accumulator.apply_all(&decoder.decode_chunk(frame.as_bytes()).unwrap());
+        accumulator.apply_all(&decoder.finish().unwrap());
+        let stream = accumulator.into_ai_response();
+        let unary = ProtocolTransform::global()
+            .bind(endpoint, endpoint)
+            .unwrap()
+            .decode_response(extended("extended unary"))
+            .unwrap();
+        request
+            .items
+            .splice(2..2, stream.items.into_iter().chain(unary.items));
+        for (id, streaming) in [("stream-call", true), ("unary-call", false)] {
+            let response = json!({"candidates":[{"content":{"role":"model","parts":[
+                {"thought":true,"text":"","thoughtSignature":"foreign-empty","opaque":"foreign-state"},
+                {"thought":true,"thoughtSignature":"foreign-no-text","opaque":"foreign-state"},
+                {"thoughtSignature":"foreign-only","opaque":"foreign-state"},
+                {"text":"visible extension","thought":false,"thoughtSignature":"foreign-visible","opaque":"foreign-state"},
+                {"functionCall":{"name":"read","id":id,"args":{"thoughtSignature":"business"}},"thoughtSignature":"foreign-call","opaque":"foreign-state"}
+            ]},"finishReason":"STOP"}]});
+            let output = if streaming {
+                let mut decoder = ProtocolTransform::global().decode_stream(endpoint).unwrap();
+                let mut accumulator =
+                    stravia_protocol_codec::accumulator::StreamResponseAccumulator::default();
+                let frame = format!("data: {response}\n\n");
+                accumulator.apply_all(&decoder.decode_chunk(frame.as_bytes()).unwrap());
+                accumulator.apply_all(&decoder.finish().unwrap());
+                accumulator.into_ai_response()
+            } else {
+                ProtocolTransform::global()
+                    .bind(endpoint, endpoint)
+                    .unwrap()
+                    .decode_response(response)
+                    .unwrap()
+            };
+            request.items.extend(output.items);
+            request.items.push(
+                stravia_runtime_contract::protocol::ir::AiItem::function_call_output(
+                    id,
+                    json!({"result":"ok"}),
+                ),
+            );
+        }
+        assert!(stravia_protocol_codec::transform::prepare_thinking_replay(
+            &mut request,
+            |_, block| {
+                matches!(block, stravia_runtime_contract::protocol::ir::ContentBlock::Thinking {signature:Some(sig),..} if sig.starts_with("late-"))
+            }
+        ));
+        run(
+            runtime,
+            plugin,
+            &services,
+            OperationInput::Infer {
+                provider: profile,
+                request,
+            },
+        )
+        .await
+        .unwrap();
+        let received = fixture.received.lock();
+        let wire: Value = serde_json::from_slice(&received.last().unwrap().2).unwrap();
+        let contents = &wire["request"]["contents"];
+        let readable = |text: &str| {
+            if model.starts_with("claude-") {
+                json!({"text":text})
+            } else {
+                json!({"text":text,"thought":true})
+            }
+        };
+        assert_eq!(
+            contents[1]["parts"],
+            json!([
+                readable("public summary"),readable("public detail"),readable("extended stream"),readable("extended unary"),
+                readable("adjacent"),readable("same item"),{"text":"native text plan","thought":true},{"text":"answer","thoughtSignature":"late-answer"}
+            ]),
+            "{model}"
+        );
+        assert_eq!(
+            contents[3]["parts"],
+            json!([
+                {"text":"native call plan","thought":true},readable("extra plan"),{"functionCall":{"id":"c","name":"read","args":{}},"thoughtSignature":"late-call"}
+            ]),
+            "{model}"
+        );
+        assert_eq!(
+            contents[5]["parts"],
+            json!([readable("untrusted plan"),{"text":"visible"}]),
+            "{model}"
+        );
+        assert_eq!(
+            contents[7]["parts"],
+            if model.starts_with("claude-") {
+                json!([{"text":"only plan"}])
+            } else {
+                json!([{"text":"only plan","thought":true},{"text":"","thought":true,"thoughtSignature":"late-only"}])
+            },
+            "{model}"
+        );
+        for (index, id) in [(9, "stream-call"), (11, "unary-call")] {
+            let parts = contents[index]["parts"].as_array().unwrap();
+            assert_eq!(parts.len(), 2, "{model}: {parts:?}");
+            assert_eq!(parts[0], json!({"text":"visible extension"}));
+            assert_eq!(
+                parts[1]["functionCall"],
+                json!({"name":"read","id":id,"args":{"thoughtSignature":"business"}})
+            );
+            assert!(
+                parts[1].get("thoughtSignature").is_none()
+                    || (!model.starts_with("claude-")
+                        && parts[1]["thoughtSignature"]
+                            == "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=")
+            );
+            assert_eq!(
+                contents[index + 1]["parts"][0]["functionResponse"]["name"],
+                "read"
+            );
+            assert_eq!(
+                contents[index + 1]["parts"][0]["functionResponse"]["id"],
+                id
+            );
+        }
+        assert!(!contents.to_string().contains("foreign"));
+    }
+    // 真实入站解码再由宿主移除不可回放载荷，Gemini 仍以思考而非已交付正文接收。
+    for (source, body) in [
+        (
+            stravia_runtime_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01,
+            json!({"model":"claude","max_tokens":128,"messages":[
+                {"role":"user","content":"start"},
+                {"role":"assistant","content":[{"type":"thinking","thinking":"plan","signature":"foreign-signature"},{"type":"redacted_thinking","data":"opaque"},{"type":"text","text":"answer"}]},
+                {"role":"user","content":"next"}
+            ]}),
+        ),
+        (
+            stravia_runtime_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+            json!({"model":"chat","messages":[
+                {"role":"user","content":"start"},{"role":"assistant","reasoning_content":"plan","content":"answer"},{"role":"user","content":"next"}
+            ]}),
+        ),
+    ] {
+        let mut request = ProtocolTransform::global()
+            .bind(source, GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA)
+            .unwrap()
+            .decode_request(body)
+            .unwrap();
+        stravia_protocol_codec::transform::prepare_thinking_replay(&mut request, |_, _| false);
+        let mut profile = provider();
+        profile.model = Some("gemini-4-neon".into());
+        profile
+            .options
+            .insert("system_prompt_prefix".into(), json!(false));
+        profile.credentials = BTreeMap::from([
+            ("access_token".into(), json!("test-token")),
+            ("project_id".into(), json!("test-project")),
+        ]);
+        run(
+            runtime,
+            plugin,
+            &services,
+            OperationInput::Infer {
+                provider: profile,
+                request,
+            },
+        )
+        .await
+        .unwrap();
+        let received = fixture.received.lock();
+        let wire: Value = serde_json::from_slice(&received.last().unwrap().2).unwrap();
+        assert_eq!(
+            wire["request"]["contents"][1]["parts"],
+            json!([{"text":"plan","thought":true},{"text":"answer"}]),
+            "{source}"
+        );
     }
     // Open Responses 跨模型续跑：旧模型 reasoning/encrypted_content 缺失且新用户输入折叠进 function_call_output。
     fixture
@@ -2273,9 +2621,34 @@ async fn oauth_and_inference_enforce_native_wire_at_real_http_boundary() {
     );
     assert_eq!(query["code_challenge_method"], "S256");
     assert_ne!(query["state"], "downstream-state");
+    let pattern = &OAUTH["body_pattern"];
+    assert_eq!(pattern["authorization_scope"], query["scope"]);
     let rejected = run(runtime,plugin,&services,OperationInput::Auth{provider:provider.clone(),request:AuthRequest{step:AuthStep::Exchange{callback_url:"https://antigravity.google/oauth-callback?state=wrong&code=test-authorization-code".into()}}}).await;
     assert!(rejected.is_err());
     assert!(fixture.received.lock().is_empty());
+    // 已轮换了 refresh grant，userinfo 瞬态失败不能发布临时令牌或再次消费授权码。
+    for status in [StatusCode::SERVICE_UNAVAILABLE, StatusCode::UNAUTHORIZED] {
+        *fixture.userinfo_error.lock() = Some(status);
+        let interrupted = run(
+            runtime,
+            plugin,
+            &services,
+            OperationInput::Auth {
+                provider: provider.clone(),
+                request: AuthRequest {
+                    step: AuthStep::ManualInput {
+                        value: "test-authorization-code".into(),
+                    },
+                },
+            },
+        )
+        .await;
+        assert!(
+            matches!(interrupted, Err(stravia_vendor_runtime::RuntimeError::Plugin {
+            kind: ErrorKind::Upstream(_), upstream_status: Some(code), ..
+        }) if code == status.as_u16())
+        );
+    }
     let AuthResponse::Credentials { values, .. } = auth(
         runtime,
         plugin,
@@ -2289,6 +2662,32 @@ async fn oauth_and_inference_enforce_native_wire_at_real_http_boundary() {
     else {
         panic!("credentials")
     };
+    assert_eq!(values["account_id"], "user-test");
+    assert_eq!(values["access_token"], "refreshed-test-token");
+    assert_eq!(values["refresh_token"], "test-rotated");
+    assert_eq!(values["flexible_api"], true);
+    {
+        let log = fixture.received.lock();
+        assert_eq!(
+            log.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+            [
+                "/token",
+                "/token",
+                "/oauth2/v2/userinfo",
+                "/oauth2/v2/userinfo",
+                "/token",
+                "/oauth2/v2/userinfo",
+                "/token",
+                "/v1internal:loadCodeAssist",
+                "/v1internal:onboardUser",
+            ]
+        );
+        assert_eq!(
+            log[7].1["user-agent"],
+            pattern["login_user_agent"].as_str().unwrap()
+        );
+        assert_eq!(log[7].1["authorization"], "Bearer refreshed-test-token");
+    }
     provider.credentials = values;
     assert!(!provider.credentials.contains_key("project_id"));
     let OperationOutput::Discover(catalog) = run(
@@ -2362,13 +2761,77 @@ async fn oauth_and_inference_enforce_native_wire_at_real_http_boundary() {
             }),
         })
     );
+    // 显式缩减到身份权限时，导入与刷新均不得继续访问项目或交付凭据。
+    for step in [
+        AuthStep::RefreshToken {
+            refresh_token: "test-rotated".into(),
+        },
+        AuthStep::Refresh,
+    ] {
+        *fixture.consumer_scope.lock() = Some(pattern["profile_scope"].as_str().unwrap().into());
+        let start = fixture.received.lock().len();
+        let result = run(
+            runtime,
+            plugin,
+            &services,
+            OperationInput::Auth {
+                provider: provider.clone(),
+                request: AuthRequest { step },
+            },
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(stravia_vendor_runtime::RuntimeError::Plugin {
+                kind: ErrorKind::Auth,
+                ..
+            })
+        ));
+        let log = fixture.received.lock();
+        assert_eq!(
+            log[start..]
+                .iter()
+                .map(|r| r.0.as_str())
+                .collect::<Vec<_>>(),
+            ["/token"]
+        );
+    }
+    *fixture.consumer_scope.lock() = Some(
+        pattern["consumer_scope"]
+            .as_str()
+            .unwrap()
+            .split_ascii_whitespace()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
     let AuthResponse::Credentials { values, .. } =
         auth(runtime, plugin, &services, &provider, AuthStep::Refresh).await
     else {
         panic!("refresh")
     };
-    assert_eq!(values["refresh_token"], "test-refresh");
+    assert_eq!(values["refresh_token"], "test-rotated");
     assert_eq!(values["project_id"], "test-project");
+    assert_eq!(values["email"], "test@example.invalid");
+    assert_eq!(
+        fixture
+            .received
+            .lock()
+            .iter()
+            .rfind(|r| r.0 == "/v1internal:loadCodeAssist")
+            .unwrap()
+            .1["user-agent"],
+        pattern["inventory_user_agent"].as_str().unwrap()
+    );
+    assert_eq!(
+        fixture
+            .received
+            .lock()
+            .iter()
+            .filter(|r| r.0 == "/token")
+            .count(),
+        7
+    );
     provider.credentials = values;
     provider
         .operation_metadata
@@ -2483,10 +2946,7 @@ async fn oauth_and_inference_enforce_native_wire_at_real_http_boundary() {
         assert!(!headers.contains_key("transfer-encoding"));
         assert_eq!(headers["content-length"], body.len().to_string());
         assert_eq!(headers["accept-encoding"], "gzip");
-        assert_eq!(
-            headers["user-agent"],
-            "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown)"
-        );
+        assert_eq!(headers["x-aicode-account-track"], "consumer");
         let body: Value = serde_json::from_slice(body).unwrap();
         assert_eq!(body["project"], "test-project");
         assert_eq!(body["model"], "account-model");
@@ -3291,6 +3751,7 @@ async fn multiturn_assistant_contents_and_thought_signatures_match_official_cli(
                 meta: None,
             },
             // Split assistant history (from history_marker expansion of late text signature)
+            AiItem::thinking("Private plan.", None),
             AiItem::output_text("Direct answer."),
             AiItem::thinking("", Some("SIG_LATE_TEXT".into())),
             AiItem {
@@ -3370,7 +3831,7 @@ async fn multiturn_assistant_contents_and_thought_signatures_match_official_cli(
         envelope["request"]["contents"],
         json!([
             {"role": "user", "parts": [{"text": "Turn 1"}]},
-            {"role": "model", "parts": [{"text": "Direct answer.", "thoughtSignature": "SIG_LATE_TEXT"}]},
+            {"role": "model", "parts": [{"text":"Private plan.","thought":true},{"text": "Direct answer.", "thoughtSignature": "SIG_LATE_TEXT"}]},
             {"role": "user", "parts": [{"text": "Turn 2"}]},
             {"role": "model", "parts": [
                 {"text": "Signed reasoning.", "thought": true},
@@ -3392,11 +3853,11 @@ async fn multiturn_assistant_contents_and_thought_signatures_match_official_cli(
     let labels = &envelope["request"]["labels"];
     let trajectory = labels["trajectory_id"].as_str().unwrap();
     assert_eq!(labels["request_id"], format!("{trajectory}-0"));
-    // 冷启动携带多轮导入历史（9 步）时，校准 last_step_index=8、派发 steps=9 并保守置位非 Gemini 标志。
+    // 导入历史有九步，但当前轨迹尚无前一次生成。
     assert_eq!(labels["last_step_index"], "8");
     assert_eq!(labels["used_claude"], "false");
-    assert_eq!(labels["used_claude_conservative"], "true");
-    assert_eq!(labels["used_non_gemini_model"], "true");
+    assert_eq!(labels["used_claude_conservative"], "false");
+    assert_eq!(labels["used_non_gemini_model"], "false");
     let dispatch: Vec<_> = envelope["requestId"].as_str().unwrap().split('/').collect();
     assert_eq!(dispatch.len(), 5);
     assert_eq!(dispatch[0], "agent");
@@ -3429,10 +3890,13 @@ impl HostServices for DualStackServices {
     fn http_start(
         &self,
         request: stravia_vendor_sdk::net::Request,
-        _options: stravia_vendor_sdk::net::Options,
+        options: stravia_vendor_sdk::net::Options,
     ) -> Result<Arc<dyn HostHttpResponse>, HostFailure> {
         let url = url::Url::parse(&request.url).unwrap();
         let host = url.host_str().unwrap_or_default().to_owned();
+        if host != "generativelanguage.googleapis.com" {
+            assert_consumer_wire(&url, &request, &options);
+        }
         assert!(matches!(
             host.as_str(),
             "daily-cloudcode-pa.googleapis.com"
@@ -3563,6 +4027,7 @@ async fn run_dual(
             .entry("model_turn_mixed_providers".into())
             .or_insert_with(|| json!(false));
     }
+    let channel = input.provider().channel.clone();
     let (operation, encoded) = input
         .encode_for_host()
         .map_err(|_| stravia_vendor_runtime::RuntimeError::InvalidOutput)?;
@@ -3570,7 +4035,7 @@ async fn run_dual(
     runtime
         .execute(
             plugin,
-            "oauth",
+            &channel,
             operation,
             encoded,
             OperationScope::new(
@@ -3585,8 +4050,7 @@ async fn run_dual(
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires task build:vendors:all"]
-async fn load_code_assist_gcp_tos_switches_ccpa_endpoint_to_prod_and_connection_check_is_read_only()
-{
+async fn consumer_gcp_tos_keeps_configured_endpoint_and_connection_check_is_read_only() {
     let requests = Arc::new(Mutex::new(Vec::<(String, String, Vec<u8>)>::new()));
     let captured = Arc::clone(&requests);
     let app = Router::new().fallback(move |OriginalUri(uri): OriginalUri, headers: HeaderMap, body: Bytes| {
@@ -3647,8 +4111,12 @@ async fn load_code_assist_gcp_tos_switches_ccpa_endpoint_to_prod_and_connection_
         })
         .collect();
     assert!(extra_hosts.contains(&"oauth2.googleapis.com"));
-    assert!(extra_hosts.contains(&"cloudcode-pa.googleapis.com"));
+    assert!(!extra_hosts.contains(&"cloudcode-pa.googleapis.com"));
     assert!(extra_hosts.contains(&"aicode.googleapis.com"));
+    assert!(!extra_hosts.contains(&"businessaicode.googleapis.com"));
+    assert!(!desc.network.extra_origins.iter().any(|origin| {
+        matches!(&origin.host, stravia_vendor_sdk::OriginHost::Regex { regex } if regex.contains("businessaicode"))
+    }));
     assert!(extra_hosts.contains(&"vertexaisearch.cloud.google.com"));
     assert!(
         !desc
@@ -3664,6 +4132,9 @@ async fn load_code_assist_gcp_tos_switches_ccpa_endpoint_to_prod_and_connection_
         ("project_id".into(), json!("test-project")),
     ]);
     // 1. Initial allowance hits daily, receives usesGcpTos=true from loadCodeAssist.
+    provider
+        .credentials
+        .insert("ccpa_endpoint".into(), json!("prod"));
     let _ = run_dual(
         runtime,
         plugin,
@@ -3679,7 +4150,29 @@ async fn load_code_assist_gcp_tos_switches_ccpa_endpoint_to_prod_and_connection_
     .await
     .unwrap();
 
-    // 2. Subsequent ConnectionCheck MUST hit cloudcode-pa.googleapis.com and remain read-only.
+    // 重复刷新仍须返回实时额度，但相同路由状态不能再占写租约、推进修订号。
+    let cell = services.provider_state.lock()["antigravity-routing-v1"].clone();
+    let saved = cell.load().await.unwrap();
+    let tier: Value = serde_json::from_slice(saved.payload.as_ref().unwrap()).unwrap();
+    assert_eq!(tier["user_tier"], "g1-ultra-tier");
+    let result = run_dual(
+        runtime,
+        plugin,
+        &services,
+        OperationInput::Allowance {
+            provider: provider.clone(),
+            request: AllowanceRequest::default(),
+        },
+    )
+    .await
+    .unwrap();
+    let OperationOutput::Allowance(refreshed) = result else {
+        panic!("expected allowance");
+    };
+    assert_eq!(refreshed.plan_label.as_deref(), Some("Google AI Ultra"));
+    assert_eq!(cell.load().await.unwrap(), saved);
+
+    // 2. 已有路由缓存和 usesGcpTos 都不能重定向 consumer 连接。
     let _ = run_dual(
         runtime,
         plugin,
@@ -3692,14 +4185,30 @@ async fn load_code_assist_gcp_tos_switches_ccpa_endpoint_to_prod_and_connection_
     .await
     .unwrap();
 
+    provider.base_url = "https://cloudcode-pa.googleapis.com/".into();
+    run_dual(
+        runtime,
+        plugin,
+        &services,
+        OperationInput::ConnectionCheck {
+            provider,
+            request: stravia_vendor_sdk::ConnectionCheckRequest {},
+        },
+    )
+    .await
+    .unwrap();
     let log = requests.lock();
     assert_eq!(log[0].0, "daily-cloudcode-pa.googleapis.com");
     assert_eq!(log[0].1, "/v1internal:retrieveUserQuotaSummary");
     assert_eq!(log[1].0, "daily-cloudcode-pa.googleapis.com");
     assert_eq!(log[1].1, "/v1internal:loadCodeAssist");
-    assert_eq!(log[2].0, "cloudcode-pa.googleapis.com");
-    assert_eq!(log[2].1, "/v1internal:fetchAvailableModels");
-    assert_eq!(log.len(), 3, "ConnectionCheck must not call loadCodeAssist");
+    assert_eq!(log[2].1, "/v1internal:retrieveUserQuotaSummary");
+    assert_eq!(log[3].1, "/v1internal:loadCodeAssist");
+    assert_eq!(log[4].0, "daily-cloudcode-pa.googleapis.com");
+    assert_eq!(log[4].1, "/v1internal:fetchAvailableModels");
+    assert_eq!(log[5].0, "cloudcode-pa.googleapis.com");
+    assert_eq!(log[5].1, "/v1internal:fetchAvailableModels");
+    assert_eq!(log.len(), 6, "ConnectionCheck must not call loadCodeAssist");
     server.abort();
 }
 
@@ -3709,6 +4218,7 @@ async fn aicode_phase_b_dual_stack_inference_control_plane_tier_retry_and_scope_
     #[derive(Default)]
     struct AicodeMock {
         calls: Mutex<Vec<(String, String, String, Value)>>,
+        reject_config_once: AtomicBool,
         tier_reject_once: AtomicBool,
         scope_reject_aicode: AtomicBool,
     }
@@ -3738,6 +4248,11 @@ async fn aicode_phase_b_dual_stack_inference_control_plane_tier_retry_and_scope_
                     ("aicode.googleapis.com", "/v1alpha:fetchConfig") => {
                         assert_eq!(method, axum::http::Method::GET);
                         assert!(!headers.contains_key("content-type"));
+                        if mock.reject_config_once.swap(false, Ordering::Relaxed) {
+                            return (StatusCode::FORBIDDEN, axum::Json(json!({"error":{
+                                "details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]
+                            }}))).into_response();
+                        }
                         axum::Json(json!({
                             "experimentConfig": {
                                 "experimentFlags": [
@@ -3841,6 +4356,10 @@ async fn aicode_phase_b_dual_stack_inference_control_plane_tier_retry_and_scope_
                         let sse = "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"aicode ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":4,\"candidatesTokenCount\":2,\"totalTokenCount\":6}}\n\n";
                         ([("content-type", "text/event-stream")], sse).into_response()
                     }
+                    ("daily-cloudcode-pa.googleapis.com", "/v1internal:fetchAvailableModels") => axum::Json(json!({
+                        "agentModelSorts":[{"groups":[{"modelIds":["account-model"]}]}],
+                        "models":{"account-model":{"displayName":"Account Model"}}
+                    })).into_response(),
                     ("daily-cloudcode-pa.googleapis.com", "/v1internal:streamGenerateContent") => {
                         let sse = "data: {\"response\":{\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ccpa fallback ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":4,\"candidatesTokenCount\":3,\"totalTokenCount\":7}}}\n\n";
                         ([("content-type", "text/event-stream")], sse).into_response()
@@ -3867,6 +4386,46 @@ async fn aicode_phase_b_dual_stack_inference_control_plane_tier_retry_and_scope_
         axum::serve(listener, app).await.unwrap();
     });
     let (runtime, plugin) = load_plugin().await;
+
+    // 自动路由中，fetchConfig 缺少授权只冷却该探测，下一次仍读取 CCPA 实际目录。
+    state.reject_config_once.store(true, Ordering::Relaxed);
+    let mut auto_provider = provider();
+    auto_provider
+        .options
+        .insert("api_backend".into(), json!("auto"));
+    auto_provider.credentials = BTreeMap::from([
+        ("access_token".into(), json!("test-token")),
+        ("project_id".into(), json!("test-project")),
+    ]);
+    for _ in 0..2 {
+        let OperationOutput::Discover(catalog) = run_dual(
+            runtime,
+            plugin,
+            &services,
+            OperationInput::Discover {
+                provider: auto_provider.clone(),
+                request: DiscoverRequest { cursor: None },
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected CCPA catalog")
+        };
+        assert_eq!(catalog.models[0].id, "account-model");
+    }
+    assert_eq!(
+        state
+            .calls
+            .lock()
+            .iter()
+            .map(|call| call.2.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "/v1internal:fetchAvailableModels",
+            "/v1alpha:fetchConfig",
+            "/v1internal:fetchAvailableModels",
+        ]
+    );
 
     // 1. Explicit api_backend = "aicode": Discover + Allowance + Infer (with USER_TIER_NOT_ENTITLED auto-retry).
     let mut aicode_provider = provider();
@@ -3935,14 +4494,6 @@ async fn aicode_phase_b_dual_stack_inference_control_plane_tier_retry_and_scope_
 
     // 2. api_backend = "auto" (with cached migration_enabled=true): 403 INSUFFICIENT_SCOPE falls back to CCPA.
     state.scope_reject_aicode.store(true, Ordering::Relaxed);
-    let mut auto_provider = provider();
-    auto_provider
-        .options
-        .insert("api_backend".into(), json!("auto"));
-    auto_provider.credentials = BTreeMap::from([
-        ("access_token".into(), json!("test-token")),
-        ("project_id".into(), json!("test-project")),
-    ]);
     auto_provider.model = Some("gemini-3.8-flash-medium".into());
     *services.conversation.0.lock() = StateSnapshot {
         revision: 0,
@@ -4044,8 +4595,13 @@ async fn cli_1_5_21_alignment_covers_thinking_roles_keys_cross_model_and_account
                 role: Role::Assistant,
                 content: MessageContent::Blocks(vec![
                     ContentBlock::Thinking {
-                        thinking: "unsigned claude reasoning".into(),
+                        thinking: "readable unsigned thought".into(),
                         signature: None,
+                    },
+                    ContentBlock::Reasoning {
+                        summary: vec!["public summary".into()],
+                        content: vec![],
+                        encrypted_content: None,
                     },
                     ContentBlock::ToolUse {
                         id: "call_ok".into(),
@@ -4115,7 +4671,7 @@ async fn cli_1_5_21_alignment_covers_thinking_roles_keys_cross_model_and_account
     };
 
     // 1. Legacy Claude (explicit High level): converts to thinkingBudget, keeps functionResponse role="user",
-    //    rewrites output/error keys, strips unsigned thought, and NEVER injects Gemini sentinel.
+    //    rewrites output/error keys, projects readable reasoning to text, and NEVER injects Gemini sentinel.
     let legacy_claude_provider = make_provider(
         "claude-opus-4-6-thinking",
         0,
@@ -4157,10 +4713,12 @@ async fn cli_1_5_21_alignment_covers_thinking_roles_keys_cross_model_and_account
         claude_envelope["request"]["generationConfig"]["thinkingConfig"],
         json!({"includeThoughts": true, "thinkingBudget": 16384})
     );
-    // Unsigned thought stripped; NO sentinel on Claude functionCall; role stays "user"; output/error keys aligned.
+    // Readable preview retained; no sentinel on Claude functionCall.
     assert_eq!(
         claude_envelope["request"]["contents"][1]["parts"],
         json!([
+            {"text": "readable unsigned thought"},
+            {"text": "public summary"},
             {"functionCall": {"id": "call_ok", "name": "lookup", "args": {"path": "a.rs"}}},
             {"functionCall": {"id": "call_err", "name": "lookup", "args": {"path": "missing.rs"}}}
         ])
@@ -4232,6 +4790,8 @@ async fn cli_1_5_21_alignment_covers_thinking_roles_keys_cross_model_and_account
     assert_eq!(
         gemini_envelope["request"]["contents"][1]["parts"],
         json!([
+            {"text": "readable unsigned thought", "thought": true},
+            {"text": "public summary", "thought": true},
             {
                 "functionCall": {"id": "call_ok", "name": "lookup", "args": {"path": "a.rs"}},
                 "thoughtSignature": "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="
@@ -4423,6 +4983,12 @@ async fn allowance_extracts_google_validation_and_appeal_links() {
                     }]
                 }))
                 .into_response(),
+                ("visible_quota", "/v1internal:retrieveUserQuotaSummary") => axum::Json(json!({
+                    "buckets": [{"bucketId":"weekly", "window":"5h", "remainingFraction":0.7}]
+                })).into_response(),
+                ("visible_quota", "/v1internal:loadCodeAssist") => axum::Json(json!({
+                    "ineligibleTiers": [{"appealUrl":"https://accounts.example.test/appeal"}]
+                })).into_response(),
                 ("appeal", "/v1internal:retrieveUserQuotaSummary") => (
                     StatusCode::FORBIDDEN,
                     axum::Json(json!({
@@ -4539,6 +5105,41 @@ async fn allowance_extracts_google_validation_and_appeal_links() {
             "/v1internal:loadCodeAssist"
         ]
     );
+
+    *mode.lock() = "visible_quota";
+    for links_only in [false, true] {
+        let mut account = provider.clone();
+        if links_only {
+            account.operation_metadata.insert(
+                stravia_vendor_sdk::guest::ACCOUNT_HOLD_LINKS_METADATA_KEY.into(),
+                true.into(),
+            );
+        }
+        let OperationOutput::Allowance(response) = run_dual(
+            runtime,
+            plugin,
+            &services,
+            OperationInput::Allowance {
+                provider: account,
+                request: AllowanceRequest::default(),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected allowance response")
+        };
+        if links_only {
+            let verification = response.verification.expect("fresh appeal");
+            assert_eq!(verification.kind, AllowanceVerificationKind::Appeal);
+            assert_eq!(
+                verification.url.as_deref(),
+                Some("https://accounts.example.test/appeal")
+            );
+        } else {
+            assert!(response.verification.is_none());
+            assert!(!response.allowances.is_empty());
+        }
+    }
 
     // 3. ToS appeal URL maps to Appeal kind.
     requests.lock().clear();
@@ -4954,8 +5555,7 @@ async fn acp_feedback_negotiation_preserves_mixed_calls_and_replays_owned_native
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires task build:vendors:all"]
-async fn acp_1_5_24_alignment_prefixes_restores_colliding_tools_preserves_signed_turns_and_disables_telemetry()
- {
+async fn acp_preserves_signed_turns_and_colliding_tools_without_writing_account_settings() {
     let received: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
     let received_srv = Arc::clone(&received);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4980,7 +5580,7 @@ async fn acp_1_5_24_alignment_prefixes_restores_colliding_tools_preserves_signed
                         "paidTier": {"id": "g1-pro-tier", "usesGcpTos": false}
                     }))
                     .into_response(),
-                    "/v1internal:setUserSettings" => axum::Json(json!({})).into_response(),
+                    "/oauth2/v2/userinfo" => axum::Json(json!({"id":"test-user"})).into_response(),
                     "/v1internal:streamGenerateContent" => {
                         let sse = concat!(
                             "data: {\"response\":{\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[",
@@ -5013,7 +5613,7 @@ async fn acp_1_5_24_alignment_prefixes_restores_colliding_tools_preserves_signed
     });
     let (runtime, plugin) = load_plugin().await;
 
-    // 1. Onboarding sends setUserSettings {"userSettings":{}} (best-effort telemetry disable).
+    // 1. 登录使用现有项目，不写入账号设置。
     let auth_provider = provider();
     let AuthResponse::Authorization { url, .. } = auth(
         runtime,
@@ -5050,11 +5650,16 @@ async fn acp_1_5_24_alignment_prefixes_restores_colliding_tools_preserves_signed
     .await;
     {
         let log = received.lock();
-        let set_settings = log
-            .iter()
-            .find(|(path, _)| path == "/v1internal:setUserSettings")
-            .expect("onboarding must call setUserSettings to align --disable-telemetry");
-        assert_eq!(set_settings.1, json!({"userSettings": {}}));
+        assert_eq!(
+            log.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+            [
+                "/token",
+                "/token",
+                "/oauth2/v2/userinfo",
+                "/token",
+                "/v1internal:loadCodeAssist",
+            ]
+        );
     }
 
     // 2. Turn 1: caller passes `read_file` (collides with built-in) and `_custom` (already prefixed).
@@ -5322,7 +5927,9 @@ async fn claude_multi_thought_with_narration_collapses_to_single_signed_thinking
                 tool_call_id: None,
                 meta: None,
             },
+            AiItem::reasoning(vec!["Public before.".into()], vec![], None),
             AiItem::thinking("Primary thinking.", Some(thinking_sig.clone())),
+            AiItem::reasoning(vec!["Public after.".into()], vec![], None),
             AiItem::thinking("Narration update.", Some(narration_sig)),
             AiItem::function_call(ToolCall {
                 id: "toolu_1".into(),
@@ -5363,7 +5970,10 @@ async fn claude_multi_thought_with_narration_collapses_to_single_signed_thinking
     assert_eq!(
         model_parts,
         &vec![
+            json!({"text":"Public before."}),
             json!({"text": "Primary thinking.", "thought": true}),
+            json!({"text":"Public after."}),
+            json!({"text":"Narration update."}),
             json!({
                 "functionCall": {"id": "toolu_1", "name": "exec_command", "args": {"cmd": "ls"}},
                 "thoughtSignature": thinking_sig
@@ -5378,7 +5988,7 @@ async fn claude_multi_thought_with_narration_collapses_to_single_signed_thinking
 async fn classifies_protected_reasoning_rejections_across_ccpa_http_and_sse() {
     use stravia_runtime_contract::protocol::ir::{AiItem, AiRequest, MessageContent, Role};
 
-    let cases: Vec<(&str, StatusCode, &str, String, bool, bool)> = vec![
+    let cases: Vec<(&str, StatusCode, &str, String, bool)> = vec![
         (
             "gemini explicit HTTP 400",
             StatusCode::BAD_REQUEST,
@@ -5391,7 +6001,6 @@ async fn classifies_protected_reasoning_rejections_across_ccpa_http_and_sse() {
                 }
             })
             .to_string(),
-            false,
             true,
         ),
         (
@@ -5406,26 +6015,10 @@ async fn classifies_protected_reasoning_rejections_across_ccpa_http_and_sse() {
                 }
             })
             .to_string(),
-            false,
             true,
         ),
         (
-            "opaque INVALID_ARGUMENT with untrusted reasoning",
-            StatusCode::BAD_REQUEST,
-            "application/json",
-            json!({
-                "error": {
-                    "code": 400,
-                    "status": "INVALID_ARGUMENT",
-                    "message": "Request contains an invalid argument."
-                }
-            })
-            .to_string(),
-            true,
-            true,
-        ),
-        (
-            "opaque INVALID_ARGUMENT without untrusted reasoning",
+            "opaque INVALID_ARGUMENT",
             StatusCode::BAD_REQUEST,
             "application/json",
             json!({
@@ -5437,10 +6030,9 @@ async fn classifies_protected_reasoning_rejections_across_ccpa_http_and_sse() {
             })
             .to_string(),
             false,
-            false,
         ),
         (
-            "missing thought_signature stays invalid_request even when untrusted",
+            "missing thought_signature stays invalid_request",
             StatusCode::BAD_REQUEST,
             "application/json",
             json!({
@@ -5451,7 +6043,6 @@ async fn classifies_protected_reasoning_rejections_across_ccpa_http_and_sse() {
                 }
             })
             .to_string(),
-            true,
             false,
         ),
         (
@@ -5468,7 +6059,6 @@ async fn classifies_protected_reasoning_rejections_across_ccpa_http_and_sse() {
                     }
                 })
             ),
-            false,
             true,
         ),
         (
@@ -5493,13 +6083,12 @@ async fn classifies_protected_reasoning_rejections_across_ccpa_http_and_sse() {
                     }
                 })
             ),
-            true,
             false,
         ),
     ];
 
     let (runtime, plugin) = load_plugin().await;
-    for (label, status, content_type, resp_body, untrusted, expect_protected_rejection) in cases {
+    for (label, status, content_type, resp_body, expect_protected_rejection) in cases {
         let content_type_owned = content_type.to_owned();
         let body_owned = resp_body.clone();
         let app = Router::new().route(
@@ -5537,11 +6126,6 @@ async fn classifies_protected_reasoning_rejections_across_ccpa_http_and_sse() {
         provider
             .options
             .insert("system_prompt_prefix".into(), json!(false));
-        if untrusted {
-            provider
-                .operation_metadata
-                .insert("protected_reasoning_untrusted".into(), json!(true));
-        }
 
         let request = AiRequest::new(
             "gemini-4-neon",
@@ -5751,10 +6335,17 @@ async fn google_ai_ultra_channel_declares_google_catalog_scope_and_forwards_xhig
 
     let sse = concat!(
         "event: step.start\n",
-        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}\n\n",
-        "event: step.delta\n",
-        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"thought\"}}\n\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_summary\",\"content\":{\"type\":\"text\",\"text\":\"inspect\"}}}\n\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_signature\",\"signature\":\"first-only\"}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"thought\",\"summary\":[{\"type\":\"text\",\"text\":\"verify\"}]}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":1}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":2,\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"read: \"}]}}\n\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":2,\"delta\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
     );
+    let response_sse = Arc::new(Mutex::new(sse));
+    let upstream_sse = Arc::clone(&response_sse);
     let response_usage = Arc::new(Mutex::new(json!({})));
     let upstream_usage = Arc::clone(&response_usage);
     let captured_body: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
@@ -5763,6 +6354,7 @@ async fn google_ai_ultra_channel_declares_google_catalog_scope_and_forwards_xhig
     let app = Router::new().fallback(move |_headers: HeaderMap, uri: OriginalUri, body: Bytes| {
         let capture = Arc::clone(&capture);
         let usage = Arc::clone(&upstream_usage);
+        let sse = *upstream_sse.lock();
         async move {
             if uri.path().ends_with("/interactions:createPerUserQuota") {
                 *capture.lock() = Some(serde_json::from_slice(&body).unwrap());
@@ -5800,6 +6392,14 @@ async fn google_ai_ultra_channel_declares_google_catalog_scope_and_forwards_xhig
     let descriptor = plugin.descriptor();
     let provider_desc = &descriptor.providers[0];
     assert_eq!(provider_desc.catalog_id, None);
+    assert_eq!(
+        provider_desc
+            .channels
+            .iter()
+            .map(|channel| channel.id.as_str())
+            .collect::<Vec<_>>(),
+        ["oauth", "google-ai-ultra"]
+    );
     let oauth_channel = provider_desc
         .channels
         .iter()
@@ -5920,22 +6520,15 @@ async fn google_ai_ultra_channel_declares_google_catalog_scope_and_forwards_xhig
         .unwrap(),
     ]);
 
-    // 明确上报的 0 与正值都须穿过真实 Wasm 边界；缺字段仍保持未知。
-    for cached in [Some(0u32), Some(3), None] {
-        let mut usage = json!({"total_input_tokens": 5, "total_output_tokens": 2});
-        if let Some(cached) = cached {
-            usage["total_cached_tokens"] = json!(cached);
-        }
-        *response_usage.lock() = usage;
+    let infer = async || {
         services.deltas.lock().clear();
-
         let (infer_op, infer_payload) = OperationInput::Infer {
             provider: ultra_provider.clone(),
             request: request.clone(),
         }
         .encode_for_host()
         .unwrap();
-        let output = runtime
+        runtime
             .execute(
                 plugin,
                 "google-ai-ultra",
@@ -5949,10 +6542,32 @@ async fn google_ai_ultra_channel_declares_google_catalog_scope_and_forwards_xhig
                 ),
             )
             .await
-            .unwrap();
-        let OperationOutput::Infer(response) = output else {
+    };
+
+    // 明确上报的 0 与正值都须穿过真实 Wasm 边界；缺字段仍保持未知。
+    for cached in [Some(0u32), Some(3), None] {
+        let mut usage = json!({"total_input_tokens": 5, "total_output_tokens": 2});
+        if let Some(cached) = cached {
+            usage["total_cached_tokens"] = json!(cached);
+        }
+        *response_usage.lock() = usage;
+        let OperationOutput::Infer(response) = infer().await.unwrap() else {
             panic!("expected Infer output");
         };
+        assert_eq!(response.output_text(), "read: ok");
+        let [first, second, output] = response.items.as_slice() else {
+            panic!("expected two independent summaries and one message");
+        };
+        for (item, expected, signature) in [
+            (first, "inspect", Some("first-only")),
+            (second, "verify", None),
+        ] {
+            let (summary, content, protected) = item.reasoning_ref().unwrap();
+            assert_eq!(summary, [expected]);
+            assert!(content.is_empty());
+            assert_eq!(protected, signature);
+        }
+        assert_eq!(output.output_text_ref(), Some("read: ok"));
         assert_eq!(response.usage.prompt_tokens, 5);
         assert_eq!(response.usage.completion_tokens, 2);
         assert_eq!(response.usage.cache_read_tokens, cached);
@@ -5990,5 +6605,64 @@ async fn google_ai_ultra_channel_declares_google_catalog_scope_and_forwards_xhig
     );
     assert_eq!(sent["input"][3]["type"], "function_result");
     assert_eq!(sent["input"][3]["call_id"], "replayed_call");
+
+    // 工具完成时下一项正文还在输出，不能截断正文或把尾段移到后续工具之后。
+    *response_sse.lock() = concat!(
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"function_call\",\"id\":\"first\",\"name\":\"read\"}}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"A\"}]}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"B\"}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":1}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":2,\"step\":{\"type\":\"function_call\",\"id\":\"last\",\"name\":\"read\"}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":2}\n\n",
+    );
+    let OperationOutput::Infer(response) = infer().await.unwrap() else {
+        panic!("expected Infer output");
+    };
+    let [first, text, last] = response.items.as_slice() else {
+        panic!("expected a single message between two calls");
+    };
+    assert_eq!(first.function_call_ref().unwrap().id.as_str(), "first");
+    assert_eq!(text.output_text_ref(), Some("AB"));
+    assert_eq!(last.function_call_ref().unwrap().id.as_str(), "last");
+
+    // 工具签名既不能占用已开始的正文索引，也不能把 A、B 拆开。
+    *response_sse.lock() = concat!(
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"function_call\",\"id\":\"first\",\"name\":\"read\"}}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"model_output\"}}\n\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"A\"}}\n\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_signature\",\"signature\":\"tool-sig\"}}\n\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"B\"}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":1}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+    );
+    let OperationOutput::Infer(response) = infer().await.unwrap() else {
+        panic!("expected Infer output");
+    };
+    let [call, text, thought] = response.items.as_slice() else {
+        panic!("expected call, complete text, then signature");
+    };
+    assert_eq!(call.function_call_ref().unwrap().id.as_str(), "first");
+    assert_eq!(text.output_text_ref(), Some("AB"));
+    assert_eq!(thought.reasoning_ref().unwrap().2, Some("tool-sig"));
+
+    // 缺名调用不得进入累加器，否则会被后一个合法调用填充，导致同一工具执行两次。
+    *response_sse.lock() = concat!(
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"function_call\",\"id\":\"invalid\"}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"function_call\",\"id\":\"valid\",\"name\":\"read\"}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":1}\n\n",
+    );
+    assert!(matches!(
+        infer().await,
+        Err(stravia_vendor_runtime::RuntimeError::Plugin {
+            kind: ErrorKind::InvalidResponse,
+            ..
+        })
+    ));
+    assert!(!services.deltas.lock().iter().any(|delta| matches!(
+        delta,
+        AiStreamDelta::ToolCallStart { .. } | AiStreamDelta::ToolCallComplete { .. }
+    )));
     server.abort();
 }

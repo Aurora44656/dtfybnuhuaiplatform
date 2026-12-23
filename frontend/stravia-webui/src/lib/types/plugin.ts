@@ -96,10 +96,19 @@ export interface AutoUpdateStatus {
   reason: MarketplaceError | null
 }
 
+export interface BundledPluginSummary {
+  vendor_id: string
+  name: string
+  version: string
+  pending_update: PluginPreview | null
+  icon_svg?: string | null
+}
+
 export interface MarketplaceView {
   auto_updates: AutoUpdateStatus[]
   sources: PluginSourceSummary[]
   entries: MarketplaceEntry[]
+  bundled: BundledPluginSummary[]
   update_count: number
   refreshing?: boolean
 }
@@ -156,6 +165,7 @@ export interface PluginPreview {
   is_downgrade: boolean
   inherits_credentials: boolean
   affected_providers: PluginProvider[]
+  retired_channel_providers?: PluginProvider[]
   network_permissions: PluginNetworkPermission[]
   removed_network_permissions: string[]
   discarded_data: PluginDataDiscard[]

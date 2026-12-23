@@ -29,9 +29,9 @@ const CODEX_CLIENT_VERSION: &str = "0.177.3";
 const CODEX_UA: &str =
     "codex-tui/0.177.3 (Linux Unknown; x86_64) unknown (codex-tui; 0.177.3)";
 const OPENCODE_UA: &str = "opencode/latest/2.4.2/cli";
-const ANTIGRAVITY_UA: &str = "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown)";
-const KIRO_UA: &str = "aws-sdk-js/1.0.0 lang/js m/N KiroCLI/3.10.2 KAS/0.66.159 os/linux app/AmazonQ-For-CLI acp-client/kiro-cli";
-const KIRO_X_AMZ_UA: &str = "aws-sdk-js/1.0.0 KiroCLI/3.10.2 KAS/0.66.159";
+const ANTIGRAVITY_UA: &str = "antigravity/cli/1.6.1 (aidev_client; os_type=linux; arch=amd64; cl=1048171266; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown)";
+const KIRO_UA: &str = "aws-sdk-js/1.0.0 lang/js m/N KiroCLI/3.13.0 KAS/0.66.179 os/linux md/appVersion-3.13.0 app/AmazonQ-For-CLI acp-client/kiro-cli";
+const KIRO_X_AMZ_UA: &str = "aws-sdk-js/1.0.0 KiroCLI/3.13.0 KAS/0.66.179 os/linux md/appVersion-3.13.0 app/AmazonQ-For-CLI acp-client/kiro-cli";
 const COMMAND_CODE_VERSION: &str = "1.82.1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,7 +310,14 @@ fn ends_with_version_segment(base: &str) -> bool {
 }
 
 fn endpoint_url(base_url: &str, protocol: WireProtocol) -> String {
-    let base = base_url.trim().trim_end_matches('/');
+    let trimmed = base_url.trim();
+    if let Some(exact) = trimmed.strip_suffix('#') {
+        let exact = exact.trim();
+        if !exact.is_empty() {
+            return exact.to_owned();
+        }
+    }
+    let base = trimmed.trim_end_matches('/');
     let has_version = ends_with_version_segment(base);
     match protocol {
         WireProtocol::OpenAiResponses => {
@@ -1029,6 +1036,12 @@ mod tests {
         assert_eq!(
             endpoint_url("https://relay.example.com/custom/responses", WireProtocol::OpenAiResponses),
             "https://relay.example.com/custom/responses"
+        );
+
+        // 末尾含 # 时禁用路径补全并去掉 #
+        assert_eq!(
+            endpoint_url("https://relay.example.com/custom/chat#", WireProtocol::OpenAiChat),
+            "https://relay.example.com/custom/chat"
         );
     }
 

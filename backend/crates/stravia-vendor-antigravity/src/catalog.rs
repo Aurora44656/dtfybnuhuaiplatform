@@ -8,6 +8,7 @@ use stravia_vendor_sdk::{
 
 use crate::selector::{self, SelectorTable, Variant};
 
+/// Discover the bound account’s models and warm the personal routing state.
 pub(crate) fn execute(
     host: &GuestHost,
     provider: &ProviderSnapshot,

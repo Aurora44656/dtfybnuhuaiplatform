@@ -440,7 +440,17 @@ test.describe('statistics absolute time windows', () => {
       const queryStart = Number(url.searchParams.get('start_at'))
       const queryEnd = Number(url.searchParams.get('end_at'))
       if (url.pathname.endsWith('/overview') && queryStart === start && queryEnd === end) {
-        await route.fulfill({ json: { data: { ...overview(731), total_input_tokens: 731, total_output_tokens: 731 } } })
+        await route.fulfill({
+          json: {
+            data: {
+              ...overview(731),
+              total_input_tokens: 731,
+              total_output_tokens: 731,
+              total_cache_read_tokens: 0,
+              total_cache_write_tokens: 0,
+            },
+          },
+        })
         return true
       }
       if (!url.pathname.endsWith('/series')) return false
@@ -504,14 +514,14 @@ test.describe('statistics absolute time windows', () => {
       expect(count).toBe(Math.ceil((end - start) / plan.bucket))
       const labels = await cells.evaluateAll((els) => els.map((el) => el.getAttribute('aria-label') ?? ''))
       const total = labels.reduce((sum, label) => {
-        const match = label.match(/· ([\d,]+) tokens$/)
+        const match = label.match(/Token: ([\d,]+)$/)
         expect(match).not.toBeNull()
         return sum + Number(match![1].replaceAll(',', ''))
       }, 0)
       expect(total).toBe(1462)
     }).toPass()
     await expect(page.locator('.route-metric-strip__item').filter({ hasText: 'Total requests' })).toContainText('731')
-    await expect(page.locator('.route-metric-strip__item').filter({ hasText: 'Input Tokens' })).toContainText('731')
+    await expect(page.locator('.route-metric-strip__item').filter({ hasText: 'Input' })).toContainText('731')
   })
 
   test('deleted and recreated resources with the same name remain distinct and non-actionable', async ({ page }) => {
@@ -599,10 +609,10 @@ test.describe('statistics absolute time windows', () => {
         await expect(liveRow).toContainText('key-new')
         await expect(deletedRow).toContainText('key-old')
       }
-      await expect(deletedRow.getByRole('cell', { name: '11', exact: true }).first()).toBeVisible()
-      await expect(liveRow.getByRole('cell', { name: '22', exact: true }).first()).toBeVisible()
+      await expect(deletedRow.getByRole('cell').nth(1).getByText('11', { exact: true })).toBeVisible()
+      await expect(liveRow.getByRole('cell').nth(1).getByText('22', { exact: true })).toBeVisible()
       await expect(deletedRow.getByRole('link')).toHaveCount(0)
-      await expect(deletedRow.getByRole('button')).toHaveCount(0)
+      await expect(deletedRow.getByRole('button', { name: /^(?!Copy exact value)/ })).toHaveCount(0)
     }
   })
 
@@ -741,6 +751,7 @@ const providerRows = Array.from({ length: resourceTotal }, (_, index) => ({
 const keyRows = Array.from({ length: resourceTotal }, (_, index) => ({
   api_key_id: `key-${index + 1}`,
   api_key_name: `Client ${String(index + 1).padStart(2, '0')}`,
+  owner_user_id: null,
   deleted: false,
   request_count: (resourceTotal - index) * 100,
   total_input_tokens: 1_000 + index,
@@ -768,9 +779,9 @@ async function resourceFixture(page: Page, intercept?: (route: Route, url: URL) 
 test.describe('statistics resource breakdowns', () => {
   test.use({ timezoneId: 'UTC' })
 
-  for (const [name, regionName, label, firstOutside] of [
-    ['providers', 'Providers', 'Service', 'Service 09'],
-    ['API Keys', 'API Key usage', 'Client', 'Client 09'],
+  for (const [name, regionName, label, suffix] of [
+    ['providers', 'Providers', 'Service', ''],
+    ['API Keys', 'API Key usage', 'Client', ' · Project shared key'],
   ] as const) {
     test(`more than eight ${name} are labelled as the top eight and can be viewed in full`, async ({ page }) => {
       await page.clock.setFixedTime(NOW)
@@ -781,12 +792,12 @@ test.describe('statistics resource breakdowns', () => {
       const rows = region.getByRole('table').getByRole('row')
       await expect(rows).toHaveCount(1 + 8)
       await expect(region.getByText('Top 8 of 12', { exact: true })).toBeVisible()
-      await expect(region.getByRole('cell', { name: `${label} 08`, exact: true })).toBeVisible()
-      await expect(region.getByRole('cell', { name: firstOutside, exact: true })).toHaveCount(0)
+      await expect(region.getByRole('cell', { name: `${label} 08${suffix}`, exact: true })).toBeVisible()
+      await expect(region.getByRole('cell', { name: `${label} 09${suffix}`, exact: true })).toHaveCount(0)
 
       await region.getByRole('button', { name: 'View all 12', exact: true }).click()
       await expect(rows).toHaveCount(1 + 12)
-      await expect(region.getByRole('cell', { name: `${label} 12`, exact: true })).toBeVisible()
+      await expect(region.getByRole('cell', { name: `${label} 12${suffix}`, exact: true })).toBeVisible()
       await expect(region.getByText('Top 8 of 12')).toHaveCount(0)
 
       await region.getByRole('button', { name: 'Show top 8', exact: true }).click()
@@ -812,7 +823,7 @@ test.describe('statistics resource breakdowns', () => {
       // The smallest row was ninth or later in backend order; it leads once the full set is sorted.
       await expect(table.getByRole('row').nth(1)).toContainText(`${label} 12`)
       await expect(table.getByRole('row')).toHaveCount(1 + 8)
-      await expect(region.getByRole('cell', { name: `${label} 01`, exact: true })).toHaveCount(0)
+      await expect(region.getByRole('cell', { name: `${label} 01${suffix}`, exact: true })).toHaveCount(0)
 
       await region.getByRole('button', { name: 'View all 12', exact: true }).click()
       await expect(table.getByRole('row')).toHaveCount(1 + 12)
@@ -944,7 +955,7 @@ test.describe('statistics resource breakdowns', () => {
     await expect(failingList).toContainText('3%')
     await expect(healthyList).toContainText('0%')
     await expect(idleList).toContainText('—')
-    await expect(idleList.getByText('0', { exact: true })).toBeVisible()
+    await expect(idleList.getByText('0', { exact: true })).toHaveCount(2)
   })
 })
 
@@ -989,7 +1000,7 @@ test.describe('statistics report without traffic', () => {
     expect(await cells.count()).toBeGreaterThan(8)
     expect(await cells.evaluateAll((els) => els.every((el) => !el.hasAttribute('data-intensity')))).toBe(true)
     expect(
-      await cells.evaluateAll((els) => els.every((el) => /· 0 tokens$/.test(el.getAttribute('aria-label') ?? ''))),
+      await cells.evaluateAll((els) => els.every((el) => /Token: 0$/.test(el.getAttribute('aria-label') ?? ''))),
     ).toBe(true)
 
     // Every other section keeps only a short state line: no repeated bordered empty cards.

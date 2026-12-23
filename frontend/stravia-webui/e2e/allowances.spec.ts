@@ -128,7 +128,7 @@ async function mockProviders(page: Page, snapshots: AllowanceFixture[]) {
           name: snapshot.provider_name,
           vendor: snapshot.catalog_provider_id,
           channel: snapshot.channel,
-          protocol: 'open-responses',
+          protocol: snapshot.channel === 'business' ? 'google-gemini' : 'open-responses',
           base_url: 'https://fixture.invalid',
           is_enabled: true,
           configured_credential_fields: [],
@@ -182,6 +182,194 @@ async function mockAllowances(page: Page, snapshots: AllowanceFixture[]) {
   })
   return posts
 }
+
+function teamQuota() {
+  const window = { kind: 'quota_window', guarded: false, forecast: { status: 'unknown' } }
+  return {
+    ...freshSnapshot,
+    provider_id: 'team',
+    provider_name: 'Design team',
+    catalog_provider_id: 'antigravity',
+    channel: 'business',
+    plan_label: 'Teams Premium',
+    account_label: 'member@example.invalid',
+    models: [],
+    allowances: [
+      {
+        ...window,
+        key: 'bucket:shared',
+        label:
+          'Shared pool / Five Hour Limit Remaining (5h) · Organization usage · All team members · ' +
+          'LongDescription'.repeat(12),
+        used_percent: 37.5,
+        reset_at: NOW + 3600_000,
+        window_seconds: 18000,
+        condition: 'normal',
+      },
+      {
+        ...window,
+        key: 'bucket:week',
+        label: 'Shared pool / Weekly (weekly)',
+        used_percent: 100,
+        reset_at: NOW + 86400_000,
+        window_seconds: 604800,
+        condition: 'exhausted',
+      },
+      { ...window, key: 'bucket:count', label: 'Shared pool / Count', remaining: { value: 124, unit: 'unknown' } },
+      { ...window, key: 'bucket:empty', label: 'Shared pool / Missing' },
+      { ...window, key: 'bucket:off', label: 'Shared pool / Unavailable (disabled)' },
+    ],
+  }
+}
+
+for (const locale of ['en-US', 'zh-CN'] as const) {
+  test(`Team allowance shows shared windows across list, detail and overview (${locale})`, async ({ page }) => {
+    const zh = locale === 'zh-CN'
+    await page.addInitScript((value) => localStorage.setItem('stravia-locale', value), locale)
+    await page.setViewportSize({ width: zh ? 375 : 1600, height: 960 })
+    await page.clock.setFixedTime(NOW)
+    const team = teamQuota()
+    const posts = await mockAllowances(page, [team])
+    await page.goto('/admin/providers')
+    const link = page.getByRole('link', { name: /Design team (allowance details|额度详情)/ })
+    await expect(link).toContainText('0%')
+    await expect(link).toContainText('Weekly')
+    await link.click()
+    const details = page.getByRole('region', { name: /^(Allowance details|额度明细)$/ })
+    await expect(details.getByText('Teams Premium')).toBeVisible()
+    await expect(details.getByText('member@example.invalid')).toBeVisible()
+    await expect(details.getByText(team.allowances[0].label, { exact: true })).toBeVisible()
+    await expect(details.getByText(/62\.5%/)).toBeVisible()
+    await expect(details.getByText(/37\.5%/)).toBeVisible()
+    await expect(details.getByText(zh ? '剩余 124' : 'Remaining 124', { exact: true })).toBeVisible()
+    await expect(details.getByText(zh ? '暂无数据' : 'No data', { exact: true })).toBeVisible()
+    await expect(details.getByText(zh ? '已禁用' : 'Disabled', { exact: true })).toBeVisible()
+    await expect(details.getByRole('button', { name: zh ? '1 小时后重置' : 'Resets in 1h', exact: true })).toBeVisible()
+    await expect(details.getByRole('progressbar')).toHaveCount(2)
+    await expect(details).not.toContainText(/tokens|credits|unknown|USD/)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+    await page.goto('/admin/allowances')
+    const card = page.getByTestId('allowance-provider-team')
+    await expect(card.getByText('62.5%', { exact: true })).toBeVisible()
+    await expect(card.getByText('0%', { exact: true })).toBeVisible()
+    await expect(card.getByText('124', { exact: true })).toBeVisible()
+    await expect(card.getByText(team.allowances[0].label, { exact: true })).toBeVisible()
+    await expect(card.getByText(zh ? '已禁用 1 项' : 'Disabled: 1')).toBeVisible()
+    expect(await card.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true)
+    await page.getByRole('tab', { name: zh ? '已用' : 'Used', exact: true }).click()
+    await expect(card.getByText('37.5%', { exact: true })).toBeVisible()
+    await expect(card.getByText('100%', { exact: true })).toBeVisible()
+    await expect(card.getByText('124', { exact: true })).toHaveCount(0)
+    expect(posts).toEqual([])
+  })
+
+  test(`Team allowance explains hidden, absent, denied and stale readings on refresh (${locale})`, async ({ page }) => {
+    const zh = locale === 'zh-CN'
+    await page.addInitScript((value) => localStorage.setItem('stravia-locale', value), locale)
+    await page.setViewportSize({ width: 1600, height: 1000 })
+    await page.clock.setFixedTime(NOW)
+    const team = teamQuota()
+    const failed = (category: string, cached = false) => ({
+      ...team,
+      status: cached ? 'stale' : 'error',
+      account_label: cached ? team.account_label : undefined,
+      plan_label: cached ? team.plan_label : undefined,
+      allowances: cached ? team.allowances : [],
+      fetched_at: cached ? team.fetched_at : undefined,
+      error: { category, message: 'RAW_UPSTREAM_SENTINEL' },
+    })
+    const snapshots: AllowanceFixture[] = [failed('visibility_disabled')]
+    const posts = await mockAllowances(page, snapshots)
+    const hidden = zh ? '上游未开放额度显示' : 'Quota visibility is not enabled upstream'
+    const noData = zh ? '上游未返回可展示的额度数据' : 'Upstream returned no displayable quota data'
+    const cached = zh ? '当前显示上次成功获取的缓存额度' : 'Showing cached quota from the last successful fetch'
+    await page.goto('/admin/providers')
+    const link = page.getByRole('link', { name: /Design team (allowance details|额度详情)/ })
+    await expect(link).toContainText(hidden)
+    await link.click()
+    const details = page.getByRole('region', { name: /^(Allowance details|额度明细)$/ })
+    await expect(details).toContainText(hidden)
+    await expect(details.getByRole('status').filter({ hasText: zh ? '查询失败' : 'Check failed' })).toHaveAttribute(
+      'data-tone',
+      'error',
+    )
+    const refresh = details.getByRole('button', { name: zh ? '刷新' : 'Refresh', exact: true })
+    for (const [category, reason] of [
+      ['no_data', noData],
+      ['permission_denied', zh ? '上游拒绝了本次额度查询' : 'Upstream denied this allowance check'],
+      [
+        'invalid_response',
+        zh ? '额度服务返回了暂不支持的响应' : 'The allowance service returned an unsupported response',
+      ],
+      ['upstream_unavailable', zh ? '额度服务暂不可用' : 'The allowance service is unavailable'],
+    ] as const) {
+      snapshots[0] = failed(category)
+      await refresh.click()
+      await expect(details).toContainText(reason)
+      await expect(details).not.toContainText(/0%|RAW_UPSTREAM_SENTINEL|Reconnect this provider|请重新连接/)
+      await expect(details.getByRole('progressbar')).toHaveCount(0)
+    }
+    snapshots[0] = team
+    await refresh.click()
+    await expect(details.getByRole('progressbar')).toHaveCount(2)
+    snapshots[0] = failed('no_data', true)
+    await refresh.click()
+    await expect(details).toContainText(cached)
+    await expect(details).toContainText(noData)
+    await expect(details).toContainText(zh ? '上次记录：62.5%' : 'Last known: 62.5%')
+    await expect(details.getByRole('progressbar')).toHaveCount(0)
+    await page.goto('/admin/allowances')
+    const card = page.getByTestId('allowance-provider-team')
+    await expect(card).toContainText(cached)
+    await expect(card).toContainText(noData)
+    const check = card.getByRole('button', { name: zh ? '刷新 Design team' : 'Refresh Design team' })
+    snapshots[0] = failed('visibility_disabled', true)
+    await check.click()
+    await expect(card).toContainText(hidden)
+    await expect(card).toContainText(cached)
+    await expect(card.getByRole('progressbar', { includeHidden: true })).toHaveCount(0)
+    // 缓存超过保留期后，后端只返回当前错误，不能继续展示上次的值或账户信息。
+    snapshots[0] = failed('permission_denied')
+    await check.click()
+    await expect(card).toContainText(zh ? '上游拒绝了本次额度查询' : 'Upstream denied this allowance check')
+    await expect(card).not.toContainText(/62\.5%|Teams Premium|RAW_UPSTREAM_SENTINEL/)
+    await expect(card).not.toContainText(cached)
+    snapshots[0] = team
+    await page.getByRole('button', { name: zh ? '全部刷新' : 'Refresh all' }).click()
+    await expect(card).not.toContainText(cached)
+    await expect(card.getByText('62.5%', { exact: true })).toBeVisible()
+    expect(posts).toEqual(Array(9).fill('/api/v1/provider-allowances/team/refresh'))
+  })
+}
+
+test('a hold without readings supersedes the previous allowance error in the provider preview', async ({ page }) => {
+  const posts = await mockAllowances(page, [
+    {
+      ...errorSnapshot,
+      account_hold: { reason: 'account_suspended', held_at: '2026-12-01', updated_at: '2026-12-01' },
+      error: { category: 'no_data', message: 'Previous error' },
+    },
+  ])
+  await page.goto('/admin/providers')
+  const link = page.getByRole('link', { name: 'Gamma account allowance details · Account hold' })
+  await expect(link).toBeVisible()
+  await expect(link).not.toContainText('Upstream returned no displayable quota data')
+  await link.click()
+  const details = page.getByRole('region', { name: 'Allowance details' })
+  await expect(details).toContainText('Account hold')
+  await expect(details).not.toContainText('Upstream returned no displayable quota data')
+  expect(posts).toEqual([])
+
+  await page.route('**/api/v1/provider-allowances/provider-gamma/refresh', (route) =>
+    route.fulfill({ status: 503, json: { error: 'Refresh unavailable' } }),
+  )
+  await page.goto('/admin/allowances')
+  const card = page.getByTestId('allowance-provider-provider-gamma')
+  await card.getByRole('button', { name: 'Refresh Gamma account' }).click()
+  await expect(card).toContainText('Provider allowances could not be loaded.')
+  await expect(card).not.toContainText('Check failed')
+  await expect(page.getByText('Account hold 1', { exact: true })).toBeVisible()
+})
 
 test('keeps the provider header and tabs in place when switching to allowance details', async ({ page }) => {
   await page.setViewportSize({ width: 1920, height: 1080 })
@@ -2033,12 +2221,17 @@ test('legacy verification fetches a fresh link for every action', async ({ conte
   await mockProviders(page, [cachedSnapshot])
   let probes = 0
   let refreshes = 0
+  let links = 0
+  await page.route('**/api/v1/providers/provider-verify/account-hold/links', async (route) => {
+    const token = ++links
+    await route.fulfill({ json: { data: { action_url: actionUrl(token), learn_more_url: learnMoreUrl(token) } } })
+  })
   await page.route('**/api/v1/provider-allowances**', async (route) => {
     const request = route.request()
     const path = new URL(request.url()).pathname
     if (request.method() === 'POST' && path.endsWith('/provider-verify/refresh')) {
       refreshes += 1
-      await route.fulfill({ json: { data: makeSnapshot(refreshes, refreshes >= 6) } })
+      await route.fulfill({ json: { data: makeSnapshot(0, refreshes >= 2) } })
       return
     }
     if (path.endsWith('/provider-verify')) {
@@ -2046,7 +2239,7 @@ test('legacy verification fetches a fresh link for every action', async ({ conte
       await route.fulfill({ json: { data: cachedSnapshot } })
       return
     }
-    const snapshot = refreshes >= 6 ? makeSnapshot(0, true) : cachedSnapshot
+    const snapshot = refreshes >= 2 ? makeSnapshot(0, true) : cachedSnapshot
     await route.fulfill({
       json: {
         data: [
@@ -2096,31 +2289,33 @@ test('legacy verification fetches a fresh link for every action', async ({ conte
   const verifyPopupPromise = context.waitForEvent('page')
   await alert.getByTestId('account-hold-action-link').click()
   const verifyPopup = await verifyPopupPromise
-  await expect(verifyPopup).toHaveURL(actionUrl(2))
+  await expect(verifyPopup).toHaveURL(actionUrl(1))
   await verifyPopup.close()
 
   await more.click()
   await page.getByText('Copy link', { exact: true }).click()
-  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(actionUrl(3))
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(actionUrl(2))
 
   await more.click()
   await page.getByText('View link', { exact: true }).click()
-  await expect(linkInput).toHaveValue(actionUrl(4))
+  await expect(linkInput).toHaveValue(actionUrl(3))
   await expect(linkInput).toHaveAttribute('readonly', '')
 
   const helpPopupPromise = context.waitForEvent('page')
   await more.click()
   await page.getByText('Learn more', { exact: true }).click()
   const helpPopup = await helpPopupPromise
-  await expect(helpPopup).toHaveURL(learnMoreUrl(5))
+  await expect(helpPopup).toHaveURL(learnMoreUrl(4))
   await helpPopup.close()
   expect(probes).toBe(0)
 
-  // A fresh response can establish a hold; the returned URL stays visible in the new panel.
-  await more.click()
-  await page.getByText('View link', { exact: true }).click()
+  // Only explicit refresh can publish the new hold. Its link is never reused.
+  expect(refreshes).toBe(1)
+  await alert.getByTestId('account-hold-refresh').click()
   const holdPanel = details.getByTestId('allowance-account-hold-provider-verify')
-  await expect(holdPanel.getByLabel('Verification link', { exact: true })).toHaveValue(actionUrl(6))
+  await holdPanel.getByTestId('account-hold-more').click()
+  await page.getByText('View link', { exact: true }).click()
+  await expect(holdPanel.getByLabel('Verification link', { exact: true })).toHaveValue(actionUrl(5))
   expect(context.pages()).toEqual([page])
 })
 
@@ -2149,25 +2344,22 @@ test('legacy appeal retries missing links and request errors, then recovers with
     const current = recovered ? recoveredSnapshot : snapshot(cachedUrl)
     await route.fulfill({ json: { data: [{ ...current, snapshot: current, refreshing: false }] } })
   })
+  let links = 0
+  await page.route(`**/api/v1/providers/${providerId}/account-hold/links`, async (route) => {
+    const url = ++links === 1 ? 'file:///tmp/invalid-appeal-link' : freshUrl
+    await route.fulfill({ json: { data: { action_url: url } } })
+  })
   let refreshes = 0
   await page.route(`**/api/v1/provider-allowances/${providerId}/refresh`, async (route) => {
-    switch (++refreshes) {
-      case 1:
-        await route.fulfill({ json: { data: snapshot('file:///tmp/invalid-appeal-link') } })
-        break
-      case 2:
-        await route.fulfill({
-          status: 500,
-          json: { error: 'failed to refresh provider allowance', code: 'PROVIDER_ALLOWANCE_REFRESH_FAILED' },
-        })
-        break
-      case 3:
-        await route.fulfill({ json: { data: snapshot(freshUrl) } })
-        break
-      default:
-        recovered = true
-        await route.fulfill({ json: { data: recoveredSnapshot } })
+    if (++refreshes === 1) {
+      await route.fulfill({
+        status: 500,
+        json: { error: 'failed to refresh provider allowance', code: 'PROVIDER_ALLOWANCE_REFRESH_FAILED' },
+      })
+      return
     }
+    recovered = true
+    await route.fulfill({ json: { data: recoveredSnapshot } })
   })
 
   await page.goto('/admin/allowances')
@@ -2261,6 +2453,9 @@ test('verification alert stays readable without overflow on a 320px Chinese view
   await expect(alert.getByText('very-long-account-name-for-verification@example.test')).toBeVisible()
 
   // 复制失败时提示错误并展示本次取得的链接，供手动复制。
+  await page.route('**/api/v1/providers/provider-narrow-verify/account-hold/links', (route) =>
+    route.fulfill({ json: { data: { action_url: longUrl } } }),
+  )
   await alert.getByTestId('account-hold-more').click()
   await page.getByText('复制链接', { exact: true }).click()
   await expect(alert.getByTestId('account-hold-feedback')).toContainText('无法复制到剪贴板。')

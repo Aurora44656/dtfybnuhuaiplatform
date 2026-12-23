@@ -202,6 +202,7 @@ async fn local_tls_server(
             "daily-cloudcode-pa.googleapis.com",
             "cloudcode-pa.googleapis.com",
             "aicode.googleapis.com",
+            "www.googleapis.com",
             "auth.openai.com",
             "chatgpt.com",
             "api.anthropic.com",
@@ -210,6 +211,7 @@ async fn local_tls_server(
             "platform.claude.com",
             "api2.cursor.sh",
             "auth.x.ai",
+            "runtime.us-east-1.kiro.dev",
             "localhost",
         ]
         .into_iter()
@@ -827,7 +829,7 @@ async fn gateway_background_discovery_and_allowance_keep_distinct_phases_and_sto
 #[tokio::test]
 async fn claudecode_and_antigravity_and_grok_and_devin_support_refresh_token_login()
 -> anyhow::Result<()> {
-    let server = local_tls_server(7, move |request| {
+    let server = local_tls_server(6, move |request| {
         let host = request
             .headers
             .get("host")
@@ -867,6 +869,13 @@ async fn claudecode_and_antigravity_and_grok_and_devin_support_refresh_token_log
                     form.get("refresh_token").map(String::as_str),
                     Some("rt-antigravity")
                 );
+                assert!(
+                    form["scope"]
+                        .split_ascii_whitespace()
+                        .any(|scope| scope == "https://www.googleapis.com/auth/aicode")
+                );
+                assert_eq!(request.headers["user-agent"], "Go-http-client/1.1");
+                assert!(!request.headers.contains_key("x-aicode-account-track"));
                 LocalResponse::json(json!({
                     "access_token": "ag-access",
                     "expires_in": 3600,
@@ -878,12 +887,6 @@ async fn claudecode_and_antigravity_and_grok_and_devin_support_refresh_token_log
                     "cloudaicompanionProject": "ag-project-123",
                     "currentTier": { "id": "standard-tier" }
                 }))
-            }
-            ("daily-cloudcode-pa.googleapis.com", "/v1internal:setUserSettings") => {
-                let body: Value =
-                    serde_json::from_slice(&request.body).expect("antigravity settings JSON");
-                assert_eq!(body, json!({"userSettings": {}}));
-                LocalResponse::json(json!({}))
             }
             ("api2.cursor.sh", "/oauth/token") => {
                 let body: Value =
@@ -1015,6 +1018,7 @@ async fn claudecode_and_antigravity_and_grok_and_devin_support_refresh_token_log
     assert_eq!(ag_cred.refresh_token.as_deref(), Some("rt-antigravity"));
     let ag_meta: Value = serde_json::from_str(&ag_cred.meta)?;
     assert_eq!(ag_meta["project_id"], "ag-project-123");
+    assert_eq!(ag_meta["flexible_api"], true);
 
     let grok_ready = gateway
         .admin()

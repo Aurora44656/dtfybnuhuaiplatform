@@ -17,7 +17,8 @@ import { admin, currencyQueryOptions } from '#lib/admin-client.js'
 import { getConnectSetup } from '#lib/connect-setup.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
-import { formatLogTime, formatMinuteTime, formatMonthDay, formatNumber } from '#lib/format.js'
+import { formatLogTime, formatMinuteTime, formatMonthDay } from '#lib/format.js'
+import UsageCount from './usage-count.svelte'
 import { displayCurrency, formatCostAmount } from '#lib/money.js'
 import type { ApiKey, Project } from '#lib/types.js'
 import ApiKeyEditor from '#lib/components/api-key-editor.svelte'
@@ -26,6 +27,7 @@ import RoutePage from '#lib/components/route-page.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
+import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import {
   DataTable,
@@ -425,7 +427,7 @@ async function deleteKey(): Promise<void> {
     {:else if !stats || stats.request_count === 0}
       {m.api_keys_not_used()}
     {:else}
-      {m.api_keys_requests({ count: formatNumber(stats.request_count) })}
+      <UsageCount value={stats.request_count} display={(count: string) => m.api_keys_requests({ count })} />
       {#if stats.last_used_at}
         <span class="inline-block max-w-full">
           · {m.api_keys_last_used({
@@ -445,6 +447,9 @@ async function deleteKey(): Promise<void> {
     onclick={() => void openEditor(apiKey)}>
     {apiKey.name || apiKey.id}
   </button>
+  <Badge variant="secondary">
+    {apiKey.ownership === 'shared' ? m.api_key_ownership_shared() : m.api_key_ownership_personal()}
+  </Badge>
   {#if mask}<span class="font-technical text-xs text-muted-foreground" aria-label={m.api_keys_masked_api_key()}>
       {mask}
     </span>{/if}
@@ -541,6 +546,11 @@ async function deleteKey(): Promise<void> {
           size="small"
           paginator={!!project && (search.rows.length > 25 || pagination.pageSize !== 25)}
           bind:pagination
+          onStateRestore={() => {
+            // 同一个项目有多次访问时，当前历史条目的页码优先于表格最近保存的页码。
+            if (search.view.pagination) pagination = search.view.pagination
+          }}
+          onStateSave={() => (search.view.pagination = pagination)}
           columns={apiKeyColumns}
           labels={tableLabels}
           getRowId={getApiKeyRowId}

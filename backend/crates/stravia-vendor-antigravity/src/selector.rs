@@ -42,6 +42,20 @@ pub(crate) struct Selection<'a> {
     pub prefers_thinking_level: bool,
     pub prefers_thinking_budget: bool,
     pub max_output_tokens: Option<i32>,
+    pub input_modalities: &'a [Value],
+}
+
+// 上游 ModelProvider 可能为数字、短枚举名或带前缀的枚举名。
+pub(super) fn anthropic(model: &Value) -> bool {
+    model.as_i64() == Some(3)
+        || matches!(
+            model.as_str(),
+            Some("MODEL_PROVIDER_ANTHROPIC" | "ANTHROPIC")
+        )
+}
+
+pub(super) fn google(model: &Value) -> bool {
+    model.as_i64() == Some(4) || matches!(model.as_str(), Some("MODEL_PROVIDER_GOOGLE" | "GOOGLE"))
 }
 
 pub(crate) fn user_facing_slug(id: &str) -> &str {
@@ -230,6 +244,11 @@ pub(crate) fn resolve<'a>(
         .transpose()?;
     Ok(Selection {
         id,
+        input_modalities: metadata
+            .and_then(|m| m.pointer("/modalities/input"))
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default(),
         model_enum: variant
             .get("model_enum")
             .and_then(Value::as_str)

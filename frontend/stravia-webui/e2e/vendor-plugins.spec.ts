@@ -123,6 +123,7 @@ function view(update = false): MarketplaceView {
         update: update ? release : null,
       },
     ],
+    bundled: [],
     update_count: update ? 1 : 0,
   }
 }
@@ -263,6 +264,14 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
       zh: '需要人工确认',
       enReason: /Discards connection data or interrupts active requests/,
       zhReason: /会丢弃连接数据或中断进行中的请求/,
+    },
+    {
+      state: 'manual_required',
+      code: 'retired_channel_in_use',
+      en: 'Needs confirmation',
+      zh: '需要人工确认',
+      enReason: /delete those connections in Providers, then preview again/,
+      zhReason: /删除列出的连接，再重新预览/,
     },
     {
       state: 'manual_required',
@@ -489,7 +498,7 @@ test('version status intersects source type and keyboard replacement stops at re
     })
   })
   await page.goto('/admin/vendor-plugins')
-  const menu = page.getByRole('button', { name: 'More actions' })
+  const menu = page.getByRole('main').getByRole('button', { name: 'More actions', exact: true })
   await menu.press('Enter')
   await expect(page.getByRole('menuitem', { name: 'Import a plugin' })).toBeVisible()
   await page.keyboard.press('Escape')
@@ -674,6 +683,69 @@ test('bundled plugins share the official catalog row without merging other sourc
   await expect(mobileRows.getByRole('button', { name: 'Reinstall from source' })).toBeEnabled()
 })
 
+test('bundled plugins cannot be uninstalled and expose restore when overridden or missing', async ({ page }) => {
+  const overridden: PluginSummary = { ...installed, version: '2.0.0', source: 'marketplace', builtin_version: '1.0.0' }
+  const bundledPreview: PluginPreview = {
+    ...preview,
+    id: 'preview-restore',
+    vendor_id: 'codex-legacy',
+    name: 'Legacy Codex',
+    previous_version: null,
+    new_version: '0.8.1',
+    target_source: 'builtin',
+    origin: null,
+  }
+  await prepareApp(page)
+  await page.route('**/api/v1/vendor-plugins', (route) => route.fulfill({ json: { data: [overridden] } }))
+  await page.route('**/api/v1/plugin-marketplace', (route) =>
+    route.fulfill({
+      json: {
+        data: {
+          auto_updates: [],
+          sources: [],
+          entries: [],
+          bundled: [
+            { vendor_id: 'codex-legacy', name: 'Legacy Codex', version: '0.8.1', pending_update: bundledPreview },
+          ],
+          update_count: 0,
+        },
+      },
+    }),
+  )
+  await page.route('**/api/v1/vendor-plugins/workbuddy/restore', (route) =>
+    route.fulfill({
+      json: {
+        data: {
+          ...preview,
+          id: 'preview-wb-restore',
+          previous_version: '2.0.0',
+          new_version: '1.0.0',
+          target_source: 'builtin',
+          origin: null,
+          is_downgrade: true,
+        },
+      },
+    }),
+  )
+
+  await page.goto('/vendor-plugins')
+  const workbuddyRow = page.getByRole('listitem').filter({ hasText: 'WorkBuddy' })
+  await workbuddyRow.getByRole('button', { name: 'WorkBuddy' }).click()
+  const detail = page.getByRole('dialog', { name: 'WorkBuddy' })
+  await expect(detail).toContainText('Bundled version')
+  await expect(detail).toContainText('1.0.0')
+  await expect(detail.getByRole('button', { name: 'Uninstall' })).toHaveCount(0)
+  await detail.getByRole('button', { name: 'Restore bundled version' }).click()
+  await expect(page.getByRole('dialog', { name: 'Review plugin change' })).toContainText('Downgrade')
+  await page.getByRole('dialog', { name: 'Review plugin change' }).getByRole('button', { name: 'Cancel' }).click()
+  await detail.getByRole('button', { name: 'Close' }).click()
+
+  const missingRow = page.getByRole('listitem').filter({ hasText: 'Legacy Codex' })
+  await expect(missingRow).toContainText('Awaiting confirmation')
+  await missingRow.getByRole('button', { name: 'Review update' }).click()
+  await expect(page.getByRole('dialog', { name: 'Review plugin change' })).toContainText('Legacy Codex')
+})
+
 test('reads cached marketplace on load without auto-refresh and keeps cached plugins on manual refresh failure', async ({
   page,
 }) => {
@@ -764,6 +836,70 @@ test('install prepares the selected release and requires confirmation', async ({
   await expect(notification).not.toContainText('%')
   finishConfirm()
   await expect(notification).toHaveCount(0)
+})
+
+test('bundled plugins recheck retired connections before reopening a blocked preview', async ({ page }) => {
+  const current: PluginPreview = { ...preview, target_source: 'builtin', origin: null, retired_channel_providers: [] }
+  const blocked = { ...current, retired_channel_providers: [{ id: 'removed', name: 'Removed account' }] }
+  await prepareApp(page)
+  await page.route('**/api/v1/vendor-plugins', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/plugin-marketplace', (route) =>
+    route.fulfill({
+      json: {
+        data: {
+          auto_updates: [],
+          sources: [],
+          entries: [],
+          update_count: 0,
+          bundled: [
+            { vendor_id: current.vendor_id, name: current.name, version: current.new_version, pending_update: blocked },
+          ],
+        },
+      },
+    }),
+  )
+  let deleted = false
+  await page.route('**/api/v1/vendor-plugins/*/restore', (route) =>
+    route.fulfill({ json: { data: deleted ? current : blocked } }),
+  )
+  await page.goto('/vendor-plugins')
+  const review = page.getByRole('button', { name: 'Review update' })
+  await review.click()
+  const dialog = page.getByRole('dialog', { name: 'Review plugin change' })
+  await expect(dialog).toContainText('Removed account')
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  deleted = true
+  await review.click()
+  await expect(dialog).toBeVisible()
+  await expect(dialog).not.toContainText('Removed account')
+  await expect(dialog.getByRole('button', { name: /apply|install|update/i }).last()).toBeEnabled()
+})
+
+test('retired connections block updates until deletion and a new preview', async ({ page }) => {
+  await mockMarketplace(page, [installed], true)
+  const blocked = {
+    ...preview,
+    previous_version: installed.version,
+    previous_origin: origin,
+    affected_providers: [{ id: 'team-1', name: 'Team account' }],
+    retired_channel_providers: [{ id: 'team-1', name: 'Team account' }],
+    affected_bindings: [{ provider_id: 'team-1', route_id: 'shared', upstream_model: 'model-1', capability: 'infer' }],
+  }
+  await page.route('**/api/v1/plugin-marketplace/preview-install', (route) =>
+    route.fulfill({ contentType: 'text/event-stream', body: `event: preview\ndata: ${JSON.stringify(blocked)}\n\n` }),
+  )
+  await page.goto('/vendor-plugins')
+  await page.getByRole('tab', { name: /updates/i }).click()
+  await page.getByRole('button', { name: 'Update', exact: true }).first().click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toContainText('Team account')
+  await expect(dialog).toContainText('team-1')
+  await expect(dialog).toContainText('If no enabled targets remain on an affected route')
+  await expect(dialog).toContainText('the route and its disabled targets are also deleted')
+  await expect(dialog).toContainText('If a platform feature uses that route, unbind it before deleting the connection')
+  await expect(dialog).toContainText('shared')
+  await expect(dialog).not.toContainText('You can continue without removing these settings')
+  await expect(dialog.getByRole('button', { name: /apply|install|update/i }).last()).toBeDisabled()
 })
 
 test('an update opens a review and is never applied before confirmation', async ({ page }) => {
