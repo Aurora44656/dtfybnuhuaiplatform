@@ -300,7 +300,18 @@ fn execute_inference(
     let mut headers = common::header_pairs(&encoded.headers);
     set_header(&mut headers, "content-type", "application/json".to_owned());
     if !headers.iter().any(|f| f.name.eq_ignore_ascii_case("accept")) {
-        headers.append("accept", b"*/*".to_vec());
+        let is_streaming_responses = protocol == OPEN_RESPONSES_PROTOCOL
+            && encoded
+                .body
+                .get("stream")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let default_accept: &[u8] = if is_streaming_responses {
+            b"text/event-stream"
+        } else {
+            b"*/*"
+        };
+        headers.append("accept", default_accept.to_vec());
     }
     apply_auth_and_identity(provider, protocol, &mut headers);
 
