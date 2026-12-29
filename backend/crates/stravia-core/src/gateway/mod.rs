@@ -539,6 +539,126 @@ impl Gateway {
         Ok(self.retention.window())
     }
 
+    pub const MODELS_LIST_AVAILABLE_ONLY_SETTING_KEY: &'static str = "models_list_available_only";
+
+    /// 读取模型列表返回模式：`false`（默认）返回所有已启用路由，即使其目标当前不可用；
+    /// `true` 仅返回当前至少有一个可用目标的模型。
+    pub async fn load_models_list_available_only(&self) -> bool {
+        match self
+            .storage
+            .settings()
+            .get(Self::MODELS_LIST_AVAILABLE_ONLY_SETTING_KEY)
+            .await
+        {
+            Ok(Some(raw)) => raw.trim() == "true",
+            Ok(None) => false,
+            Err(error) => {
+                tracing::warn!(%error, "failed to load models_list_available_only setting; using default");
+                false
+            }
+        }
+    }
+
+    /// 过滤模型路由，仅保留当前至少有一个启用且后端可用（供应商启用且凭据有效、未挂起、未暂停，或节点已启用且在线）的目标的模型。
+    pub async fn filter_available_routes(
+        &self,
+        routes: Vec<crate::db::models::RouteConfig>,
+    ) -> Vec<crate::db::models::RouteConfig> {
+        use std::collections::HashSet;
+
+        if routes.is_empty() {
+            return routes;
+        }
+
+        let providers = match self.storage.providers().list().await {
+            Ok(list) => list,
+            Err(error) => {
+                tracing::warn!(%error, "failed to load providers for available-only model filtering; returning unfiltered list");
+                return routes;
+            }
+        };
+        let account_held = match self.storage.providers().account_held_provider_ids().await {
+            Ok(ids) => ids,
+            Err(error) => {
+                tracing::warn!(%error, "failed to load account holds for available-only model filtering; ignoring holds");
+                HashSet::new()
+            }
+        };
+        let allowance_suspended = match self.storage.providers().allowance_suspended_provider_ids().await {
+            Ok(ids) => ids,
+            Err(error) => {
+                tracing::warn!(%error, "failed to load allowance suspensions for available-only model filtering; ignoring suspensions");
+                HashSet::new()
+            }
+        };
+
+        let available_provider_ids: HashSet<String> = providers
+            .into_iter()
+            .filter(|provider| {
+                provider.is_enabled
+                    && provider.credential_status != "invalid"
+                    && !account_held.contains(&provider.id)
+                    && !allowance_suspended.contains(&provider.id)
+            })
+            .map(|provider| provider.id)
+            .collect();
+
+        let has_worker_targets = routes
+            .iter()
+            .any(|route| route.targets.iter().any(|target| target.enabled && target.is_worker()));
+
+        let available_worker_ids: HashSet<String> = if has_worker_targets {
+            match self
+                .storage
+                .workers()
+                .list_workers(stravia_worker::WorkerListFilter::default())
+                .await
+            {
+                Ok(workers) => {
+                    let online_ids: HashSet<String> = self
+                        .worker_connection_registry
+                        .online_worker_ids()
+                        .await
+                        .into_iter()
+                        .collect();
+                    workers
+                        .into_iter()
+                        .filter(|worker| {
+                            worker.admin_state.accepts_new_work() && online_ids.contains(&worker.id)
+                        })
+                        .map(|worker| worker.id)
+                        .collect()
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "failed to load workers for available-only model filtering");
+                    HashSet::new()
+                }
+            }
+        } else {
+            HashSet::new()
+        };
+
+        routes
+            .into_iter()
+            .filter(|route| {
+                route.targets.iter().any(|target| {
+                    if !target.enabled {
+                        return false;
+                    }
+                    if target.is_worker() {
+                        target
+                            .worker_id()
+                            .is_some_and(|id| available_worker_ids.contains(id.as_str()))
+                    } else {
+                        target
+                            .provider_id()
+                            .is_some_and(|id| available_provider_ids.contains(id.as_str()))
+                    }
+                })
+            })
+            .collect()
+    }
+
     pub const PLATFORM_TOOL_DISPLAY_SETTING_KEY: &'static str = "platform_tool_display";
 
     pub async fn load_platform_tool_display(

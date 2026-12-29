@@ -37,6 +37,7 @@ import StatusIndicator from '#lib/components/status-indicator.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
+import { SegmentedControl, type SegmentedControlOption } from '#lib/components/ui/segmented-control/index.js'
 import {
   DataTable,
   createDataTableColumnHelper,
@@ -64,6 +65,38 @@ const mediaUnderstandingQuery = createQuery(() => ({
   queryKey: ['media-understanding-config'],
   queryFn: admin.mediaUnderstanding.get,
 }))
+
+type ModelsListReturnMode = 'false' | 'true'
+const MODELS_LIST_AVAILABLE_ONLY_KEY = 'models_list_available_only'
+const modelsListModeQueryKey = ['setting', MODELS_LIST_AVAILABLE_ONLY_KEY] as const
+const modelsListModeQuery = createQuery(() => ({
+  queryKey: modelsListModeQueryKey,
+  queryFn: () => admin.settings.get(MODELS_LIST_AVAILABLE_ONLY_KEY),
+}))
+let savingModelsListMode = $state(false)
+const modelsListReturnMode = $derived<ModelsListReturnMode>(
+  modelsListModeQuery.data?.trim() === 'true' ? 'true' : 'false',
+)
+const modelsListModeOptions = $derived<readonly SegmentedControlOption<ModelsListReturnMode>[]>([
+  { value: 'false', label: m.models_list_mode_default() },
+  { value: 'true', label: m.models_list_mode_available_only() },
+])
+
+async function handleModelsListModeChange(next: ModelsListReturnMode): Promise<void> {
+  if (savingModelsListMode || next === modelsListReturnMode) return
+  savingModelsListMode = true
+  try {
+    await admin.settings.set(MODELS_LIST_AVAILABLE_ONLY_KEY, next)
+    queryClient.setQueryData(modelsListModeQueryKey, next)
+    toast.success(
+      next === 'true' ? m.models_list_mode_switched_available_only() : m.models_list_mode_switched_default(),
+    )
+  } catch (error) {
+    toast.error(localizeBackendErrorMessage(error))
+  } finally {
+    savingModelsListMode = false
+  }
+}
 
 type ModelRow = { model: Route; requests: number | undefined; destination: ReturnType<typeof summarizeModel> }
 let table = $state<DataTableController<ModelRow>>()
@@ -459,6 +492,20 @@ async function retryConflictDelete(): Promise<void> {
 <svelte:head><title>{m.common_models()} · Stravia</title></svelte:head>
 
 {#snippet pageActions()}
+  <div
+    class="inline-flex items-center"
+    title={modelsListReturnMode === 'true'
+      ? m.models_list_mode_hint_available_only()
+      : m.models_list_mode_hint_default()}>
+    <SegmentedControl
+      id="models-list-return-mode"
+      options={modelsListModeOptions}
+      value={modelsListReturnMode}
+      disabled={savingModelsListMode || modelsListModeQuery.isPending}
+      busy={savingModelsListMode}
+      onValueChange={(value: ModelsListReturnMode) => void handleModelsListModeChange(value)}
+      ariaLabel={m.models_list_mode_aria()} />
+  </div>
   <Button type="button" variant="outline" onclick={() => void openExternalUrl(modelPickerUrl)}>
     <ExternalLinkIcon data-icon="inline-start" />{m.models_model_picker()}
   </Button>

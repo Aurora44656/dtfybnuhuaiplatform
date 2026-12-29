@@ -32,18 +32,28 @@ pub async fn models_list(State(gw): State<Gateway>, headers: HeaderMap) -> Respo
         Err(error) => return error.render(None),
     };
 
-    let cache = gw.model_cache.read().await;
-    let mut models = cache
-        .models
-        .iter()
-        .filter(|model| visible_models.allows(model.id.as_str()))
-        .filter(|model| !matches!(model.purpose, Some(RoutePurpose::WebSearch)))
-        .filter(|model| !model.model_id.trim().is_empty())
+    let mut routes = {
+        let cache = gw.model_cache.read().await;
+        cache
+            .models
+            .iter()
+            .filter(|model| visible_models.allows(model.id.as_str()))
+            .filter(|model| !matches!(model.purpose, Some(RoutePurpose::WebSearch)))
+            .filter(|model| !model.model_id.trim().is_empty())
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    if gw.load_models_list_available_only().await {
+        routes = gw.filter_available_routes(routes).await;
+    }
+    let mut models = routes
+        .into_iter()
         .map(|model| {
+            let display_name = model.effective_display_name().to_string();
             (
                 model.model_id.trim().to_string(),
-                model.effective_display_name().to_string(),
-                model.supported_thinking_levels.clone(),
+                display_name,
+                model.supported_thinking_levels,
                 model.purpose,
             )
         })
@@ -1112,5 +1122,180 @@ mod tests {
             .map(|m| m["slug"].as_str().expect("slug"))
             .collect();
         assert_eq!(codex_slugs, vec!["chat-route"]);
+    }
+
+    #[tokio::test]
+    async fn models_list_available_only_mode_filters_disabled_provider_models() {
+        let data_dir = tempfile::tempdir().expect("temp data dir");
+        let config = crate::config::GatewayConfig {
+            data_dir: data_dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let gateway = Gateway::new(config).await.expect("gateway init");
+
+        let make_provider = |name: &str| CreateProvider {
+            name: Some(name.into()),
+            source: ProviderSourceInput::Custom {
+                vendor: "custom".into(),
+                channel: "default".into(),
+                protocol: Some("openai-compatible".into()),
+                base_url: "http://127.0.0.1:9/v1".into(),
+                models_source: None,
+                static_models: None,
+            },
+            credential: ProviderCredentialInput::ApiKey {
+                value: "provider-secret".into(),
+            },
+            vendor_options: Default::default(),
+            proxy_mode: "none".into(),
+        };
+
+        let provider_a = gateway
+            .admin()
+            .create_provider(make_provider("Provider A"))
+            .await
+            .expect("provider A");
+        let provider_b = gateway
+            .admin()
+            .create_provider(make_provider("Provider B"))
+            .await
+            .expect("provider B");
+
+        for (pid, mid) in [(&provider_a.id, "model-a"), (&provider_b.id, "model-b")] {
+            gateway
+                .admin()
+                .create_manual_provider_model(
+                    pid,
+                    mid,
+                    CreateManualProviderModel {
+                        metadata: serde_json::json!({
+                            "id": mid,
+                            "name": mid,
+                            "modalities": {"input": ["text"], "output": ["text"]},
+                        }),
+                        template_id: None,
+                    },
+                )
+                .await
+                .expect("provider model");
+            gateway
+                .admin()
+                .create_model(CreateRoute {
+                    purpose: RoutePurpose::Inference,
+                    model_id: mid.into(),
+                    display_name: None,
+                    balance: Some("traffic_equalization".into()),
+                    targets: vec![CreateTarget {
+                        provider_id: pid.clone(),
+                        worker_id: None,
+                        worker_engine_id: None,
+                        model: mid.into(),
+                        enabled: true,
+                        priority: Some(1),
+                        first_token_timeout_ms: None,
+                        target_retry_budget: None,
+                        target_cooldown_ms: None,
+                        max_queue_wait_ms: None,
+                        config_mode: None,
+                        thinking_level_map: Vec::new(),
+                    }],
+                    default_thinking_level: None,
+                    billing: None,
+                })
+                .await
+                .expect("route");
+        }
+
+        // Disable Provider A
+        gateway
+            .storage
+            .providers()
+            .update(
+                &provider_a.id,
+                crate::db::models::UpdateProvider {
+                    is_enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("disable provider A");
+
+        let api_key = gateway
+            .admin()
+            .create_api_key(crate::db::models::CreateApiKey {
+                project_id: None,
+                key: None,
+                name: "Filter test key".into(),
+                rpm_limit: None,
+                expires_at: None,
+                history_recall_enabled: false,
+                transparent_injection_enabled: false,
+                spend_reset_policy: None,
+                spend_limit: None,
+            })
+            .await
+            .expect("api key");
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", api_key.token)).expect("auth header"),
+        );
+
+        // Default mode (false): both model-a and model-b are returned
+        let ids_default =
+            listed_model_ids(models_list(State(gateway.clone()), headers.clone()).await).await;
+        assert_eq!(ids_default, vec!["model-a", "model-b"]);
+
+        // Switch to available-only mode (true): model-a (disabled provider) is filtered out
+        gateway
+            .storage
+            .settings()
+            .set(Gateway::MODELS_LIST_AVAILABLE_ONLY_SETTING_KEY, "true")
+            .await
+            .expect("enable available-only");
+        let ids_filtered =
+            listed_model_ids(models_list(State(gateway.clone()), headers.clone()).await).await;
+        assert_eq!(ids_filtered, vec!["model-b"]);
+
+        // Re-enabling Provider A restores model-a even in available-only mode
+        gateway
+            .storage
+            .providers()
+            .update(
+                &provider_a.id,
+                crate::db::models::UpdateProvider {
+                    is_enabled: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("re-enable provider A");
+        let ids_restored =
+            listed_model_ids(models_list(State(gateway.clone()), headers.clone()).await).await;
+        assert_eq!(ids_restored, vec!["model-a", "model-b"]);
+
+        // Disable Provider A again, then switch back to default mode (false): both returned again
+        gateway
+            .storage
+            .providers()
+            .update(
+                &provider_a.id,
+                crate::db::models::UpdateProvider {
+                    is_enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("disable provider A again");
+        gateway
+            .storage
+            .settings()
+            .set(Gateway::MODELS_LIST_AVAILABLE_ONLY_SETTING_KEY, "false")
+            .await
+            .expect("disable available-only");
+        let ids_default_again =
+            listed_model_ids(models_list(State(gateway.clone()), headers).await).await;
+        assert_eq!(ids_default_again, vec!["model-a", "model-b"]);
     }
 }

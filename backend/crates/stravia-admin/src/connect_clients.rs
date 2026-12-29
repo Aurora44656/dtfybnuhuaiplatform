@@ -48,6 +48,9 @@ impl AdminService {
             })
             .cloned()
             .collect::<Vec<_>>();
+        if self.gw.load_models_list_available_only().await {
+            routes = self.gw.filter_available_routes(routes).await;
+        }
         RouteModule::new(&self.gw)
             .project_client_capabilities(&mut routes, with_compaction)
             .await?;

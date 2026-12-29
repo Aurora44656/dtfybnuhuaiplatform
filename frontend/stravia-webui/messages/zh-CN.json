@@ -42,9 +42,17 @@
   "provider_batch_layer_use": "使用{layer}",
   "provider_batch_layer_target_count": [
     {
-      "declarations": ["input count", "local countPlural = count: plural"],
-      "selectors": ["countPlural"],
-      "match": { "countPlural=one": "{count} 个目标", "countPlural=other": "{count} 个目标" }
+      "declarations": [
+        "input count",
+        "local countPlural = count: plural"
+      ],
+      "selectors": [
+        "countPlural"
+      ],
+      "match": {
+        "countPlural=one": "{count} 个目标",
+        "countPlural=other": "{count} 个目标"
+      }
     }
   ],
   "provider_batch_preview_joining": "将加入此层",
@@ -2214,8 +2222,13 @@
   "common_this_service": "此服务",
   "models_removed_service_destinations": [
     {
-      "declarations": ["input count", "local countPlural = count: plural"],
-      "selectors": ["countPlural"],
+      "declarations": [
+        "input count",
+        "local countPlural = count: plural"
+      ],
+      "selectors": [
+        "countPlural"
+      ],
       "match": {
         "countPlural=one": "这会移除 {count} 个请求目标，并更新使用此模型的其他设置。",
         "countPlural=other": "这会移除 {count} 个请求目标，并更新使用此模型的其他设置。"
@@ -2224,8 +2237,13 @@
   ],
   "models_removed_api_key_permissions": [
     {
-      "declarations": ["input count", "local countPlural = count: plural"],
-      "selectors": ["countPlural"],
+      "declarations": [
+        "input count",
+        "local countPlural = count: plural"
+      ],
+      "selectors": [
+        "countPlural"
+      ],
       "match": {
         "countPlural=one": "将移除 {count} 个 API 密钥权限",
         "countPlural=other": "将移除 {count} 个 API 密钥权限"
@@ -2234,22 +2252,43 @@
   ],
   "providers_model_compatibility_warnings": [
     {
-      "declarations": ["input count", "local countPlural = count: plural"],
-      "selectors": ["countPlural"],
-      "match": { "countPlural=one": "{count} 条模型兼容性警告", "countPlural=other": "{count} 条模型兼容性警告" }
+      "declarations": [
+        "input count",
+        "local countPlural = count: plural"
+      ],
+      "selectors": [
+        "countPlural"
+      ],
+      "match": {
+        "countPlural=one": "{count} 条模型兼容性警告",
+        "countPlural=other": "{count} 条模型兼容性警告"
+      }
     }
   ],
   "provider_model_catalog_used_by_models": [
     {
-      "declarations": ["input count", "local countPlural = count: plural"],
-      "selectors": ["countPlural"],
-      "match": { "countPlural=one": "用于 {count} 个模型", "countPlural=other": "用于 {count} 个模型" }
+      "declarations": [
+        "input count",
+        "local countPlural = count: plural"
+      ],
+      "selectors": [
+        "countPlural"
+      ],
+      "match": {
+        "countPlural=one": "用于 {count} 个模型",
+        "countPlural=other": "用于 {count} 个模型"
+      }
     }
   ],
   "provider_model_catalog_remove_manual_references": [
     {
-      "declarations": ["input count", "local countPlural = count: plural"],
-      "selectors": ["countPlural"],
+      "declarations": [
+        "input count",
+        "local countPlural = count: plural"
+      ],
+      "selectors": [
+        "countPlural"
+      ],
       "match": {
         "countPlural=one": "从列表中移除此手动添加的模型。现有 {count} 个已配置模型仍会继续使用同一个上游模型 ID。",
         "countPlural=other": "从列表中移除此手动添加的模型。现有 {count} 个已配置模型仍会继续使用同一个上游模型 ID。"
@@ -2305,8 +2344,13 @@
   "backend_error_auth_refresh_token_not_supported": "此供应商渠道不支持直接使用 Refresh Token 登录。",
   "backend_error_provider_in_use_routes": [
     {
-      "declarations": ["input count", "local countPlural = count: plural"],
-      "selectors": ["countPlural"],
+      "declarations": [
+        "input count",
+        "local countPlural = count: plural"
+      ],
+      "selectors": [
+        "countPlural"
+      ],
       "match": {
         "countPlural=one": "此供应商仍被 {count} 个模型使用。请先为这些模型选择其他供应商。",
         "countPlural=other": "此供应商仍被 {count} 个模型使用。请先为这些模型选择其他供应商。"
@@ -2723,7 +2767,7 @@
   "vendor_plugins_source_builtin": "程序随附",
   "vendor_plugins_source_local": "本地安装",
   "vendor_plugins_actual_version": "实际版本",
-  "vendor_plugins_bundled_version": "随附版本",
+  "vendor_plugins_bundled_version": "程序随附版本",
   "vendor_plugins_capabilities": "支持的功能",
   "vendor_plugins_no_capabilities": "未报告功能",
   "vendor_plugins_capability_infer": "对话",
@@ -2745,7 +2789,6 @@
   "vendor_plugins_binding_model_value": "路由 {route} · 连接 {provider} · 模型 {model}",
   "vendor_plugins_pending_builtin_update": "随附更新等待确认",
   "vendor_plugins_review_update": "检查更新",
-  "vendor_plugins_bundled_version": "程序随附版本",
   "vendor_plugins_restore_builtin": "恢复程序随附版本",
   "vendor_plugins_restoring": "正在准备恢复…",
   "vendor_plugins_restore_failed": "无法准备恢复，请重试。",
@@ -2892,8 +2935,14 @@
   "model_editor_layer_merge_upper": "合并到上层",
   "model_editor_layer_stats": [
     {
-      "declarations": ["input groups", "input accounts", "local accountsPlural = accounts: plural"],
-      "selectors": ["accountsPlural"],
+      "declarations": [
+        "input groups",
+        "input accounts",
+        "local accountsPlural = accounts: plural"
+      ],
+      "selectors": [
+        "accountsPlural"
+      ],
       "match": {
         "accountsPlural=one": "{groups} 模型组 · {accounts} 账号",
         "accountsPlural=other": "{groups} 模型组 · {accounts} 账号"
@@ -2970,8 +3019,13 @@
   "model_editor_batch_add_no_other_with_model": "该供应商类型下没有其他账号提供此模型。",
   "model_editor_batch_add_load_failed": [
     {
-      "declarations": ["input count", "local countPlural = count: plural"],
-      "selectors": ["countPlural"],
+      "declarations": [
+        "input count",
+        "local countPlural = count: plural"
+      ],
+      "selectors": [
+        "countPlural"
+      ],
       "match": {
         "countPlural=one": "未能加载 {count} 个供应商的模型列表。",
         "countPlural=other": "未能加载 {count} 个供应商的模型列表。"
@@ -4518,9 +4572,17 @@
   "feature_defaults_all_inherited": "所有项目沿用默认",
   "feature_defaults_count": [
     {
-      "declarations": ["input count", "local countPlural = count: plural"],
-      "selectors": ["countPlural"],
-      "match": { "countPlural=one": "{count} 个项目已单独配置", "countPlural=other": "{count} 个项目已单独配置" }
+      "declarations": [
+        "input count",
+        "local countPlural = count: plural"
+      ],
+      "selectors": [
+        "countPlural"
+      ],
+      "match": {
+        "countPlural=one": "{count} 个项目已单独配置",
+        "countPlural=other": "{count} 个项目已单独配置"
+      }
     }
   ],
   "feature_defaults_failed": "无法加载项目配置情况。",
@@ -4568,5 +4630,12 @@
   "projects_redaction_test_no_matches": "当前项目生效规则集下未命中任何凭据。",
   "projects_redaction_test_matches_count": "命中 {count} 处凭据",
   "projects_redaction_rule_scope_project": "项目规则",
-  "projects_redaction_rule_scope_global": "全局规则"
+  "projects_redaction_rule_scope_global": "全局规则",
+  "models_list_mode_aria": "模型列表返回模式",
+  "models_list_mode_default": "默认（含不可用）",
+  "models_list_mode_available_only": "仅返回可用模型",
+  "models_list_mode_hint_default": "当前为默认模式：即使供应商已禁用导致目标不可用，/v1/models 等模型列表仍会返回该模型",
+  "models_list_mode_hint_available_only": "当前为仅返回可用模型模式：/v1/models 等模型列表仅返回至少有一个可用目标的模型",
+  "models_list_mode_switched_default": "已切换为默认模式：模型列表将返回全部已启用模型（含目标不可用）",
+  "models_list_mode_switched_available_only": "已切换为仅返回可用模型模式：模型列表将自动隐藏目标不可用的模型"
 }

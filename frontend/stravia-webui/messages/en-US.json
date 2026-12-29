@@ -42,9 +42,17 @@
   "provider_batch_layer_use": "Use {layer}",
   "provider_batch_layer_target_count": [
     {
-      "declarations": ["input count", "local countPlural = count: plural"],
-      "selectors": ["countPlural"],
-      "match": { "countPlural=one": "{count} target", "countPlural=other": "{count} targets" }
+      "declarations": [
+        "input count",
+        "local countPlural = count: plural"
+      ],
+      "selectors": [
+        "countPlural"
+      ],
+      "match": {
+        "countPlural=one": "{count} target",
+        "countPlural=other": "{count} targets"
+      }
     }
   ],
   "provider_batch_preview_joining": "Will join this layer",
@@ -2214,8 +2222,13 @@
   "common_this_service": "This service",
   "models_removed_service_destinations": [
     {
-      "declarations": ["input count", "local countPlural = count: plural"],
-      "selectors": ["countPlural"],
+      "declarations": [
+        "input count",
+        "local countPlural = count: plural"
+      ],
+      "selectors": [
+        "countPlural"
+      ],
       "match": {
         "countPlural=one": "This removes {count} destination and updates other settings that use this model.",
         "countPlural=other": "This removes {count} destinations and updates other settings that use this model."
@@ -2224,8 +2237,13 @@
   ],
   "models_removed_api_key_permissions": [
     {
-      "declarations": ["input count", "local countPlural = count: plural"],
-      "selectors": ["countPlural"],
+      "declarations": [
+        "input count",
+        "local countPlural = count: plural"
+      ],
+      "selectors": [
+        "countPlural"
+      ],
       "match": {
         "countPlural=one": "{count} API Key permission will be removed",
         "countPlural=other": "{count} API Key permissions will be removed"
@@ -2234,8 +2252,13 @@
   ],
   "providers_model_compatibility_warnings": [
     {
-      "declarations": ["input count", "local countPlural = count: plural"],
-      "selectors": ["countPlural"],
+      "declarations": [
+        "input count",
+        "local countPlural = count: plural"
+      ],
+      "selectors": [
+        "countPlural"
+      ],
       "match": {
         "countPlural=one": "{count} model compatibility warning",
         "countPlural=other": "{count} model compatibility warnings"
@@ -2244,15 +2267,28 @@
   ],
   "provider_model_catalog_used_by_models": [
     {
-      "declarations": ["input count", "local countPlural = count: plural"],
-      "selectors": ["countPlural"],
-      "match": { "countPlural=one": "Used by 1 model", "countPlural=other": "Used by {count} models" }
+      "declarations": [
+        "input count",
+        "local countPlural = count: plural"
+      ],
+      "selectors": [
+        "countPlural"
+      ],
+      "match": {
+        "countPlural=one": "Used by 1 model",
+        "countPlural=other": "Used by {count} models"
+      }
     }
   ],
   "provider_model_catalog_remove_manual_references": [
     {
-      "declarations": ["input count", "local countPlural = count: plural"],
-      "selectors": ["countPlural"],
+      "declarations": [
+        "input count",
+        "local countPlural = count: plural"
+      ],
+      "selectors": [
+        "countPlural"
+      ],
       "match": {
         "countPlural=one": "Remove this manually added model from the list. {count} configured model will continue using the same upstream model ID.",
         "countPlural=other": "Remove this manually added model from the list. {count} configured models will continue using the same upstream model ID."
@@ -2308,8 +2344,13 @@
   "backend_error_auth_refresh_token_not_supported": "This provider channel does not support signing in with a refresh token.",
   "backend_error_provider_in_use_routes": [
     {
-      "declarations": ["input count", "local countPlural = count: plural"],
-      "selectors": ["countPlural"],
+      "declarations": [
+        "input count",
+        "local countPlural = count: plural"
+      ],
+      "selectors": [
+        "countPlural"
+      ],
       "match": {
         "countPlural=one": "This provider is still used by {count} model. Choose another provider for that model first.",
         "countPlural=other": "This provider is still used by {count} models. Choose another provider for those models first."
@@ -2748,7 +2789,6 @@
   "vendor_plugins_binding_model_value": "Route {route} · Provider {provider} · Model {model}",
   "vendor_plugins_pending_builtin_update": "Bundled update awaiting review",
   "vendor_plugins_review_update": "Review update",
-  "vendor_plugins_bundled_version": "Bundled version",
   "vendor_plugins_restore_builtin": "Restore bundled version",
   "vendor_plugins_restoring": "Preparing restore…",
   "vendor_plugins_restore_failed": "Could not prepare the restore. Try again.",
@@ -2895,8 +2935,14 @@
   "model_editor_layer_merge_upper": "Merge up",
   "model_editor_layer_stats": [
     {
-      "declarations": ["input groups", "input accounts", "local accountsPlural = accounts: plural"],
-      "selectors": ["accountsPlural"],
+      "declarations": [
+        "input groups",
+        "input accounts",
+        "local accountsPlural = accounts: plural"
+      ],
+      "selectors": [
+        "accountsPlural"
+      ],
       "match": {
         "accountsPlural=one": "{groups} model groups · {accounts} account",
         "accountsPlural=other": "{groups} model groups · {accounts} accounts"
@@ -2973,8 +3019,13 @@
   "model_editor_batch_add_no_other_with_model": "No other accounts of this provider type provide this model.",
   "model_editor_batch_add_load_failed": [
     {
-      "declarations": ["input count", "local countPlural = count: plural"],
-      "selectors": ["countPlural"],
+      "declarations": [
+        "input count",
+        "local countPlural = count: plural"
+      ],
+      "selectors": [
+        "countPlural"
+      ],
       "match": {
         "countPlural=one": "Could not load the model list for 1 provider.",
         "countPlural=other": "Could not load model lists for {count} providers."
@@ -4521,9 +4572,17 @@
   "feature_defaults_all_inherited": "Inherited by all projects",
   "feature_defaults_count": [
     {
-      "declarations": ["input count", "local countPlural = count: plural"],
-      "selectors": ["countPlural"],
-      "match": { "countPlural=one": "{count} project override", "countPlural=other": "{count} project overrides" }
+      "declarations": [
+        "input count",
+        "local countPlural = count: plural"
+      ],
+      "selectors": [
+        "countPlural"
+      ],
+      "match": {
+        "countPlural=one": "{count} project override",
+        "countPlural=other": "{count} project overrides"
+      }
     }
   ],
   "feature_defaults_failed": "Could not load project overrides.",
@@ -4571,5 +4630,12 @@
   "projects_redaction_test_no_matches": "No credentials matched under this project's effective rule set.",
   "projects_redaction_test_matches_count": "{count} match(es) detected",
   "projects_redaction_rule_scope_project": "Project rule",
-  "projects_redaction_rule_scope_global": "Global rule"
+  "projects_redaction_rule_scope_global": "Global rule",
+  "models_list_mode_aria": "Model list return mode",
+  "models_list_mode_default": "Default (all)",
+  "models_list_mode_available_only": "Available only",
+  "models_list_mode_hint_default": "Default mode: /v1/models and client catalogs still include models whose targets are currently unavailable",
+  "models_list_mode_hint_available_only": "Available-only mode: /v1/models and client catalogs only return models with at least one available target",
+  "models_list_mode_switched_default": "Switched to default mode: model list includes all enabled models",
+  "models_list_mode_switched_available_only": "Switched to available-only mode: unavailable models are hidden from model lists"
 }

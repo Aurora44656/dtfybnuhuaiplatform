@@ -77,6 +77,10 @@ impl AdminService {
             ));
         }
         let value = self.gw.storage.settings().get(key).await?;
+        if key == stravia_core::Gateway::MODELS_LIST_AVAILABLE_ONLY_SETTING_KEY {
+            let enabled = value.as_deref().map(str::trim) == Some("true");
+            return Ok(Some(if enabled { "true" } else { "false" }.to_owned()));
+        }
         if key == stravia_core::Gateway::PLATFORM_TOOL_DISPLAY_SETTING_KEY {
             let display = value
                 .as_deref()
@@ -246,6 +250,13 @@ impl AdminService {
                 anyhow::bail!("platform_tool_display must be auto or off");
             };
             return self.gw.storage.settings().set(key, display.as_str()).await;
+        }
+        if key == stravia_core::Gateway::MODELS_LIST_AVAILABLE_ONLY_SETTING_KEY {
+            let trimmed = value.trim();
+            if !matches!(trimmed, "true" | "false") {
+                anyhow::bail!("models_list_available_only must be true or false");
+            }
+            return self.gw.storage.settings().set(key, trimmed).await;
         }
         if key == "reversible_redaction_enabled" && !matches!(value, "true" | "false") {
             anyhow::bail!("reversible_redaction_enabled must be true or false");
