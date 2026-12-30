@@ -185,12 +185,24 @@ pub async fn load_route_spillover_threshold(
     storage: &DynStorage,
     route_id: &str,
 ) -> anyhow::Result<u8> {
+    load_route_spillover_threshold_for_route(storage, route_id, None).await
+}
+
+pub async fn load_route_spillover_threshold_for_route(
+    storage: &DynStorage,
+    route_id: &str,
+    model_id: Option<&str>,
+) -> anyhow::Result<u8> {
     let raw = storage
         .settings()
         .get(SETTING_KEY_ROUTE_SPILLOVER_THRESHOLDS)
         .await?;
     let map = parse_route_spillover_thresholds(raw.as_deref());
-    Ok(normalize_spillover_threshold(map.get(route_id).copied()))
+    let matched = map
+        .get(route_id)
+        .copied()
+        .or_else(|| model_id.and_then(|mid| map.get(mid).copied()));
+    Ok(normalize_spillover_threshold(matched))
 }
 
 pub async fn evaluate_provider_daily_token_quota(

@@ -1472,6 +1472,7 @@ async fn copy_provider_can_copy_matching_route_targets_to_copied_provider() -> a
             &original.id,
             CopyProviderOptions {
                 append_targets: true,
+                preserve_enabled: false,
             },
         )
         .await?;

@@ -249,7 +249,54 @@ fn sqlite_migration_keeps_foreign_keys(migration: &sqlx::migrate::Migration) -> 
 
 /// 应用受支持的增量迁移并转换历史数据。旧 Debug manifest 非空时必须提供诊断目录。
 pub async fn migrate_sqlite(pool: &SqlitePool, diagnostics: Option<&Path>) -> anyhow::Result<()> {
-    run_sqlite_migrator(pool, &SQLITE_MIGRATOR, diagnostics).await
+    run_sqlite_migrator(pool, &SQLITE_MIGRATOR, diagnostics).await?;
+    sync_sqlite_custom_route_contract_triggers(pool).await
+}
+
+/// 幂等同步自定义路由策略（`tier_quota_spillover`）到 SQLite `models` 契约触发器，
+/// 不修改既有 sqlx 迁移文件也不占用上游迁移序号，兼容已有库与新建库。
+async fn sync_sqlite_custom_route_contract_triggers(pool: &SqlitePool) -> anyhow::Result<()> {
+    let existing: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name IN ('models_contract_insert', 'models_contract_update')",
+    )
+    .fetch_all(pool)
+    .await?;
+    let insert_ok = existing.iter().any(|(name, sql)| {
+        name == "models_contract_insert"
+            && sql
+                .as_deref()
+                .is_some_and(|body| body.contains("'tier_quota_spillover'"))
+    });
+    let update_ok = existing.iter().any(|(name, sql)| {
+        name == "models_contract_update"
+            && sql
+                .as_deref()
+                .is_some_and(|body| body.contains("'tier_quota_spillover'"))
+    });
+    if insert_ok && update_ok {
+        return Ok(());
+    }
+    let mut tx = pool.begin_write().await?;
+    for sql in [
+        "DROP TRIGGER IF EXISTS models_contract_insert",
+        "CREATE TRIGGER models_contract_insert BEFORE INSERT ON models
+WHEN NEW.balance NOT IN ('traffic_equalization', 'latency_preference', 'tier_quota_spillover')
+    OR (NEW.default_thinking_level IS NOT NULL AND NEW.default_thinking_level NOT IN ('off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'))
+    OR typeof(NEW.is_enabled) <> 'integer' OR NEW.is_enabled NOT IN (0, 1)
+    OR (NEW.purpose IS NOT NULL AND (typeof(NEW.purpose) <> 'text' OR NEW.purpose NOT IN ('inference', 'image_generation', 'web_search', 'audio_speech', 'audio_transcription')))
+BEGIN SELECT RAISE(ABORT, 'invalid Route configuration'); END",
+        "DROP TRIGGER IF EXISTS models_contract_update",
+        "CREATE TRIGGER models_contract_update BEFORE UPDATE ON models
+WHEN NEW.balance NOT IN ('traffic_equalization', 'latency_preference', 'tier_quota_spillover')
+    OR (NEW.default_thinking_level IS NOT NULL AND NEW.default_thinking_level NOT IN ('off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'))
+    OR typeof(NEW.is_enabled) <> 'integer' OR NEW.is_enabled NOT IN (0, 1)
+    OR (NEW.purpose IS NOT NULL AND (typeof(NEW.purpose) <> 'text' OR NEW.purpose NOT IN ('inference', 'image_generation', 'web_search', 'audio_speech', 'audio_transcription')))
+BEGIN SELECT RAISE(ABORT, 'invalid Route configuration'); END",
+    ] {
+        sqlx::query(sql).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 /// 生成 SQLite 模板缓存键：绑定迁移版本号、每条迁移校验和与前缀上限，
@@ -723,7 +770,21 @@ pub async fn run_sqlite_migrator(
 
 /// 应用受支持的增量迁移并转换历史数据。旧 Debug manifest 非空时必须提供诊断目录。
 pub async fn migrate_postgres(pool: &PgPool, diagnostics: Option<&Path>) -> anyhow::Result<()> {
-    run_postgres_migrator(pool, &POSTGRES_MIGRATOR, diagnostics).await
+    run_postgres_migrator(pool, &POSTGRES_MIGRATOR, diagnostics).await?;
+    sync_postgres_custom_route_contract_constraint(pool).await
+}
+
+async fn sync_postgres_custom_route_contract_constraint(pool: &PgPool) -> anyhow::Result<()> {
+    let mut conn = pool.acquire().await?;
+    sqlx::query("ALTER TABLE models DROP CONSTRAINT IF EXISTS models_balance_contract")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "ALTER TABLE models ADD CONSTRAINT models_balance_contract CHECK (balance IN ('traffic_equalization', 'latency_preference', 'tier_quota_spillover'))",
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 /// Isolate SQLx's session-level advisory lock, including in schema exports.

@@ -451,10 +451,10 @@ export interface ProviderDailyTokenQuotaStatus {
   provider_id: string
   config: ProviderDailyTokenQuotaConfig
   used_tokens: number
-  remaining_tokens: number | null
+  remaining_tokens: number
   exhausted: boolean
   window_start_ms: number
-  window_end_ms: number
+  reset_at_ms: number
 }
 
 export interface CopyProviderOptions {

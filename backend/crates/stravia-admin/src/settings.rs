@@ -771,6 +771,31 @@ mod tests {
         assert!(admin.set_setting(key, r#"{"route-1":0}"#).await.is_err());
         assert!(admin.set_setting(key, r#"{"route-1":101}"#).await.is_err());
 
+        // Bug #6: deleting a provider cleans up its daily token quota entry
+        admin
+            .set_provider_daily_token_quota(
+                &copied.id,
+                stravia_core::daily_token_quota::ProviderDailyTokenQuotaConfig {
+                    enabled: true,
+                    daily_token_limit: 120_000_000,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert!(
+            admin
+                .list_provider_daily_token_quotas()
+                .await?
+                .contains_key(&copied.id)
+        );
+        admin.delete_provider(&copied.id).await?;
+        assert!(
+            !admin
+                .list_provider_daily_token_quotas()
+                .await?
+                .contains_key(&copied.id)
+        );
+
         gateway.shutdown().await;
         Ok(())
     }

@@ -511,3 +511,245 @@ async fn tier_quota_spillover_respects_custom_threshold_75_percent() {
     assert_eq!(prio_75, 50);
     gw.shutdown().await;
 }
+
+#[tokio::test]
+async fn sqlite_route_contract_triggers_accept_tier_quota_spillover_and_reject_invalid()
+-> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("stravia_test.db");
+    let opts = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&db_path)
+        .create_if_missing(true);
+    let pool = sqlx::SqlitePool::connect_with(opts).await?;
+
+    stravia_core::migrations::migrate_sqlite(&pool, None).await?;
+
+    // INSERT with tier_quota_spillover must succeed
+    sqlx::query(
+        "INSERT INTO models (id, model_id, balance, is_enabled, purpose) VALUES ('r-spill-1', 'gpt-spill', 'tier_quota_spillover', 1, 'inference')",
+    )
+    .execute(&pool)
+    .await?;
+
+    // UPDATE from traffic_equalization -> tier_quota_spillover must succeed
+    sqlx::query(
+        "INSERT INTO models (id, model_id, balance, is_enabled, purpose) VALUES ('r-spill-2', 'gpt-spill-2', 'traffic_equalization', 1, 'inference')",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query("UPDATE models SET balance = 'tier_quota_spillover' WHERE id = 'r-spill-2'")
+        .execute(&pool)
+        .await?;
+
+    // Invalid balance must still be rejected by the contract trigger
+    let err = sqlx::query("UPDATE models SET balance = 'bogus_strategy' WHERE id = 'r-spill-2'")
+        .execute(&pool)
+        .await
+        .expect_err("invalid balance must be rejected");
+    assert!(
+        err.to_string().contains("invalid Route configuration"),
+        "unexpected error: {err}"
+    );
+
+    pool.close().await;
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn spillover_threshold_loader_prefers_route_id_with_model_id_fallback() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let gw = Gateway::new(GatewayConfig {
+        data_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .await?;
+
+    gw.storage
+        .settings()
+        .set(
+            SETTING_KEY_ROUTE_SPILLOVER_THRESHOLDS,
+            r#"{"route-uuid-1":65,"legacy-model-only":40,"both-model":30,"both-uuid":75}"#,
+        )
+        .await?;
+
+    assert_eq!(
+        stravia_core::daily_token_quota::load_route_spillover_threshold_for_route(
+            &gw.storage,
+            "route-uuid-1",
+            Some("some-model"),
+        )
+        .await?,
+        65
+    );
+    assert_eq!(
+        stravia_core::daily_token_quota::load_route_spillover_threshold_for_route(
+            &gw.storage,
+            "new-uuid",
+            Some("legacy-model-only"),
+        )
+        .await?,
+        40
+    );
+    assert_eq!(
+        stravia_core::daily_token_quota::load_route_spillover_threshold_for_route(
+            &gw.storage,
+            "both-uuid",
+            Some("both-model"),
+        )
+        .await?,
+        75
+    );
+    assert_eq!(
+        stravia_core::daily_token_quota::load_route_spillover_threshold_for_route(
+            &gw.storage,
+            "missing-uuid",
+            Some("missing-model"),
+        )
+        .await?,
+        50
+    );
+
+    gw.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn filter_available_routes_excludes_daily_token_quota_exhausted_provider() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let gw = Gateway::new(GatewayConfig {
+        data_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .await?;
+
+    let db_path = dir.path().join("db").join("gateway.db");
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(&db_path),
+    )
+    .await?;
+    sqlx::query(
+        "INSERT INTO providers (id, name, protocol, base_url, api_key, is_enabled, credential_status)
+         VALUES ('p-exhausted', 'exhausted', 'openai', 'https://api.example.com/v1', 'sk-1', 1, 'ok'),
+                ('p-healthy', 'healthy', 'openai', 'https://api2.example.com/v1', 'sk-2', 1, 'ok')",
+    )
+    .execute(&pool)
+    .await?;
+
+    let mut quotas = BTreeMap::new();
+    quotas.insert(
+        "p-exhausted".to_owned(),
+        ProviderDailyTokenQuotaConfig {
+            enabled: true,
+            daily_token_limit: 1_000,
+            count_mode: DailyTokenCountMode::Total,
+            reset_tz_offset_minutes: 480,
+            reset_hour: 0,
+        },
+    );
+    quotas.insert(
+        "p-healthy".to_owned(),
+        ProviderDailyTokenQuotaConfig {
+            enabled: true,
+            daily_token_limit: 100_000,
+            count_mode: DailyTokenCountMode::Total,
+            reset_tz_offset_minutes: 480,
+            reset_hour: 0,
+        },
+    );
+    gw.storage
+        .settings()
+        .set(
+            SETTING_KEY_PROVIDER_DAILY_TOKEN_QUOTAS,
+            &serde_json::to_string(&quotas)?,
+        )
+        .await?;
+
+    let now_ms = Utc::now().timestamp_millis();
+    let (win_start, _) = current_daily_window_bounds_ms(now_ms, 480, 0);
+    let bucket_ts = win_start + 900_000;
+    sqlx::query(
+        "INSERT INTO stats_usage_buckets (scope, identity, entity_id, label, bucket_start, request_count, input_tokens_known, input_tokens_sum, output_tokens_known, output_tokens_sum, cache_read_tokens_known, cache_read_tokens_sum, last_used_at)
+         VALUES ('provider', 'p-exhausted', 'p-exhausted', 'exhausted', ?, 1, 1, 800, 1, 300, 1, 200, ?)",
+    )
+    .bind(bucket_ts)
+    .bind(bucket_ts)
+    .execute(&pool)
+    .await?;
+    pool.close().await;
+
+    let make_route = |model_id: &str, provider_id: &str| stravia_core::db::models::RouteConfig {
+        id: RouteKey::from(format!("id-{model_id}")),
+        model_id: stravia_core::db::identity::RouteId::from(model_id),
+        display_name: None,
+        purpose: Some(stravia_core::db::models::RoutePurpose::Inference),
+        web_search_bound: false,
+        default_thinking_level: None,
+        billing: None,
+        supported_thinking_levels: vec![],
+        context_window: None,
+        supports_image_input: false,
+        supports_remote_compaction: false,
+        balance: "traffic_equalization".into(),
+        is_enabled: true,
+        created_at: String::new(),
+        targets: vec![make_target(provider_id, 10)],
+    };
+
+    let filtered = gw
+        .filter_available_routes(vec![
+            make_route("model-exhausted", "p-exhausted"),
+            make_route("model-healthy", "p-healthy"),
+        ])
+        .await;
+    let remaining: Vec<&str> = filtered.iter().map(|r| r.model_id.as_str()).collect();
+    assert_eq!(remaining, vec!["model-healthy"]);
+
+    gw.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_trigger_sync_repairs_stale_update_trigger_even_if_insert_trigger_is_current()
+-> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("stravia_trigger_repair.db");
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true),
+    )
+    .await?;
+
+    stravia_core::migrations::migrate_sqlite(&pool, None).await?;
+
+    // Simulate a stale models_contract_update trigger while models_contract_insert is already updated.
+    {
+        let mut conn = pool.acquire().await?;
+        sqlx::query("DROP TRIGGER IF EXISTS models_contract_update")
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query(
+            "CREATE TRIGGER models_contract_update BEFORE UPDATE ON models
+WHEN NEW.balance NOT IN ('traffic_equalization', 'latency_preference')
+BEGIN SELECT RAISE(ABORT, 'invalid Route configuration'); END",
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+
+    // Re-running migrate_sqlite must detect stale update trigger and repair it.
+    stravia_core::migrations::migrate_sqlite(&pool, None).await?;
+
+    sqlx::query(
+        "INSERT INTO models (id, model_id, balance, is_enabled, purpose) VALUES ('r-repair', 'gpt-repair', 'traffic_equalization', 1, 'inference')",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query("UPDATE models SET balance = 'tier_quota_spillover' WHERE id = 'r-repair'")
+        .execute(&pool)
+        .await?;
+
+    pool.close().await;
+    Ok(())
+}

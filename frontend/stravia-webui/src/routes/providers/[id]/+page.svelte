@@ -351,7 +351,9 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
       {/if}
       {#if effectiveView === 'connection'}
         <ProviderConnectionView {provider} onSaved={handleProviderSaved} />
-        <ProviderDailyTokenQuotaCard providerId={provider.id} />
+        {#key provider.id}
+          <ProviderDailyTokenQuotaCard providerId={provider.id} />
+        {/key}
       {:else if effectiveView === 'cost'}
         <ProviderCostView {provider} allowance={provider.is_enabled ? allowance?.entry.snapshot : undefined} />
       {:else if effectiveView === 'allowance'}

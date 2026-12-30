@@ -584,13 +584,35 @@ impl Gateway {
                 HashSet::new()
             }
         };
-        let allowance_suspended = match self.storage.providers().allowance_suspended_provider_ids().await {
+        let mut allowance_suspended = match self.storage.providers().allowance_suspended_provider_ids().await {
             Ok(ids) => ids,
             Err(error) => {
                 tracing::warn!(%error, "failed to load allowance suspensions for available-only model filtering; ignoring suspensions");
                 HashSet::new()
             }
         };
+        let daily_quotas = crate::daily_token_quota::load_provider_daily_token_quotas(&self.storage)
+            .await
+            .unwrap_or_default();
+        if !daily_quotas.is_empty() {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            for (provider_id, cfg) in &daily_quotas {
+                if !cfg.enabled || allowance_suspended.contains(provider_id) {
+                    continue;
+                }
+                if let Ok(status) = crate::daily_token_quota::evaluate_provider_daily_token_quota(
+                    &self.storage,
+                    provider_id,
+                    cfg,
+                    now_ms,
+                )
+                .await
+                    && status.exhausted
+                {
+                    allowance_suspended.insert(provider_id.clone());
+                }
+            }
+        }
 
         let available_provider_ids: HashSet<String> = providers
             .into_iter()

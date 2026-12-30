@@ -8,6 +8,11 @@ import {
   type ProviderDailyTokenQuotaConfig,
 } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import {
+  DEFAULT_DAILY_TOKEN_LIMIT,
+  formatQuotaResetTime,
+  parseDailyTokenLimit,
+} from '#lib/daily-quota-utils.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
@@ -21,7 +26,6 @@ interface Props {
 
 let { providerId }: Props = $props()
 
-const DEFAULT_DAILY_TOKEN_LIMIT = 99_600_000
 const DEFAULT_TZ_OFFSET = 480
 const DEFAULT_RESET_HOUR = 0
 
@@ -69,7 +73,7 @@ let saving = $state(false)
 
 $effect(() => {
   const data = quotaQuery.data
-  if (!data || initializedFor === providerId) return
+  if (!data || data.provider_id !== providerId || initializedFor === providerId) return
   initializedFor = providerId
   enabled = data.config.enabled
   limitText = String(data.config.daily_token_limit || DEFAULT_DAILY_TOKEN_LIMIT)
@@ -78,12 +82,9 @@ $effect(() => {
   resetHourText = String(data.config.reset_hour)
 })
 
-const status = $derived(quotaQuery.data)
-const parsedLimit = $derived.by(() => {
-  const raw = limitText.replace(/[,_\s]/g, '')
-  const parsed = Number.parseInt(raw, 10)
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0
-})
+const ready = $derived(initializedFor === providerId && !quotaQuery.isPending)
+const status = $derived(quotaQuery.data?.provider_id === providerId ? quotaQuery.data : undefined)
+const parsedLimit = $derived(parseDailyTokenLimit(limitText))
 
 const usageRatio = $derived.by(() => {
   if (!status || !status.config.enabled || status.config.daily_token_limit <= 0) return 0
@@ -110,16 +111,8 @@ function formatTokens(value: number): string {
   return value.toLocaleString()
 }
 
-function formatResetTime(ms: number): string {
-  try {
-    return new Date(ms).toLocaleString()
-  } catch {
-    return String(ms)
-  }
-}
-
 async function saveQuota(): Promise<void> {
-  if (saving) return
+  if (saving || !ready) return
   if (enabled && parsedLimit <= 0) {
     toast.error(m.providers_daily_token_quota_limit_hint())
     return
@@ -190,7 +183,7 @@ async function saveQuota(): Promise<void> {
           ({usageRatio.toFixed(1)}%)
         </span>
         <span class="text-muted-foreground">
-          {m.providers_daily_token_quota_next_reset()}: {formatResetTime(status.window_end_ms)}
+          {m.providers_daily_token_quota_next_reset()}: {formatQuotaResetTime(status.reset_at_ms)}
         </span>
       </div>
       <div class="mt-2 h-2 w-full overflow-hidden rounded-full bg-muted">
@@ -209,11 +202,10 @@ async function saveQuota(): Promise<void> {
       <Field.FieldLabel for="daily-token-limit">{m.providers_daily_token_quota_limit()}</Field.FieldLabel>
       <Input
         id="daily-token-limit"
-        type="number"
-        min="1"
-        step="100000"
+        type="text"
+        inputmode="numeric"
         bind:value={limitText}
-        disabled={saving || !enabled} />
+        disabled={saving || !ready || !enabled} />
       <div class="mt-1.5 flex flex-wrap gap-1.5">
         {#each LIMIT_PRESETS as preset (preset.value)}
           <Button
@@ -311,7 +303,7 @@ async function saveQuota(): Promise<void> {
   </div>
 
   <div class="mt-4 flex justify-end">
-    <Button type="button" onclick={() => void saveQuota()} disabled={saving}>
+    <Button type="button" onclick={() => void saveQuota()} disabled={saving || !ready}>
       {m.providers_daily_token_quota_save()}
     </Button>
   </div>

@@ -264,9 +264,10 @@ impl RouteSelector {
         snapshot.provider_model_aliases = provider_model_aliases;
         if route.balance.eq_ignore_ascii_case("tier_quota_spillover") {
             snapshot.spillover_threshold_percent =
-                crate::daily_token_quota::load_route_spillover_threshold(
+                crate::daily_token_quota::load_route_spillover_threshold_for_route(
                     &self.storage,
                     &route.id,
+                    Some(&route.model_id),
                 )
                 .await
                 .ok();
@@ -491,9 +492,10 @@ impl RouteSelector {
         snapshot.provider_model_aliases = provider_model_aliases;
         if route.balance.eq_ignore_ascii_case("tier_quota_spillover") {
             snapshot.spillover_threshold_percent =
-                crate::daily_token_quota::load_route_spillover_threshold(
+                crate::daily_token_quota::load_route_spillover_threshold_for_route(
                     &self.storage,
                     &route.id,
+                    Some(&route.model_id),
                 )
                 .await
                 .ok();

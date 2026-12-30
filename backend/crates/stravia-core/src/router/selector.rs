@@ -974,8 +974,40 @@ impl RouteAttemptPolicy {
 
         let purpose = context.purpose;
         let mut ordered = Vec::with_capacity(targets.len());
-        for group in priority_groups.into_values() {
-            let weights = traffic_weights(&group, &snapshots);
+        let all_pool_weights = if strategy == RouteSelectionStrategy::TierQuotaSpillover
+            && all_tiers_spilled
+        {
+            let all_targets = priority_groups
+                .values()
+                .flat_map(|group| group.iter().copied())
+                .collect::<Vec<_>>();
+            Some(traffic_weights(&all_targets, &snapshots))
+        } else {
+            None
+        };
+        let sticky_pool_weights = if strategy == RouteSelectionStrategy::TierQuotaSpillover
+            && !all_tiers_spilled
+            && sticky_priorities.len() > 1
+        {
+            let sticky_targets = priority_groups
+                .iter()
+                .filter(|(Reverse(priority), _)| sticky_priorities.contains(priority))
+                .flat_map(|(_, group)| group.iter().copied())
+                .collect::<Vec<_>>();
+            Some(traffic_weights(&sticky_targets, &snapshots))
+        } else {
+            None
+        };
+        for (Reverse(group_priority), group) in priority_groups {
+            let weights = if let Some(merged) = all_pool_weights {
+                merged
+            } else if let Some(merged) = sticky_pool_weights
+                && sticky_priorities.contains(&group_priority)
+            {
+                merged
+            } else {
+                traffic_weights(&group, &snapshots)
+            };
             ordered.extend(group.into_iter().map(|target| {
                 let key = persisted_target_key(target);
                 let target_snapshot = snapshots.get(key.as_str()).copied();

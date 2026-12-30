@@ -817,11 +817,41 @@ impl<'a> RouteModule<'a> {
 
     async fn delete_locked(&self, route_id: &str) -> anyhow::Result<()> {
         let route_id = normalize_name(route_id, "model ID sent by clients")?;
-        if let Some(current) = self.gw.storage.routes().get(&route_id).await? {
-            self.ensure_routes_deletable(std::slice::from_ref(&current))
+        let current = self.gw.storage.routes().get(&route_id).await?;
+        if let Some(current) = &current {
+            self.ensure_routes_deletable(std::slice::from_ref(current))
                 .await?;
         }
-        self.delete_record(&route_id).await
+        self.delete_record(&route_id).await?;
+        if let Some(current) = current {
+            let mut thresholds = stravia_core::daily_token_quota::parse_route_spillover_thresholds(
+                self.gw
+                    .storage
+                    .settings()
+                    .get(stravia_core::daily_token_quota::SETTING_KEY_ROUTE_SPILLOVER_THRESHOLDS)
+                    .await
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+            );
+            let removed_id = thresholds.remove(current.id.as_str()).is_some();
+            let removed_model = thresholds.remove(current.model_id.as_str()).is_some();
+            if (removed_id || removed_model)
+                && let Ok(encoded) = serde_json::to_string(&thresholds)
+                && let Err(error) = self
+                    .gw
+                    .storage
+                    .settings()
+                    .set(
+                        stravia_core::daily_token_quota::SETTING_KEY_ROUTE_SPILLOVER_THRESHOLDS,
+                        &encoded,
+                    )
+                    .await
+            {
+                tracing::warn!(%error, route_id = %current.id, "failed to clean up spillover threshold for deleted route");
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn bind(&self, input: RouteBind) -> anyhow::Result<RouteConfig> {

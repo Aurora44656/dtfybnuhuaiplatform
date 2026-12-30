@@ -3,6 +3,13 @@ import * as m from '#lib/paraglide/messages.js'
 import { goto } from '$app/navigation'
 import { resolve } from '$app/paths'
 import { DraftGuard } from '#lib/draft-guard.svelte.js'
+import {
+  DEFAULT_SPILLOVER_THRESHOLD,
+  mergeRouteSpilloverThreshold,
+  parseSpilloverThreshold,
+  parseSpilloverThresholdMap,
+  resolveRouteSpilloverThreshold,
+} from '#lib/daily-quota-utils.js'
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import ArrowDownIcon from '@lucide/svelte/icons/arrow-down'
@@ -254,9 +261,13 @@ function draftTarget(target: RouteTargetForm, overridesOnly = false) {
   }
 }
 
+let spilloverThresholdText = $state(String(DEFAULT_SPILLOVER_THRESHOLD))
+let spilloverThresholdHydratedFor = $state('')
+
 function draftSnapshot() {
   return {
     form: { ...form },
+    spilloverThreshold: parseSpilloverThreshold(spilloverThresholdText),
     billing: {
       mode: billing.mode,
       amount: billing.amount,
@@ -395,39 +406,25 @@ const spilloverThresholdsQuery = createQuery(() => ({
   queryKey: ['setting', 'route_spillover_thresholds'],
   queryFn: async (): Promise<Record<string, number>> => {
     const raw = await admin.settings.get('route_spillover_thresholds')
-    if (!raw) return {}
-    try {
-      const parsed = JSON.parse(raw) as Record<string, unknown>
-      const out: Record<string, number> = {}
-      for (const [k, v] of Object.entries(parsed)) {
-        if (typeof v === 'number' && Number.isFinite(v) && v >= 1 && v <= 100) {
-          out[k] = Math.round(v)
-        }
-      }
-      return out
-    } catch {
-      return {}
-    }
+    return parseSpilloverThresholdMap(raw)
   },
 }))
 
-let spilloverThresholdText = $state('50')
-let spilloverThresholdHydrated = $state(false)
-
 $effect(() => {
-  if (spilloverThresholdHydrated || !spilloverThresholdsQuery.data) return
-  const routeKey = initialModel?.model_id ?? ''
-  if (routeKey && routeKey in spilloverThresholdsQuery.data) {
-    spilloverThresholdText = String(spilloverThresholdsQuery.data[routeKey])
+  const targetRouteKey = initialModel?.id ?? ''
+  if (!spilloverThresholdsQuery.data || spilloverThresholdHydratedFor === targetRouteKey) return
+  const wasDirty = draftChanged
+  const resolved = resolveRouteSpilloverThreshold(
+    spilloverThresholdsQuery.data,
+    initialModel?.id,
+    initialModel?.model_id,
+  )
+  spilloverThresholdText = String(resolved ?? DEFAULT_SPILLOVER_THRESHOLD)
+  spilloverThresholdHydratedFor = targetRouteKey
+  if (!wasDirty) {
+    savedDraft = draftSnapshot()
   }
-  spilloverThresholdHydrated = true
 })
-
-function parsedSpilloverThreshold(): number {
-  const n = Number.parseInt(spilloverThresholdText.trim(), 10)
-  if (!Number.isFinite(n)) return 50
-  return Math.min(100, Math.max(1, n))
-}
 
 function strategyHelp(strategy: RouteSelectionStrategy): string {
   switch (strategy) {
@@ -1182,15 +1179,18 @@ async function saveModel(): Promise<void> {
       billing: builtBilling.billing,
     }
 
+    let savedRouteId = initialModel?.id ?? ''
     if (initialModel) {
-      await admin.models.update(initialModel.model_id, {
+      const updated = await admin.models.update(initialModel.model_id, {
         ...input,
         ...(purposeChanged ? {} : { purpose: undefined }),
         is_enabled: form.enabled,
         ...(targetsChanged ? { targets: cleanTargets! } : {}),
       })
+      savedRouteId = updated?.id || initialModel.id
     } else {
       const created = await admin.models.create({ ...input, targets: cleanTargets! })
+      savedRouteId = created.id
       if (!form.enabled) {
         try {
           await admin.models.update(created.model_id, { is_enabled: false })
@@ -1205,12 +1205,17 @@ async function saveModel(): Promise<void> {
         }
       }
     }
-    if (form.balance === 'tier_quota_spillover') {
-      const routeKey = input.model_id
-      const existing = { ...(spilloverThresholdsQuery.data ?? {}) }
-      existing[routeKey] = parsedSpilloverThreshold()
-      await admin.settings.set('route_spillover_thresholds', JSON.stringify(existing))
-      queryClient.setQueryData(['setting', 'route_spillover_thresholds'], existing)
+    if (form.balance === 'tier_quota_spillover' && savedRouteId) {
+      const latestRaw = await admin.settings.get('route_spillover_thresholds')
+      const latestMap = parseSpilloverThresholdMap(latestRaw)
+      const merged = mergeRouteSpilloverThreshold(
+        latestMap,
+        savedRouteId,
+        parseSpilloverThreshold(spilloverThresholdText),
+        [initialModel?.model_id, input.model_id],
+      )
+      await admin.settings.set('route_spillover_thresholds', JSON.stringify(merged))
+      queryClient.setQueryData(['setting', 'route_spillover_thresholds'], merged)
     }
     conflictOpen = false
     conflictBlockers = []
@@ -1611,10 +1616,8 @@ async function retryConflictAction(): Promise<void> {
               </Field.FieldLabel>
               <Input
                 id="route-spillover-threshold"
-                type="number"
-                min="1"
-                max="100"
-                step="1"
+                type="text"
+                inputmode="numeric"
                 bind:value={spilloverThresholdText}
                 disabled={saving} />
               <p class="mt-1 text-xs text-muted-foreground">{m.model_editor_spillover_threshold_help()}</p>

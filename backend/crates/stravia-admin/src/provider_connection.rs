@@ -1533,6 +1533,9 @@ impl AdminService {
         }
 
         self.gw.storage.providers().delete(id).await?;
+        if let Err(error) = self.delete_provider_daily_token_quota(id).await {
+            tracing::warn!(%error, provider_id = id, "failed to clean up daily token quota for deleted provider");
+        }
         self.provider_allowance_state().notify_changed();
         routes.reload_cache().await?;
         stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
