@@ -262,6 +262,15 @@ impl RouteSelector {
             .map_err(SelectionError::SchedulingEvidence)?;
         snapshot.worker_targets = worker_targets;
         snapshot.provider_model_aliases = provider_model_aliases;
+        if route.balance.eq_ignore_ascii_case("tier_quota_spillover") {
+            snapshot.spillover_threshold_percent =
+                crate::daily_token_quota::load_route_spillover_threshold(
+                    &self.storage,
+                    &route.id,
+                )
+                .await
+                .ok();
+        }
         let context = RouteAttemptContext {
             cooldown: cooldown.clone(),
             principal: principal.continuation_key(),
@@ -480,6 +489,15 @@ impl RouteSelector {
             .map_err(SelectionError::SchedulingEvidence)?;
         snapshot.worker_targets = worker_targets;
         snapshot.provider_model_aliases = provider_model_aliases;
+        if route.balance.eq_ignore_ascii_case("tier_quota_spillover") {
+            snapshot.spillover_threshold_percent =
+                crate::daily_token_quota::load_route_spillover_threshold(
+                    &self.storage,
+                    &route.id,
+                )
+                .await
+                .ok();
+        }
         let context = RouteAttemptContext {
             cooldown: cooldown.clone(),
             principal: principal.continuation_key(),
@@ -1360,7 +1378,44 @@ impl RouteSelector {
             model_allowance_suspensions,
             worker_targets: HashMap::new(),
             provider_model_aliases: HashMap::new(),
+            spillover_threshold_percent: None,
         };
+        let daily_quotas =
+            crate::daily_token_quota::load_provider_daily_token_quotas(&self.storage)
+                .await
+                .unwrap_or_default();
+        if !daily_quotas.is_empty() {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let mut quota_checked = HashSet::new();
+            for target in targets {
+                if !target.enabled {
+                    continue;
+                }
+                let Some((provider_id, _)) = target.destination.as_provider() else {
+                    continue;
+                };
+                let pid = provider_id.as_str();
+                if !quota_checked.insert(pid)
+                    || snapshot.allowance_suspended_providers.contains(pid)
+                {
+                    continue;
+                }
+                if let Some(cfg) = daily_quotas.get(pid)
+                    && cfg.enabled
+                    && let Ok(status) =
+                        crate::daily_token_quota::evaluate_provider_daily_token_quota(
+                            &self.storage,
+                            pid,
+                            cfg,
+                            now_ms,
+                        )
+                        .await
+                    && status.exhausted
+                {
+                    snapshot.allowance_suspended_providers.insert(pid.to_owned());
+                }
+            }
+        }
         let mut checked_providers = HashSet::new();
         for target in targets {
             let key = persisted_target_key(target);

@@ -310,7 +310,17 @@ fn create_router_inner(
             post(preview_provider_configuration_handler),
         )
         .route("/providers/test-draft", post(test_provider_draft_handler))
+        .route(
+            "/providers/daily-token-quotas",
+            get(list_provider_daily_token_quotas_handler),
+        )
         .route("/providers/{id}/copy", post(copy_provider_handler))
+        .route(
+            "/providers/{id}/daily-token-quota",
+            get(get_provider_daily_token_quota_handler)
+                .put(set_provider_daily_token_quota_handler)
+                .delete(delete_provider_daily_token_quota_handler),
+        )
         .route(
             "/providers/{id}/cost-plans",
             get(money::list_cost_plans).post(money::append_cost_plan),

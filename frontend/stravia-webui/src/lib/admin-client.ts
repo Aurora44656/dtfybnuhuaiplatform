@@ -437,6 +437,31 @@ async function prepareMarketplaceInstall(
   }
 }
 
+export type DailyTokenCountMode = 'total' | 'net' | 'input_only' | 'output_only'
+
+export interface ProviderDailyTokenQuotaConfig {
+  enabled: boolean
+  daily_token_limit: number
+  count_mode: DailyTokenCountMode
+  reset_tz_offset_minutes: number
+  reset_hour: number
+}
+
+export interface ProviderDailyTokenQuotaStatus {
+  provider_id: string
+  config: ProviderDailyTokenQuotaConfig
+  used_tokens: number
+  remaining_tokens: number | null
+  exhausted: boolean
+  window_start_ms: number
+  window_end_ms: number
+}
+
+export interface CopyProviderOptions {
+  append_targets?: boolean
+  preserve_enabled?: boolean
+}
+
 export const admin = {
   /** Resolve the next UTC boundary without saving; rejects invalid schedules and aborted requests. */
   previewSpendReset: (policy: SpendResetPolicy, signal: AbortSignal) =>
@@ -552,8 +577,16 @@ export const admin = {
     create: (input: CreateProvider) => request<Provider>('POST', '/providers', input),
     previewConfiguration: (input: ProviderConfigurationPreviewInput) =>
       request<ProviderConfigurationPreview>('POST', '/providers/configuration-preview', input),
-    copy: (id: string, options: Record<string, unknown> = {}) =>
+    copy: (id: string, options: CopyProviderOptions = {}) =>
       request<Provider>('POST', `/providers/${encodeURIComponent(id)}/copy`, options),
+    dailyTokenQuotas: () =>
+      request<Record<string, ProviderDailyTokenQuotaStatus>>('GET', '/providers/daily-token-quotas'),
+    dailyTokenQuota: (id: string) =>
+      request<ProviderDailyTokenQuotaStatus>('GET', `/providers/${encodeURIComponent(id)}/daily-token-quota`),
+    setDailyTokenQuota: (id: string, config: ProviderDailyTokenQuotaConfig) =>
+      request<ProviderDailyTokenQuotaStatus>('PUT', `/providers/${encodeURIComponent(id)}/daily-token-quota`, config),
+    deleteDailyTokenQuota: (id: string) =>
+      request<void>('DELETE', `/providers/${encodeURIComponent(id)}/daily-token-quota`),
     update: (id: string, input: UpdateProvider) =>
       request<Provider>('PUT', `/providers/${encodeURIComponent(id)}`, input),
     delete: (id: string) => request<void>('DELETE', `/providers/${encodeURIComponent(id)}`),

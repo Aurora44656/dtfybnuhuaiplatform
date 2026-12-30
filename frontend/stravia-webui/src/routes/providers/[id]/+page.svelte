@@ -5,6 +5,7 @@ import { resolve } from '$app/paths'
 import { page } from '$app/state'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import ArrowLeftIcon from '@lucide/svelte/icons/arrow-left'
+import CopyIcon from '@lucide/svelte/icons/copy'
 import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
 
 import { ProviderAllowanceRead } from '#lib/provider-allowance-read.svelte.js'
@@ -25,6 +26,7 @@ import RoutePage from '#lib/components/route-page.svelte'
 import RouteTabs from '#lib/components/route-tabs.svelte'
 import ProviderAccountHoldPanel from '#lib/components/provider-account-hold-panel.svelte'
 import ProviderConnectionView from '#lib/components/provider-connection-view.svelte'
+import ProviderDailyTokenQuotaCard from '#lib/components/provider-daily-token-quota-card.svelte'
 import ProviderCostView from '#lib/components/provider-cost-view.svelte'
 import ProviderMark from '#lib/components/provider-mark.svelte'
 import ProviderModelCatalog from '#lib/components/provider-model-catalog.svelte'
@@ -69,6 +71,29 @@ class SyncSession {
 }
 const syncSession = $derived(new SyncSession(providerId))
 let accountHoldExpanded = $state(true)
+let quickCopying = $state(false)
+
+async function quickCopyCurrentProvider(): Promise<void> {
+  if (!provider || quickCopying) return
+  quickCopying = true
+  try {
+    const copied = await admin.providers.copy(provider.id, {
+      append_targets: true,
+      preserve_enabled: true,
+    })
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['providers'] }),
+      queryClient.invalidateQueries({ queryKey: ['models'] }),
+      queryClient.invalidateQueries({ queryKey: ['provider-daily-token-quotas'] }),
+    ])
+    toast.success(m.providers_quick_copied())
+    await goto(resolve(`admin/providers/${encodeURIComponent(copied.id)}`))
+  } catch (error) {
+    toast.error(localizeBackendErrorMessage(error))
+  } finally {
+    quickCopying = false
+  }
+}
 const provider = $derived(providersQuery.data?.find((item) => item.id === providerId))
 const descriptor = $derived(providerDescriptorsQuery.data?.find((item) => item.provider_id === provider?.vendor))
 const channel = $derived(descriptor?.channels.find((item) => item.id === provider?.channel))
@@ -219,6 +244,15 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
 {:else}
   <RoutePage class="route-tabbed provider-detail">
     <PageHeader title={provider.name.trim() || provider.id}>
+      {#snippet actions()}
+        <Button
+          variant="outline"
+          disabled={quickCopying}
+          onclick={() => void quickCopyCurrentProvider()}>
+          {#if quickCopying}<Spinner />{:else}<CopyIcon data-icon="inline-start" />{/if}
+          {m.providers_quick_copy_action()}
+        </Button>
+      {/snippet}
       {#snippet mark()}
         <ProviderMark
           class="size-full"
@@ -317,6 +351,7 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
       {/if}
       {#if effectiveView === 'connection'}
         <ProviderConnectionView {provider} onSaved={handleProviderSaved} />
+        <ProviderDailyTokenQuotaCard providerId={provider.id} />
       {:else if effectiveView === 'cost'}
         <ProviderCostView {provider} allowance={provider.is_enabled ? allowance?.entry.snapshot : undefined} />
       {:else if effectiveView === 'allowance'}

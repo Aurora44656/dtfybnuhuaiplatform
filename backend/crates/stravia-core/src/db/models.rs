@@ -561,6 +561,10 @@ pub enum RouteSelectionStrategy {
     TrafficEqualization,
     /// Selects the fastest reliable Target when enough recent samples exist.
     LatencyPreference,
+    /// Spills new concurrent traffic to the next priority tier once quota exhaustion
+    /// in the current tier reaches the configured threshold, while preserving session
+    /// and prompt-cache affinity on remaining targets in earlier tiers.
+    TierQuotaSpillover,
 }
 
 impl RouteSelectionStrategy {
@@ -568,6 +572,7 @@ impl RouteSelectionStrategy {
         match self {
             Self::TrafficEqualization => "traffic_equalization",
             Self::LatencyPreference => "latency_preference",
+            Self::TierQuotaSpillover => "tier_quota_spillover",
         }
     }
 }
@@ -579,6 +584,7 @@ impl std::str::FromStr for RouteSelectionStrategy {
         match s.trim().to_ascii_lowercase().as_str() {
             "traffic_equalization" => Ok(Self::TrafficEqualization),
             "latency_preference" => Ok(Self::LatencyPreference),
+            "tier_quota_spillover" => Ok(Self::TierQuotaSpillover),
             other => anyhow::bail!("unsupported Route Scheduling Strategy: {other}"),
         }
     }

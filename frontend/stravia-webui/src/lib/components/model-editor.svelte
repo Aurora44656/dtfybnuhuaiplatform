@@ -388,7 +388,46 @@ const { targetStatusesQuery, targetPresentation, targetProviderReason } = runtim
 const balanceOptions = $derived<readonly SegmentedControlOption<RouteSelectionStrategy>[]>([
   { value: 'traffic_equalization', label: m.model_editor_traffic_equalization() },
   { value: 'latency_preference', label: m.model_editor_latency_preference() },
+  { value: 'tier_quota_spillover', label: m.model_editor_tier_quota_spillover() },
 ])
+
+const spilloverThresholdsQuery = createQuery(() => ({
+  queryKey: ['setting', 'route_spillover_thresholds'],
+  queryFn: async (): Promise<Record<string, number>> => {
+    const raw = await admin.settings.get('route_spillover_thresholds')
+    if (!raw) return {}
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>
+      const out: Record<string, number> = {}
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v === 'number' && Number.isFinite(v) && v >= 1 && v <= 100) {
+          out[k] = Math.round(v)
+        }
+      }
+      return out
+    } catch {
+      return {}
+    }
+  },
+}))
+
+let spilloverThresholdText = $state('50')
+let spilloverThresholdHydrated = $state(false)
+
+$effect(() => {
+  if (spilloverThresholdHydrated || !spilloverThresholdsQuery.data) return
+  const routeKey = initialModel?.model_id ?? ''
+  if (routeKey && routeKey in spilloverThresholdsQuery.data) {
+    spilloverThresholdText = String(spilloverThresholdsQuery.data[routeKey])
+  }
+  spilloverThresholdHydrated = true
+})
+
+function parsedSpilloverThreshold(): number {
+  const n = Number.parseInt(spilloverThresholdText.trim(), 10)
+  if (!Number.isFinite(n)) return 50
+  return Math.min(100, Math.max(1, n))
+}
 
 function strategyHelp(strategy: RouteSelectionStrategy): string {
   switch (strategy) {
@@ -396,6 +435,8 @@ function strategyHelp(strategy: RouteSelectionStrategy): string {
       return m.model_editor_traffic_equalization_help()
     case 'latency_preference':
       return m.model_editor_latency_preference_help()
+    case 'tier_quota_spillover':
+      return m.model_editor_tier_quota_spillover_help()
   }
 }
 
@@ -1164,6 +1205,13 @@ async function saveModel(): Promise<void> {
         }
       }
     }
+    if (form.balance === 'tier_quota_spillover') {
+      const routeKey = input.model_id
+      const existing = { ...(spilloverThresholdsQuery.data ?? {}) }
+      existing[routeKey] = parsedSpilloverThreshold()
+      await admin.settings.set('route_spillover_thresholds', JSON.stringify(existing))
+      queryClient.setQueryData(['setting', 'route_spillover_thresholds'], existing)
+    }
     conflictOpen = false
     conflictBlockers = []
     await Promise.all([
@@ -1556,6 +1604,22 @@ async function retryConflictAction(): Promise<void> {
               ariaLabelledby="route-balance-label"
               disabled={saving} />
           </Field.Field>
+          {#if form.balance === 'tier_quota_spillover'}
+            <Field.Field size="setting">
+              <Field.FieldLabel for="route-spillover-threshold">
+                {m.model_editor_spillover_threshold()}
+              </Field.FieldLabel>
+              <Input
+                id="route-spillover-threshold"
+                type="number"
+                min="1"
+                max="100"
+                step="1"
+                bind:value={spilloverThresholdText}
+                disabled={saving} />
+              <p class="mt-1 text-xs text-muted-foreground">{m.model_editor_spillover_threshold_help()}</p>
+            </Field.Field>
+          {/if}
         </Field.Group>
         {#if initialModel && !initialModel.purpose}
           <p class="mt-3 text-sm text-warning" role="status">{m.route_purpose_reconfigure()}</p>

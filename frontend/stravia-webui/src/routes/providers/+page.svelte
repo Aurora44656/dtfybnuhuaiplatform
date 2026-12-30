@@ -4,6 +4,7 @@ import { goto } from '$app/navigation'
 import { resolve } from '$app/paths'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { renderSnippet } from '@tanstack/svelte-table'
+import CopyIcon from '@lucide/svelte/icons/copy'
 import MoreHorizontalIcon from '@lucide/svelte/icons/more-horizontal'
 import PlusIcon from '@lucide/svelte/icons/plus'
 import { ProviderAllowanceRead } from '#lib/provider-allowance-read.svelte.js'
@@ -558,6 +559,28 @@ async function copyProvider(): Promise<void> {
     actingProviderId = undefined
   }
 }
+
+async function quickCopyProvider(provider: Provider): Promise<void> {
+  if (actingProviderId === provider.id) return
+  actingProviderId = provider.id
+  try {
+    const copied = await admin.providers.copy(provider.id, {
+      append_targets: true,
+      preserve_enabled: true,
+    })
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['providers'] }),
+      queryClient.invalidateQueries({ queryKey: ['models'] }),
+      queryClient.invalidateQueries({ queryKey: ['provider-daily-token-quotas'] }),
+    ])
+    toast.success(m.providers_quick_copied())
+    await goto(resolve(`admin/providers/${encodeURIComponent(copied.id)}`))
+  } catch (error) {
+    toast.error(localizeBackendErrorMessage(error))
+  } finally {
+    actingProviderId = undefined
+  }
+}
 </script>
 
 {#snippet providerCount()}
@@ -578,6 +601,19 @@ async function copyProvider(): Promise<void> {
 
 {#snippet providerActions(provider: Provider)}
   {@const channel = providerChannel(provider)}
+  <div class="flex items-center justify-end gap-0.5">
+    <Button
+      size="icon"
+      variant="ghost"
+      aria-label={m.providers_quick_copy_aria({ name: provider.name.trim() || provider.id })}
+      title={m.providers_quick_copy_action()}
+      disabled={actingProviderId === provider.id}
+      onclick={(event: MouseEvent) => {
+        event.stopPropagation()
+        void quickCopyProvider(provider)
+      }}>
+      {#if actingProviderId === provider.id}<Spinner />{:else}<CopyIcon />{/if}
+    </Button>
   <DropdownMenu.Root>
     <DropdownMenu.Trigger>
       {#snippet child({ props })}
@@ -631,6 +667,7 @@ async function copyProvider(): Promise<void> {
       </DropdownMenu.Group>
     </DropdownMenu.Content>
   </DropdownMenu.Root>
+  </div>
 {/snippet}
 
 {#snippet activity(provider: Provider)}

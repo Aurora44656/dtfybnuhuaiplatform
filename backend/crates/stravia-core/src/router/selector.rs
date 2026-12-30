@@ -136,6 +136,8 @@ pub struct RouteSchedulingSnapshot {
     /// ADR-0111：账号受限或需人工验证而挂起的 Provider id 集合。
     pub(super) account_held_providers: HashSet<String>,
     pub(super) worker_targets: HashMap<String, WorkerTargetSchedulingState>,
+    /// 层级额度溢出模式下的单层耗尽触发百分比阈值（默认 50，触发条件为 `>= 阈值`）。
+    pub(super) spillover_threshold_percent: Option<u8>,
 }
 
 impl RouteSchedulingSnapshot {
@@ -757,12 +759,24 @@ impl Drop for RouteAttemptReservation {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+enum SpilloverRole {
+    /// Active tier accepting new / concurrent traffic (or merged global pool when all tiers spilled).
+    #[default]
+    Active = 0,
+    /// Spilled higher tier(s) preserved for ongoing conversation & prompt-cache affinity sessions.
+    Sticky = 1,
+    /// Lower standby tier(s) not yet opened for spillover.
+    Standby = 2,
+}
+
 struct RouteCandidate {
     target: SelectedTarget,
     key: String,
     traffic: f64,
     latency: Option<f64>,
     worker_state: Option<WorkerTargetSchedulingState>,
+    spillover_role: SpilloverRole,
 }
 
 #[derive(Debug, Clone)]
@@ -805,6 +819,7 @@ pub struct RouteAttemptPolicy {
     current_exception: bool,
     preferred: Option<String>,
     preferred_source: Option<&'static str>,
+    all_tiers_spilled: bool,
 }
 
 impl RouteAttemptPolicy {
@@ -853,6 +868,8 @@ impl RouteAttemptPolicy {
             .map(|item| (item.target_key.as_str(), item))
             .collect::<HashMap<_, _>>();
         let mut priority_groups = BTreeMap::<Reverse<i32>, Vec<&TargetConfig>>::new();
+        // (tier_total, tier_quota_exhausted) per priority tier for TierQuotaSpillover.
+        let mut tier_quota_stats = BTreeMap::<Reverse<i32>, (usize, usize)>::new();
         let now_unix_ms = chrono::Utc::now().timestamp_millis();
         let inner = state.inner.lock();
         for target in targets {
@@ -865,21 +882,33 @@ impl RouteAttemptPolicy {
                     provider_id,
                     model_id,
                 } => {
-                    // 已禁用、凭据失效、额度守护暂停或账号挂起的 Provider 不参与调度——
-                    // 均为持久化资格状态，不进入瞬态冷却探活。
-                    if snapshot.disabled_providers.contains(provider_id.as_str())
-                        || snapshot
-                            .credential_invalid_providers
-                            .contains(provider_id.as_str())
-                        || snapshot
-                            .allowance_suspended_providers
-                            .contains(provider_id.as_str())
+                    let manually_disabled =
+                        snapshot.disabled_providers.contains(provider_id.as_str());
+                    let quota_exhausted = snapshot
+                        .allowance_suspended_providers
+                        .contains(provider_id.as_str())
                         || snapshot.model_allowance_suspended(
                             &key,
                             provider_id.as_str(),
                             model_id.as_str(),
                             now_unix_ms,
-                        )
+                        );
+                    if !manually_disabled {
+                        let entry = tier_quota_stats
+                            .entry(Reverse(target.priority))
+                            .or_insert((0, 0));
+                        entry.0 += 1;
+                        if quota_exhausted {
+                            entry.1 += 1;
+                        }
+                    }
+                    // 已禁用、凭据失效、额度守护暂停或账号挂起的 Provider 不参与调度——
+                    // 均为持久化资格状态，不进入瞬态冷却探活。
+                    if manually_disabled
+                        || snapshot
+                            .credential_invalid_providers
+                            .contains(provider_id.as_str())
+                        || quota_exhausted
                         || snapshot
                             .account_held_providers
                             .contains(provider_id.as_str())
@@ -888,6 +917,10 @@ impl RouteAttemptPolicy {
                     }
                 }
                 TargetDestination::WorkerEngine { .. } => {
+                    let entry = tier_quota_stats
+                        .entry(Reverse(target.priority))
+                        .or_insert((0, 0));
+                    entry.0 += 1;
                     if !snapshot
                         .worker_targets
                         .get(&key)
@@ -917,6 +950,28 @@ impl RouteAttemptPolicy {
         let strategy = strategy
             .parse::<RouteSelectionStrategy>()
             .unwrap_or_default();
+        let threshold_pct = crate::daily_token_quota::normalize_spillover_threshold(
+            snapshot.spillover_threshold_percent,
+        );
+        let mut sticky_priorities = HashSet::<i32>::new();
+        let mut active_priority: Option<i32> = None;
+        if strategy == RouteSelectionStrategy::TierQuotaSpillover {
+            for (Reverse(priority), (total, exhausted)) in &tier_quota_stats {
+                let spilled = *total > 0
+                    && (*exhausted as u64).saturating_mul(100)
+                        >= (*total as u64).saturating_mul(u64::from(threshold_pct));
+                if spilled {
+                    sticky_priorities.insert(*priority);
+                } else {
+                    active_priority = Some(*priority);
+                    break;
+                }
+            }
+        }
+        let all_tiers_spilled = strategy == RouteSelectionStrategy::TierQuotaSpillover
+            && active_priority.is_none()
+            && !sticky_priorities.is_empty();
+
         let purpose = context.purpose;
         let mut ordered = Vec::with_capacity(targets.len());
         for group in priority_groups.into_values() {
@@ -928,6 +983,17 @@ impl RouteAttemptPolicy {
                     .is_worker()
                     .then(|| snapshot.worker_targets.get(&key).cloned())
                     .flatten();
+                let spillover_role = if strategy != RouteSelectionStrategy::TierQuotaSpillover
+                    || all_tiers_spilled
+                {
+                    SpilloverRole::Active
+                } else if active_priority == Some(target.priority) {
+                    SpilloverRole::Active
+                } else if sticky_priorities.contains(&target.priority) {
+                    SpilloverRole::Sticky
+                } else {
+                    SpilloverRole::Standby
+                };
                 RouteCandidate {
                     target: to_selected(
                         target,
@@ -936,6 +1002,7 @@ impl RouteAttemptPolicy {
                     traffic: traffic_score(purpose, target_snapshot, weights),
                     latency: target_snapshot.and_then(|item| latency_score(purpose, item)),
                     worker_state,
+                    spillover_role,
                     key,
                 }
             }));
@@ -951,6 +1018,7 @@ impl RouteAttemptPolicy {
             current_exception: false,
             preferred,
             preferred_source,
+            all_tiers_spilled,
         }
     }
 
@@ -1200,12 +1268,47 @@ impl RouteAttemptPolicy {
                     .targets
                     .get(&right.key)
                     .map_or_else(TargetLoad::default, |item| item.load);
-                let affinity = (preferred == Some(right.key.as_str()))
-                    .cmp(&(preferred == Some(left.key.as_str())));
+                let left_is_preferred = preferred == Some(left.key.as_str());
+                let right_is_preferred = preferred == Some(right.key.as_str());
                 let left_warm = left.worker_state.as_ref().is_some_and(|w| w.warm_loaded);
                 let right_warm = right.worker_state.as_ref().is_some_and(|w| w.warm_loaded);
-                affinity
-                    .then_with(|| right.target.priority.cmp(&left.target.priority))
+                let tier_ordering = if self.strategy == RouteSelectionStrategy::TierQuotaSpillover {
+                    let is_session_or_cache = matches!(
+                        self.preferred_source,
+                        Some("conversation_affinity" | "cache_affinity")
+                    );
+                    let left_sticky_affinity = left_is_preferred
+                        && (self.all_tiers_spilled
+                            || (is_session_or_cache
+                                && matches!(
+                                    left.spillover_role,
+                                    SpilloverRole::Active | SpilloverRole::Sticky
+                                )));
+                    let right_sticky_affinity = right_is_preferred
+                        && (self.all_tiers_spilled
+                            || (is_session_or_cache
+                                && matches!(
+                                    right.spillover_role,
+                                    SpilloverRole::Active | SpilloverRole::Sticky
+                                )));
+                    right_sticky_affinity
+                        .cmp(&left_sticky_affinity)
+                        .then_with(|| left.spillover_role.cmp(&right.spillover_role))
+                        .then_with(|| {
+                            if left.spillover_role == SpilloverRole::Standby {
+                                right.target.priority.cmp(&left.target.priority)
+                            } else {
+                                // Active tier, merged Sticky tiers, or all-tiers-spilled global pool:
+                                // treat targets in the same role as one load-balanced pool.
+                                std::cmp::Ordering::Equal
+                            }
+                        })
+                } else {
+                    right_is_preferred
+                        .cmp(&left_is_preferred)
+                        .then_with(|| right.target.priority.cmp(&left.target.priority))
+                };
+                tier_ordering
                     .then_with(|| {
                         if latency {
                             right
@@ -1739,6 +1842,52 @@ fn to_selected(
         thinking_level_map: target.thinking_level_map.clone(),
         pricing,
     }
+}
+
+/// Integration-test helper for driving `RouteAttemptPolicy` under `tier_quota_spillover`
+/// without compiling the full crate unit-test binary.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn test_pick_tier_quota_spillover(
+    targets: &[TargetConfig],
+    allowance_suspended_providers: HashSet<String>,
+    spillover_threshold_percent: Option<u8>,
+    conversation_affinity_provider_model: Option<(&str, &str)>,
+    cache_affinity_provider_model: Option<(&str, &str)>,
+    state: RoutePolicyState,
+    now_ms: u64,
+) -> Option<(String, i32)> {
+    let snapshot = RouteSchedulingSnapshot {
+        allowance_suspended_providers,
+        spillover_threshold_percent,
+        ..Default::default()
+    };
+    let context = RouteAttemptContext {
+        cooldown: CooldownAttempts::default(),
+        principal: "test-user".to_owned(),
+        route_id: "route-spillover".to_owned(),
+        purpose: RoutePurpose::Inference,
+        conversation: conversation_affinity_provider_model
+            .map(|_| ConversationIdentity::GenerationParent("resp_prev_1".to_owned())),
+        conversation_affinity_target: conversation_affinity_provider_model
+            .map(|(p, m)| target_key(p, m)),
+        cache_affinity_target: cache_affinity_provider_model.map(|(p, m)| target_key(p, m)),
+        estimated_uncached_input_tokens: 0,
+        now_ms,
+        worker_reservation: WorkerReservationSlot::default(),
+    };
+    let mut policy = RouteAttemptPolicy::new(
+        "tier_quota_spillover",
+        targets,
+        context,
+        &snapshot,
+        state,
+    );
+    let picked = policy.next_healthy()?;
+    Some((
+        picked.provider_id()?.as_str().to_owned(),
+        picked.priority,
+    ))
 }
 
 #[cfg(test)]
@@ -3904,5 +4053,308 @@ mod tests {
             cache_policy.affinity_hit_for("p2:model"),
             Some("cache_affinity")
         );
+    }
+
+    #[test]
+    fn tier_quota_spillover_stays_in_tier1_below_threshold() {
+        let targets = vec![
+            target("t1_1", 100),
+            target("t1_2", 100),
+            target("t1_3", 100),
+            target("t1_4", 100),
+            target("t1_5", 100),
+            target("t2_1", 50),
+            target("t2_2", 50),
+        ];
+        // 2 of 5 exhausted = 40% < 50% -> must stay in Tier 1
+        let snapshot = RouteSchedulingSnapshot {
+            allowance_suspended_providers: ["t1_1", "t1_2"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ..Default::default()
+        };
+        let state = RoutePolicyState::default();
+        let mut policy = RouteAttemptPolicy::new(
+            "tier_quota_spillover",
+            &targets,
+            context(1_000),
+            &snapshot,
+            state,
+        );
+        let picked = policy.next_healthy().expect("should pick tier 1 target");
+        assert_eq!(picked.priority, 100);
+        assert!(picked.provider_id().unwrap().as_str().starts_with("t1_"));
+    }
+
+    #[test]
+    fn tier_quota_spillover_5_of_3_spills_new_traffic_while_preserving_session_and_cache_affinity() {
+        let targets = vec![
+            target("t1_1", 100),
+            target("t1_2", 100),
+            target("t1_3", 100),
+            target("t1_4", 100),
+            target("t1_5", 100),
+            target("t2_1", 50),
+            target("t2_2", 50),
+            target("t2_3", 50),
+        ];
+        // 3 of 5 exhausted = 60% >= 50% -> Tier 1 spills to Tier 2
+        let snapshot = RouteSchedulingSnapshot {
+            allowance_suspended_providers: ["t1_1", "t1_2", "t1_3"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ..Default::default()
+        };
+        let state = RoutePolicyState::default();
+
+        // 1) New concurrent requests (no affinity) go to Tier 2 and spread across Tier 2
+        let mut p_new_1 = RouteAttemptPolicy::new(
+            "tier_quota_spillover",
+            &targets,
+            context(1_000),
+            &snapshot,
+            state.clone(),
+        );
+        let first_new = p_new_1.next_healthy().expect("new req 1");
+        assert_eq!(first_new.priority, 50);
+
+        let mut p_new_2 = RouteAttemptPolicy::new(
+            "tier_quota_spillover",
+            &targets,
+            context(1_001),
+            &snapshot,
+            state.clone(),
+        );
+        let second_new = p_new_2.next_healthy().expect("new req 2");
+        assert_eq!(second_new.priority, 50);
+        assert_ne!(
+            first_new.provider_id().unwrap().as_str(),
+            second_new.provider_id().unwrap().as_str(),
+            "Tier 2 must load-balance concurrent requests"
+        );
+
+        // 2) Ongoing conversation_affinity on remaining Tier 1 target t1_4 stays on t1_4
+        let mut conv_ctx = context(1_002);
+        conv_ctx.conversation = Some(ConversationIdentity::PromptCacheKey("conv-keep-t1".into()));
+        conv_ctx.conversation_affinity_target = Some(target_key("t1_4", "model"));
+        let mut p_conv = RouteAttemptPolicy::new(
+            "tier_quota_spillover",
+            &targets,
+            conv_ctx,
+            &snapshot,
+            state.clone(),
+        );
+        let picked_conv = p_conv.next_healthy().expect("sticky conversation target");
+        assert_eq!(picked_conv.provider_id().unwrap().as_str(), "t1_4");
+
+        // 3) Branched session hitting prompt cache on remaining Tier 1 target t1_5 stays on t1_5
+        let mut cache_ctx = context(1_003);
+        cache_ctx.cache_affinity_target = Some(target_key("t1_5", "model"));
+        let mut p_cache = RouteAttemptPolicy::new(
+            "tier_quota_spillover",
+            &targets,
+            cache_ctx,
+            &snapshot,
+            state.clone(),
+        );
+        let picked_cache = p_cache.next_healthy().expect("sticky cache-affinity target");
+        assert_eq!(picked_cache.provider_id().unwrap().as_str(), "t1_5");
+
+        // 4) Session whose affinity target t1_1 is exhausted moves cleanly to Tier 2
+        let mut exhausted_ctx = context(1_004);
+        exhausted_ctx.cache_affinity_target = Some(target_key("t1_1", "model"));
+        let mut p_moved = RouteAttemptPolicy::new(
+            "tier_quota_spillover",
+            &targets,
+            exhausted_ctx,
+            &snapshot,
+            state,
+        );
+        let picked_moved = p_moved.next_healthy().expect("moved target");
+        assert_eq!(picked_moved.priority, 50);
+    }
+
+    #[test]
+    fn tier_quota_spillover_exact_50_percent_4_of_2_triggers_spillover() {
+        let targets = vec![
+            target("t1_1", 100),
+            target("t1_2", 100),
+            target("t1_3", 100),
+            target("t1_4", 100),
+            target("t2_1", 50),
+        ];
+        // 2 of 4 = 50% >= 50% -> must trigger spillover
+        let snapshot = RouteSchedulingSnapshot {
+            allowance_suspended_providers: ["t1_1", "t1_2"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ..Default::default()
+        };
+        let mut policy = RouteAttemptPolicy::new(
+            "tier_quota_spillover",
+            &targets,
+            context(1_000),
+            &snapshot,
+            RoutePolicyState::default(),
+        );
+        let picked = policy.next_healthy().expect("should spill to tier 2");
+        assert_eq!(picked.provider_id().unwrap().as_str(), "t2_1");
+    }
+
+    #[test]
+    fn tier_quota_spillover_cascades_and_merges_tier1_and_tier2_into_sticky_pool() {
+        let targets = vec![
+            target("t1_1", 100),
+            target("t1_2", 100),
+            target("t1_3", 100),
+            target("t1_4", 100),
+            target("t2_1", 50),
+            target("t2_2", 50),
+            target("t2_3", 50),
+            target("t2_4", 50),
+            target("t3_1", 10),
+            target("t3_2", 10),
+        ];
+        // Both Tier 1 (2/4) and Tier 2 (2/4) reached >= 50% -> Tier 1 + Tier 2 merge as Sticky, Tier 3 is Active
+        let snapshot = RouteSchedulingSnapshot {
+            allowance_suspended_providers: ["t1_1", "t1_2", "t2_1", "t2_2"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ..Default::default()
+        };
+        let state = RoutePolicyState::default();
+
+        // New request goes to Tier 3
+        let mut p_new = RouteAttemptPolicy::new(
+            "tier_quota_spillover",
+            &targets,
+            context(1_000),
+            &snapshot,
+            state.clone(),
+        );
+        assert_eq!(p_new.next_healthy().unwrap().priority, 10);
+
+        // Sticky session on Tier 1 stays on Tier 1
+        let mut t1_ctx = context(1_001);
+        t1_ctx.cache_affinity_target = Some(target_key("t1_3", "model"));
+        let mut p_t1 = RouteAttemptPolicy::new(
+            "tier_quota_spillover",
+            &targets,
+            t1_ctx,
+            &snapshot,
+            state.clone(),
+        );
+        assert_eq!(p_t1.next_healthy().unwrap().provider_id().unwrap().as_str(), "t1_3");
+
+        // Sticky session on Tier 2 stays on Tier 2
+        let mut t2_ctx = context(1_002);
+        t2_ctx.cache_affinity_target = Some(target_key("t2_4", "model"));
+        let mut p_t2 = RouteAttemptPolicy::new(
+            "tier_quota_spillover",
+            &targets,
+            t2_ctx,
+            &snapshot,
+            state,
+        );
+        assert_eq!(p_t2.next_healthy().unwrap().provider_id().unwrap().as_str(), "t2_4");
+    }
+
+    #[test]
+    fn tier_quota_spillover_all_tiers_exhausted_falls_back_to_global_load_balance() {
+        let targets = vec![
+            target("t1_dead", 100),
+            target("t1_alive", 100),
+            target("t2_dead", 50),
+            target("t2_alive", 50),
+        ];
+        // Both Tier 1 (1/2 = 50%) and Tier 2 (1/2 = 50%) spilled -> global load balance across all remaining targets
+        let snapshot = RouteSchedulingSnapshot {
+            allowance_suspended_providers: ["t1_dead", "t2_dead"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ..Default::default()
+        };
+        let state = RoutePolicyState::default();
+
+        let mut p1 = RouteAttemptPolicy::new(
+            "tier_quota_spillover",
+            &targets,
+            context(1_000),
+            &snapshot,
+            state.clone(),
+        );
+        let first = p1.next_healthy().expect("first");
+
+        let mut p2 = RouteAttemptPolicy::new(
+            "tier_quota_spillover",
+            &targets,
+            context(1_001),
+            &snapshot,
+            state,
+        );
+        let second = p2.next_healthy().expect("second");
+
+        let picked_set: HashSet<&str> = [
+            first.provider_id().unwrap().as_str(),
+            second.provider_id().unwrap().as_str(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            picked_set,
+            HashSet::from(["t1_alive", "t2_alive"]),
+            "when all tiers reach threshold, concurrent traffic must load-balance across tiers"
+        );
+    }
+
+    #[test]
+    fn tier_quota_spillover_respects_custom_threshold() {
+        let targets = vec![
+            target("t1_1", 100),
+            target("t1_2", 100),
+            target("t1_3", 100),
+            target("t1_4", 100),
+            target("t2_1", 50),
+        ];
+        // Custom 75%: 2/4 (50%) does NOT spill
+        let snap_50 = RouteSchedulingSnapshot {
+            allowance_suspended_providers: ["t1_1", "t1_2"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            spillover_threshold_percent: Some(75),
+            ..Default::default()
+        };
+        let mut p_no_spill = RouteAttemptPolicy::new(
+            "tier_quota_spillover",
+            &targets,
+            context(1_000),
+            &snap_50,
+            RoutePolicyState::default(),
+        );
+        assert_eq!(p_no_spill.next_healthy().unwrap().priority, 100);
+
+        // Custom 75%: 3/4 (75%) DOES spill
+        let snap_75 = RouteSchedulingSnapshot {
+            allowance_suspended_providers: ["t1_1", "t1_2", "t1_3"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            spillover_threshold_percent: Some(75),
+            ..Default::default()
+        };
+        let mut p_spill = RouteAttemptPolicy::new(
+            "tier_quota_spillover",
+            &targets,
+            context(1_001),
+            &snap_75,
+            RoutePolicyState::default(),
+        );
+        assert_eq!(p_spill.next_healthy().unwrap().priority, 50);
     }
 }

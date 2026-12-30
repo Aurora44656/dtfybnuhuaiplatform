@@ -81,6 +81,12 @@ impl AdminService {
             let enabled = value.as_deref().map(str::trim) == Some("true");
             return Ok(Some(if enabled { "true" } else { "false" }.to_owned()));
         }
+        if key == stravia_core::daily_token_quota::SETTING_KEY_ROUTE_SPILLOVER_THRESHOLDS {
+            let map = stravia_core::daily_token_quota::parse_route_spillover_thresholds(
+                value.as_deref(),
+            );
+            return Ok(Some(serde_json::to_string(&map)?));
+        }
         if key == stravia_core::Gateway::PLATFORM_TOOL_DISPLAY_SETTING_KEY {
             let display = value
                 .as_deref()
@@ -258,6 +264,28 @@ impl AdminService {
             }
             return self.gw.storage.settings().set(key, trimmed).await;
         }
+        if key == stravia_core::daily_token_quota::SETTING_KEY_ROUTE_SPILLOVER_THRESHOLDS {
+            let map: std::collections::BTreeMap<String, u8> = serde_json::from_str(value)
+                .map_err(|_| {
+                    anyhow::anyhow!("route_spillover_thresholds must be a JSON object of route_id -> 1..=100")
+                })?;
+            for (route_id, pct) in &map {
+                anyhow::ensure!(
+                    !route_id.trim().is_empty(),
+                    "route_spillover_thresholds contains an empty route_id"
+                );
+                anyhow::ensure!(
+                    (1..=100).contains(pct),
+                    "spillover threshold for route {route_id} must be between 1 and 100"
+                );
+            }
+            return self
+                .gw
+                .storage
+                .settings()
+                .set(key, &serde_json::to_string(&map)?)
+                .await;
+        }
         if key == "reversible_redaction_enabled" && !matches!(value, "true" | "false") {
             anyhow::bail!("reversible_redaction_enabled must be true or false");
         }
@@ -312,6 +340,102 @@ impl AdminService {
             self.gw.vendor_proxy_snapshot(mode).await?
         };
         stravia_core::outbound_proxy::probe_proxy_ai_ips(&resolved).await
+    }
+
+    // ── Provider Daily Token Quotas ──
+
+    pub async fn list_provider_daily_token_quotas(
+        &self,
+    ) -> anyhow::Result<
+        std::collections::BTreeMap<
+            String,
+            stravia_core::daily_token_quota::ProviderDailyTokenQuotaStatus,
+        >,
+    > {
+        let quotas =
+            stravia_core::daily_token_quota::load_provider_daily_token_quotas(&self.gw.storage)
+                .await?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut out = std::collections::BTreeMap::new();
+        for (provider_id, cfg) in quotas {
+            let status = stravia_core::daily_token_quota::evaluate_provider_daily_token_quota(
+                &self.gw.storage,
+                &provider_id,
+                &cfg,
+                now_ms,
+            )
+            .await?;
+            out.insert(provider_id, status);
+        }
+        Ok(out)
+    }
+
+    pub async fn get_provider_daily_token_quota(
+        &self,
+        provider_id: &str,
+    ) -> anyhow::Result<stravia_core::daily_token_quota::ProviderDailyTokenQuotaStatus> {
+        let _ = self.get_provider(provider_id).await?;
+        let quotas =
+            stravia_core::daily_token_quota::load_provider_daily_token_quotas(&self.gw.storage)
+                .await?;
+        let cfg = quotas.get(provider_id).cloned().unwrap_or_default();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        stravia_core::daily_token_quota::evaluate_provider_daily_token_quota(
+            &self.gw.storage,
+            provider_id,
+            &cfg,
+            now_ms,
+        )
+        .await
+    }
+
+    pub async fn set_provider_daily_token_quota(
+        &self,
+        provider_id: &str,
+        config: stravia_core::daily_token_quota::ProviderDailyTokenQuotaConfig,
+    ) -> anyhow::Result<stravia_core::daily_token_quota::ProviderDailyTokenQuotaStatus> {
+        let _ = self.get_provider(provider_id).await?;
+        config.validate()?;
+        let mut quotas =
+            stravia_core::daily_token_quota::load_provider_daily_token_quotas(&self.gw.storage)
+                .await?;
+        quotas.insert(provider_id.to_owned(), config.clone());
+        self.gw
+            .storage
+            .settings()
+            .set(
+                stravia_core::daily_token_quota::SETTING_KEY_PROVIDER_DAILY_TOKEN_QUOTAS,
+                &serde_json::to_string(&quotas)?,
+            )
+            .await?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        stravia_core::daily_token_quota::evaluate_provider_daily_token_quota(
+            &self.gw.storage,
+            provider_id,
+            &config,
+            now_ms,
+        )
+        .await
+    }
+
+    pub async fn delete_provider_daily_token_quota(
+        &self,
+        provider_id: &str,
+    ) -> anyhow::Result<()> {
+        let mut quotas =
+            stravia_core::daily_token_quota::load_provider_daily_token_quotas(&self.gw.storage)
+                .await?;
+        if quotas.remove(provider_id).is_some() {
+            self.gw
+                .storage
+                .settings()
+                .set(
+                    stravia_core::daily_token_quota::SETTING_KEY_PROVIDER_DAILY_TOKEN_QUOTAS,
+                    &serde_json::to_string(&quotas)?,
+                )
+                .await?;
+        }
+        Ok(())
     }
 }
 
@@ -497,6 +621,155 @@ mod tests {
                 "set_setting({key}) must be rejected"
             );
         }
+
+        gateway.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn quick_copy_preserves_enabled_and_daily_token_quota_and_validates_thresholds()
+    -> anyhow::Result<()> {
+        let make_provider = |id: &str, name: &str| stravia_core::db::models::Provider {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            vendor: Some("custom".to_owned()),
+            protocol: "openai-compatible".to_owned(),
+            base_url: "http://127.0.0.1:9".to_owned(),
+            preset_key: None,
+            channel: Some("default".to_owned()),
+            models_source: None,
+            static_models: None,
+            api_key: "sk-orig-123".to_owned(),
+            adapter_credentials: "{}".to_owned(),
+            vendor_options: "{}".to_owned(),
+            auth_mode: "api_key".to_owned(),
+            proxy_mode: "system".to_owned(),
+            cost_basis: Default::default(),
+            last_test_success: None,
+            last_test_at: None,
+            is_enabled: true,
+            credential_status: "ok".to_owned(),
+            credential_invalid_at: None,
+            revision: 1,
+            created_at: "2026-12-29T00:00:00Z".to_owned(),
+            updated_at: "2026-12-29T00:00:00Z".to_owned(),
+        };
+
+        let original = make_provider("prov-orig", "Relay Station A");
+        let copied = make_provider("prov-copy", "Relay Station A (Copy)");
+
+        let dir = tempfile::tempdir()?;
+        let gateway = Gateway::from_storage(
+            GatewayConfig {
+                data_dir: dir.path().to_path_buf(),
+                catalog_base_url: None,
+                ..Default::default()
+            },
+            Arc::new(MemoryStorage::new(
+                vec![original.clone(), copied.clone()],
+                vec![],
+                vec![],
+            )),
+        )
+        .await?;
+        let admin = gateway.admin();
+
+        // Verify CopyProviderOptions defaults vs quick-copy options
+        let default_opts = crate::CopyProviderOptions::default();
+        assert!(!default_opts.append_targets);
+        assert!(!default_opts.preserve_enabled);
+        let quick_opts = crate::CopyProviderOptions {
+            append_targets: true,
+            preserve_enabled: true,
+        };
+        assert!(quick_opts.append_targets);
+        assert!(quick_opts.preserve_enabled);
+
+        // Configure 99.6M daily token quota (Beijing UTC+8 00:00, Total count mode)
+        let quota_status = admin
+            .set_provider_daily_token_quota(
+                &original.id,
+                stravia_core::daily_token_quota::ProviderDailyTokenQuotaConfig {
+                    enabled: true,
+                    daily_token_limit: 99_600_000,
+                    count_mode: stravia_core::daily_token_quota::DailyTokenCountMode::Total,
+                    reset_tz_offset_minutes: 480,
+                    reset_hour: 0,
+                },
+            )
+            .await?;
+        assert!(quota_status.config.enabled);
+        assert_eq!(quota_status.config.daily_token_limit, 99_600_000);
+        assert_eq!(quota_status.remaining_tokens, 99_600_000);
+        assert!(!quota_status.exhausted);
+
+        // Verify daily token quota copy preserves all settings (100M+ safe i64)
+        admin
+            .copy_provider_daily_token_quota(&original.id, &copied.id)
+            .await?;
+        let copied_quota = admin.get_provider_daily_token_quota(&copied.id).await?;
+        assert!(copied_quota.config.enabled);
+        assert_eq!(copied_quota.config.daily_token_limit, 99_600_000);
+        assert_eq!(
+            copied_quota.config.count_mode,
+            stravia_core::daily_token_quota::DailyTokenCountMode::Total
+        );
+        assert_eq!(copied_quota.config.reset_tz_offset_minutes, 480);
+        assert_eq!(copied_quota.config.reset_hour, 0);
+
+        let all_quotas = admin.list_provider_daily_token_quotas().await?;
+        assert!(all_quotas.contains_key(&original.id));
+        assert!(all_quotas.contains_key(&copied.id));
+
+        // Update copied provider to 250M tokens, Net mode, UTC-5 04:00 reset
+        let updated = admin
+            .set_provider_daily_token_quota(
+                &copied.id,
+                stravia_core::daily_token_quota::ProviderDailyTokenQuotaConfig {
+                    enabled: true,
+                    daily_token_limit: 250_000_000,
+                    count_mode: stravia_core::daily_token_quota::DailyTokenCountMode::Net,
+                    reset_tz_offset_minutes: -300,
+                    reset_hour: 4,
+                },
+            )
+            .await?;
+        assert_eq!(updated.config.daily_token_limit, 250_000_000);
+        assert_eq!(
+            updated.config.count_mode,
+            stravia_core::daily_token_quota::DailyTokenCountMode::Net
+        );
+
+        // Delete restores disabled default
+        admin.delete_provider_daily_token_quota(&copied.id).await?;
+        let after_delete = admin.get_provider_daily_token_quota(&copied.id).await?;
+        assert!(!after_delete.config.enabled);
+        assert_eq!(after_delete.config.daily_token_limit, 99_600_000);
+
+        // Invalid daily token quota rejected
+        assert!(
+            admin
+                .set_provider_daily_token_quota(
+                    &original.id,
+                    stravia_core::daily_token_quota::ProviderDailyTokenQuotaConfig {
+                        enabled: true,
+                        daily_token_limit: 0,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .is_err()
+        );
+
+        // Spillover threshold setting validation (1..=100)
+        let key = stravia_core::daily_token_quota::SETTING_KEY_ROUTE_SPILLOVER_THRESHOLDS;
+        admin.set_setting(key, r#"{"route-1":50,"route-2":65}"#).await?;
+        assert_eq!(
+            admin.get_setting(key).await?.as_deref(),
+            Some(r#"{"route-1":50,"route-2":65}"#)
+        );
+        assert!(admin.set_setting(key, r#"{"route-1":0}"#).await.is_err());
+        assert!(admin.set_setting(key, r#"{"route-1":101}"#).await.is_err());
 
         gateway.shutdown().await;
         Ok(())

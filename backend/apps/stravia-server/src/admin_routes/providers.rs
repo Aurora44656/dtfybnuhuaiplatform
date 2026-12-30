@@ -339,6 +339,46 @@ pub(super) async fn preview_provider_configuration_handler(
     }
 }
 
+pub(super) async fn list_provider_daily_token_quotas_handler(
+    State(gw): State<Gateway>,
+) -> impl IntoResponse {
+    match gw.admin().list_provider_daily_token_quotas().await {
+        Ok(quotas) => Json(serde_json::json!({ "data": quotas })).into_response(),
+        Err(error) => err(error),
+    }
+}
+
+pub(super) async fn get_provider_daily_token_quota_handler(
+    State(gw): State<Gateway>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match gw.admin().get_provider_daily_token_quota(&id).await {
+        Ok(status) => Json(serde_json::json!({ "data": status })).into_response(),
+        Err(error) => err(error),
+    }
+}
+
+pub(super) async fn set_provider_daily_token_quota_handler(
+    State(gw): State<Gateway>,
+    Path(id): Path<String>,
+    Json(config): Json<stravia_core::daily_token_quota::ProviderDailyTokenQuotaConfig>,
+) -> impl IntoResponse {
+    match gw.admin().set_provider_daily_token_quota(&id, config).await {
+        Ok(status) => Json(serde_json::json!({ "data": status })).into_response(),
+        Err(error) => err(error),
+    }
+}
+
+pub(super) async fn delete_provider_daily_token_quota_handler(
+    State(gw): State<Gateway>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match gw.admin().delete_provider_daily_token_quota(&id).await {
+        Ok(()) => Json(serde_json::json!({ "data": { "deleted": true } })).into_response(),
+        Err(error) => err(error),
+    }
+}
+
 pub(super) async fn copy_provider_handler(
     State(gw): State<Gateway>,
     Path(id): Path<String>,

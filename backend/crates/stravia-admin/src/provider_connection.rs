@@ -1147,11 +1147,16 @@ impl AdminService {
                 original.effective_auth_mode() == "oauth",
             )
             .await?;
+        let target_enabled = if options.preserve_enabled {
+            original.is_enabled
+        } else {
+            false
+        };
         let copied = self
             .update_provider_record(
                 &copied.id,
                 UpdateProvider {
-                    is_enabled: Some(false),
+                    is_enabled: Some(target_enabled),
                     ..Default::default()
                 },
             )
@@ -1221,7 +1226,35 @@ impl AdminService {
                 .await?;
         }
 
+        // Preserve daily token quota settings if configured on the original provider.
+        let _ = self
+            .copy_provider_daily_token_quota(&original.id, &copied.id)
+            .await;
+
         Ok(copied)
+    }
+
+    pub(crate) async fn copy_provider_daily_token_quota(
+        &self,
+        source_provider_id: &str,
+        target_provider_id: &str,
+    ) -> anyhow::Result<()> {
+        let mut quotas =
+            stravia_core::daily_token_quota::load_provider_daily_token_quotas(&self.gw.storage)
+                .await?;
+        if let Some(orig_quota) = quotas.get(source_provider_id).cloned() {
+            quotas.insert(target_provider_id.to_owned(), orig_quota);
+            let encoded = serde_json::to_string(&quotas)?;
+            self.gw
+                .storage
+                .settings()
+                .set(
+                    stravia_core::daily_token_quota::SETTING_KEY_PROVIDER_DAILY_TOKEN_QUOTAS,
+                    &encoded,
+                )
+                .await?;
+        }
+        Ok(())
     }
 
     pub async fn update_provider(

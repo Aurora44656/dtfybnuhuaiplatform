@@ -101,6 +101,8 @@ mod vendor_auxiliary_tests;
 pub struct CopyProviderOptions {
     #[serde(default)]
     pub append_targets: bool,
+    #[serde(default)]
+    pub preserve_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -46,7 +46,7 @@ export type ProjectModel = Pick<
   modalities: ProviderModelModalities | null
 }
 
-export type RouteSelectionStrategy = 'traffic_equalization' | 'latency_preference'
+export type RouteSelectionStrategy = 'traffic_equalization' | 'latency_preference' | 'tier_quota_spillover'
 export const routePurposes = [
   'inference',
   'image_generation',

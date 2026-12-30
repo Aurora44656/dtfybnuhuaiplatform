@@ -10,6 +10,7 @@ pub mod connect_client_apply;
 pub use stravia_observation::content_store;
 mod content_upgrade;
 mod credential_mapping_upgrade;
+pub mod daily_token_quota;
 pub mod data_paths;
 pub mod db;
 pub mod error;
