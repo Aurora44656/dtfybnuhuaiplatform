@@ -116,7 +116,7 @@ $effect(() => {
 
 const allowanceEntry = $derived(view === 'allowance' ? allowance?.entry : undefined)
 const accountHold = $derived(allowanceEntry?.target.account_hold ?? provider?.account_hold)
-const suspension = $derived(allowanceEntry ? allowanceEntry.target.suspension : provider?.allowance_suspension)
+const suspension = $derived(allowanceEntry?.target.suspension ?? provider?.allowance_suspension)
 const legacyVerification = $derived.by(() => {
   const error = allowanceEntry?.snapshot?.error
   if (!accountHold && !allowanceEntry?.credentialInvalid && error?.category === 'verification_required') {
@@ -350,8 +350,8 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
               : 'w-full'} />
       {/if}
       {#if effectiveView === 'connection'}
-        <ProviderConnectionView {provider} onSaved={handleProviderSaved} />
         {#key provider.id}
+          <ProviderConnectionView {provider} onSaved={handleProviderSaved} />
           <ProviderDailyTokenQuotaCard providerId={provider.id} />
         {/key}
       {:else if effectiveView === 'cost'}

@@ -584,6 +584,7 @@ impl Gateway {
                 HashSet::new()
             }
         };
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let mut allowance_suspended = match self.storage.providers().allowance_suspended_provider_ids().await {
             Ok(ids) => ids,
             Err(error) => {
@@ -591,27 +592,21 @@ impl Gateway {
                 HashSet::new()
             }
         };
-        let daily_quotas = crate::daily_token_quota::load_provider_daily_token_quotas(&self.storage)
-            .await
-            .unwrap_or_default();
-        if !daily_quotas.is_empty() {
-            let now_ms = chrono::Utc::now().timestamp_millis();
-            for (provider_id, cfg) in &daily_quotas {
-                if !cfg.enabled || allowance_suspended.contains(provider_id) {
-                    continue;
-                }
-                if let Ok(status) = crate::daily_token_quota::evaluate_provider_daily_token_quota(
-                    &self.storage,
-                    provider_id,
-                    cfg,
-                    now_ms,
-                )
-                .await
-                    && status.exhausted
-                {
-                    allowance_suspended.insert(provider_id.clone());
-                }
+        let model_allowance_suspensions = match self.storage.providers().model_allowance_suspensions().await {
+            Ok(map) => map,
+            Err(error) => {
+                tracing::warn!(%error, "failed to load model allowance suspensions for available-only model filtering; ignoring suspensions");
+                std::sync::Arc::new(std::collections::HashMap::new())
             }
+        };
+        let exhausted_daily =
+            crate::daily_token_quota::evaluate_exhausted_provider_daily_token_quotas(
+                &self.storage,
+                now_ms,
+            )
+            .await;
+        for provider_id in exhausted_daily.into_keys() {
+            allowance_suspended.insert(provider_id);
         }
 
         let available_provider_ids: HashSet<String> = providers
@@ -673,8 +668,17 @@ impl Gateway {
                             .is_some_and(|id| available_worker_ids.contains(id.as_str()))
                     } else {
                         target
-                            .provider_id()
-                            .is_some_and(|id| available_provider_ids.contains(id.as_str()))
+                            .destination
+                            .as_provider()
+                            .is_some_and(|(provider_id, model_id)| {
+                                available_provider_ids.contains(provider_id.as_str())
+                                    && !crate::router::selector::model_allowance_is_suspended(
+                                        &model_allowance_suspensions,
+                                        provider_id.as_str(),
+                                        model_id.as_str(),
+                                        now_ms,
+                                    )
+                            })
                     }
                 })
             })

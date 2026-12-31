@@ -4660,3 +4660,159 @@ async fn polymorphic_models_http_api_bind_unbind_target_statuses_and_409_blocker
     gateway.shutdown().await;
     Ok(())
 }
+
+
+#[tokio::test]
+async fn daily_token_quota_exhaustion_surfaces_in_provider_dtos_and_target_statuses()
+-> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let gateway = Gateway::new(GatewayConfig {
+        data_dir: dir.path().to_path_buf(),
+        catalog_base_url: None,
+        ..Default::default()
+    })
+    .await?;
+    let app = create_unprotected_router(gateway.clone());
+
+    let provider = gateway
+        .storage
+        .providers()
+        .create(stravia_core::db::models::CreateProviderRecord {
+            name: "Daily Quota Provider".into(),
+            vendor: Some("custom".into()),
+            protocol: "openai-compatible".into(),
+            base_url: "http://127.0.0.1:9/v1".into(),
+            preset_key: None,
+            channel: Some("default".into()),
+            models_source: None,
+            static_models: None,
+            api_key: "sk-quota-test".into(),
+            adapter_credentials: "{}".into(),
+            vendor_options: "{}".into(),
+            auth_mode: "apikey".into(),
+            proxy_mode: "none".into(),
+        })
+        .await?;
+
+    gateway
+        .admin()
+        .create_manual_provider_model(
+            &provider.id,
+            "quota-model",
+            CreateManualProviderModel {
+                metadata: serde_json::json!({
+                    "id": "quota-model",
+                    "modalities": {"input": ["text"], "output": ["text"]}
+                }),
+                template_id: None,
+            },
+        )
+        .await?;
+
+    let create_route = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/models")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&serde_json::json!({
+                    "model_id": "quota-route",
+                    "purpose": "inference",
+                    "targets": [{
+                        "backend_kind": "provider",
+                        "provider_id": provider.id,
+                        "model": "quota-model"
+                    }]
+                }))?))?,
+        )
+        .await?;
+    assert!(create_route.status().is_success(), "create_route status: {}", create_route.status());
+
+    // Enable daily token quota of 1,000 tokens
+    gateway
+        .admin()
+        .set_provider_daily_token_quota(
+            &provider.id,
+            stravia_core::daily_token_quota::ProviderDailyTokenQuotaConfig {
+                enabled: true,
+                daily_token_limit: 1_000,
+                count_mode: stravia_core::daily_token_quota::DailyTokenCountMode::Total,
+                reset_tz_offset_minutes: 480,
+                reset_hour: 0,
+            },
+        )
+        .await?;
+
+    // Before usage: not suspended
+    let before_statuses = serde_json::to_value(
+        gateway
+            .admin()
+            .get_model_target_statuses("quota-route")
+            .await?,
+    )?;
+    assert_eq!(before_statuses[0]["allowance_suspended"], false);
+
+    // Seed 1,500 used tokens in the current daily window in SQLite stats_usage_buckets
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let bucket_start = (now_ms / 900_000) * 900_000;
+    let db_path = dir.path().join("db").join("gateway.db");
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display())).await?;
+    sqlx::query(
+        "INSERT INTO stats_usage_buckets (scope, identity, bucket_start, label, upstream_request_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, last_used_at)
+         VALUES ('provider', ?1, ?2, ?3, 1, 1000, 1, 500, 1, ?4)",
+    )
+    .bind(&provider.id)
+    .bind(bucket_start)
+    .bind(&provider.name)
+    .bind(now_ms)
+    .execute(&pool)
+    .await?;
+    pool.close().await;
+
+    // 1) Model target statuses must now report allowance_suspended = true
+    let after_statuses = serde_json::to_value(
+        gateway
+            .admin()
+            .get_model_target_statuses("quota-route")
+            .await?,
+    )?;
+    assert_eq!(after_statuses[0]["allowance_suspended"], true);
+
+    // 2) Provider list DTO must include synthesized allowance_suspension
+    let list_resp = app
+        .clone()
+        .oneshot(Request::get("/api/v1/providers").body(Body::empty())?)
+        .await?;
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(list_resp.into_body(), usize::MAX).await?)?;
+    let listed = list_json["data"]
+        .as_array()
+        .expect("providers array")
+        .iter()
+        .find(|p| p["id"] == provider.id)
+        .expect("listed provider");
+    assert_eq!(
+        listed["allowance_suspension"]["triggered_keys"],
+        serde_json::json!(["daily_token_quota"])
+    );
+    assert!(listed["allowance_suspension"]["earliest_reset_at"].is_i64());
+
+    // 3) Provider detail DTO must also include synthesized allowance_suspension
+    let detail_resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/providers/{}", provider.id)).body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(detail_resp.status(), StatusCode::OK);
+    let detail_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(detail_resp.into_body(), usize::MAX).await?)?;
+    assert_eq!(
+        detail_json["data"]["allowance_suspension"]["triggered_keys"],
+        serde_json::json!(["daily_token_quota"])
+    );
+    assert!(detail_json["data"]["allowance_suspension"]["earliest_reset_at"].is_i64());
+
+    gateway.shutdown().await;
+    Ok(())
+}

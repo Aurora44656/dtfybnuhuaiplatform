@@ -161,7 +161,14 @@ pub(crate) fn resolve_discovery_url(base_url: &str) -> Result<String, PluginErro
 }
 
 pub(crate) fn set_header(headers: &mut Fields, name: &str, value: String) {
-    headers.remove(name);
+    let existing: Vec<String> = headers
+        .iter()
+        .filter(|f| f.name.eq_ignore_ascii_case(name))
+        .map(|f| f.name.clone())
+        .collect();
+    for key in existing {
+        headers.remove(&key);
+    }
     headers.append(name, value.into_bytes());
 }
 
@@ -838,6 +845,26 @@ mod tests {
         assert_eq!(header_val(&codex_headers, "user-agent"), Some(CODEX_UA));
         assert_eq!(header_val(&codex_headers, "originator"), Some(CODEX_ORIGINATOR));
         assert_eq!(header_val(&codex_headers, "version"), Some(CODEX_CLIENT_VERSION));
+    }
+
+    #[test]
+    fn extra_headers_override_preset_headers_case_insensitively() {
+        let mut opts = BTreeMap::new();
+        opts.insert("userAgentPreset".into(), Value::String("codex".into()));
+        opts.insert(
+            "extraHeaders".into(),
+            Value::String(r#"{"User-Agent":"override-ua/2.0","Originator":"custom-orig"}"#.into()),
+        );
+        let provider = snapshot(opts);
+        let mut headers = Fields::new();
+        apply_auth_and_identity(&provider, OPENAI_CHAT_PROTOCOL, &mut headers);
+        let ua_count = headers
+            .iter()
+            .filter(|f| f.name.eq_ignore_ascii_case("user-agent"))
+            .count();
+        assert_eq!(ua_count, 1);
+        assert_eq!(header_val(&headers, "user-agent"), Some("override-ua/2.0"));
+        assert_eq!(header_val(&headers, "originator"), Some("custom-orig"));
     }
 
     #[test]

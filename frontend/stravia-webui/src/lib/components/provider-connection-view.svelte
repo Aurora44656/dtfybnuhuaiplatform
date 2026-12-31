@@ -313,34 +313,36 @@ async function testConnection(): Promise<void> {
         save()
       }}>
       <FormSection title={m.provider_connection_view_section_connection()}>
-        <!-- 表单列够宽（≥42rem）时名称与 Base URL 同行：名称取 16rem，地址占余下宽度。 -->
-        <Field.Group
-          class="@2xl/provider-form:grid @2xl/provider-form:grid-cols-[minmax(0,16rem)_minmax(0,1fr)] @2xl/provider-form:gap-x-6">
-          <Field.Field>
-            <Field.Label for="provider-name">{m.common_connection_name()}</Field.Label>
-            <Input id="provider-name" bind:value={draft.fields.name} required disabled={busy} oninput={nameChanged} />
-          </Field.Field>
-          <Field.Field data-invalid={baseUrlIssues.length > 0 || undefined}>
-            <Field.Label for="provider-base-url">{m.common_base_url()}</Field.Label>
-            <Input
-              id="provider-base-url"
-              class="font-technical"
-              bind:value={draft.fields.baseUrl}
-              type="url"
-              required={!supportsConfigValidation}
-              disabled={busy}
-              aria-invalid={baseUrlIssues.length > 0 || undefined}
-              oninput={() => configurationChanged()} />
-            <ProviderEndpointPreview
-              baseUrl={draft.fields.baseUrl}
-              protocol={provider.protocol}
-              protocolMode={typeof draft.fields.values.protocolMode === 'string' ? draft.fields.values.protocolMode : ''}
-              vendorId={vendorId}
-              channelId={provider.channel ?? ''} />
-            {#each baseUrlIssues as issue, index (`${issue.field}:${issue.code}:${index}`)}
-              <Field.Error>{resolvePluginText(issue.message, localeState.current)}</Field.Error>
-            {/each}
-          </Field.Field>
+        <!-- 表单列够宽（≥42rem）时名称与 Base URL 同行：独立纯 grid 容器，避免与下方 fieldset 混排在 flex↔grid 切换容器中触发布局塌陷。 -->
+        <Field.Group>
+          <div
+            class="grid w-full min-w-0 grid-cols-1 gap-5 @2xl/provider-form:grid-cols-[minmax(0,16rem)_minmax(0,1fr)] @2xl/provider-form:gap-x-6">
+            <Field.Field>
+              <Field.Label for="provider-name">{m.common_connection_name()}</Field.Label>
+              <Input id="provider-name" bind:value={draft.fields.name} required disabled={busy} oninput={nameChanged} />
+            </Field.Field>
+            <Field.Field data-invalid={baseUrlIssues.length > 0 || undefined}>
+              <Field.Label for="provider-base-url">{m.common_base_url()}</Field.Label>
+              <Input
+                id="provider-base-url"
+                class="font-technical"
+                bind:value={draft.fields.baseUrl}
+                type="url"
+                required={!supportsConfigValidation}
+                disabled={busy}
+                aria-invalid={baseUrlIssues.length > 0 || undefined}
+                oninput={() => configurationChanged()} />
+              <ProviderEndpointPreview
+                baseUrl={draft.fields.baseUrl}
+                protocol={provider.protocol}
+                protocolMode={typeof draft.fields.values.protocolMode === 'string' ? draft.fields.values.protocolMode : ''}
+                vendorId={vendorId}
+                channelId={provider.channel ?? ''} />
+              {#each baseUrlIssues as issue, index (`${issue.field}:${issue.code}:${index}`)}
+                <Field.Error>{resolvePluginText(issue.message, localeState.current)}</Field.Error>
+              {/each}
+            </Field.Field>
+          </div>
           {#if descriptor && channel}
             <ProviderConfigFields
               vendorId={descriptor.provider_id}
@@ -359,6 +361,7 @@ async function testConnection(): Promise<void> {
                 providerId={provider.id}
                 baseUrl={draft.fields.baseUrl || provider.base_url}
                 values={draft.fields.values}
+                proxyMode={draft.fields.proxyMode}
                 disabled={busy} />
             {/if}
           {/if}

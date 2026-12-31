@@ -57,10 +57,30 @@ async fn provider_value_with_plan(
         .admin()
         .configured_provider_credential_fields(&provider)
         .await?;
-    let allowance_suspension = gw
+    let mut allowance_suspension = gw
         .admin()
         .get_provider_allowance_suspension(&provider.id)
         .await?;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    if let Ok(quotas) =
+        stravia_core::daily_token_quota::load_provider_daily_token_quotas(&gw.storage).await
+        && let Some(cfg) = quotas.get(&provider.id)
+        && cfg.enabled
+        && let Ok(status) = stravia_core::daily_token_quota::evaluate_provider_daily_token_quota(
+            &gw.storage,
+            &provider.id,
+            cfg,
+            now_ms,
+        )
+        .await
+    {
+        allowance_suspension =
+            stravia_core::daily_token_quota::merge_daily_quota_into_allowance_suspension(
+                allowance_suspension,
+                &status,
+                now_ms,
+            );
+    }
     let account_hold = gw.admin().get_provider_account_hold(&provider.id).await?;
     let model_allowance_suspension = gw
         .admin()
@@ -104,6 +124,25 @@ pub(super) async fn list_providers(State(gw): State<Gateway>) -> impl IntoRespon
                 Ok(suspensions) => suspensions,
                 Err(error) => return err(error),
             };
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let exhausted_daily_quotas =
+                stravia_core::daily_token_quota::evaluate_exhausted_provider_daily_token_quotas(
+                    &gw.storage,
+                    now_ms,
+                )
+                .await;
+            for (provider_id, status) in &exhausted_daily_quotas {
+                let existing = suspensions.remove(provider_id);
+                if let Some(merged) =
+                    stravia_core::daily_token_quota::merge_daily_quota_into_allowance_suspension(
+                        existing,
+                        status,
+                        now_ms,
+                    )
+                {
+                    suspensions.insert(provider_id.clone(), merged);
+                }
+            }
             let mut account_holds = match admin.list_provider_account_holds(&provider_ids).await {
                 Ok(holds) => holds,
                 Err(error) => return err(error),

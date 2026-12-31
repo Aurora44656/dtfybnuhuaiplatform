@@ -753,3 +753,157 @@ BEGIN SELECT RAISE(ABORT, 'invalid Route configuration'); END",
     pool.close().await;
     Ok(())
 }
+
+
+#[test]
+fn merge_daily_quota_synthesizes_and_merges_allowance_suspension_e2e() {
+    use stravia_core::daily_token_quota::{
+        ProviderDailyTokenQuotaStatus, merge_daily_quota_into_allowance_suspension,
+    };
+    use stravia_core::db::models::AllowanceSuspension;
+
+    let exhausted = ProviderDailyTokenQuotaStatus {
+        provider_id: "p1".to_owned(),
+        config: ProviderDailyTokenQuotaConfig {
+            enabled: true,
+            daily_token_limit: 1000,
+            count_mode: DailyTokenCountMode::Total,
+            reset_tz_offset_minutes: 480,
+            reset_hour: 0,
+        },
+        used_tokens: 1500,
+        remaining_tokens: 0,
+        exhausted: true,
+        window_start_ms: 1_000,
+        reset_at_ms: 2_000,
+    };
+
+    let synthesized = merge_daily_quota_into_allowance_suspension(None, &exhausted, 1_500).expect("synthesized");
+    assert_eq!(synthesized.triggered_keys, vec!["daily_token_quota".to_owned()]);
+    assert_eq!(synthesized.earliest_reset_at, Some(2_000));
+
+    let existing = AllowanceSuspension {
+        suspended_at: "2026-12-30T00:00:00Z".to_owned(),
+        triggered_keys: vec!["upstream_quota".to_owned()],
+        earliest_reset_at: Some(5_000),
+    };
+    let merged = merge_daily_quota_into_allowance_suspension(Some(existing), &exhausted, 1_500).expect("merged");
+    assert_eq!(
+        merged.triggered_keys,
+        vec!["upstream_quota".to_owned(), "daily_token_quota".to_owned()]
+    );
+    assert_eq!(merged.earliest_reset_at, Some(2_000));
+}
+
+#[tokio::test]
+async fn filter_available_routes_excludes_model_allowance_suspended_targets() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let gateway = Gateway::new(GatewayConfig {
+        data_dir: dir.path().to_path_buf(),
+        catalog_base_url: None,
+        ..Default::default()
+    })
+    .await?;
+
+    let provider = gateway
+        .storage
+        .providers()
+        .create(stravia_core::db::models::CreateProviderRecord {
+            name: "Model Suspension Provider".into(),
+            vendor: Some("custom".into()),
+            protocol: "openai-compatible".into(),
+            base_url: "http://127.0.0.1:9/v1".into(),
+            preset_key: None,
+            channel: Some("default".into()),
+            models_source: None,
+            static_models: None,
+            api_key: "sk-test".into(),
+            adapter_credentials: "{}".into(),
+            vendor_options: "{}".into(),
+            auth_mode: "apikey".into(),
+            proxy_mode: "none".into(),
+        })
+        .await?;
+
+    for model_id in ["blocked-model", "healthy-model"] {
+        gateway
+            .storage
+            .provider_models()
+            .create(
+                stravia_core::provider_models::NewProviderModelRecord {
+                    provider_id: provider.id.clone(),
+                    model_id: model_id.into(),
+                    source_kind: stravia_core::provider_models::ProviderModelSourceKind::Manual,
+                    snapshot_state: stravia_core::provider_models::SnapshotState::Unregistered,
+                    source_metadata: None,
+                    metadata_source_provider_id: None,
+                    presence: stravia_core::provider_models::ProviderModelPresence::Present,
+                    selection_policy: stravia_core::provider_models::ProviderModelSelectionPolicy::Auto,
+                    metadata: stravia_core::provider_models::ProviderModelMetadata::bare(model_id),
+                },
+                None,
+            )
+            .await?;
+    }
+
+    let now = Utc::now();
+    let until_ms = (now + chrono::Duration::hours(1)).timestamp_millis();
+    gateway
+        .storage
+        .providers()
+        .record_model_allowance_suspension(
+            &provider.id,
+            "blocked-model",
+            now.timestamp_micros(),
+            until_ms,
+        )
+        .await?;
+
+    let make_route = |id: &str, target_model: &str| stravia_core::db::models::RouteConfig {
+        id: RouteKey::from(id.to_owned()),
+        model_id: stravia_core::db::identity::RouteId::from(id.to_owned()),
+        display_name: None,
+        purpose: Some(stravia_core::db::models::RoutePurpose::Inference),
+        web_search_bound: false,
+        default_thinking_level: None,
+        billing: None,
+        balance: "traffic_equalization".into(),
+        is_enabled: true,
+        created_at: now.to_rfc3339(),
+        supported_thinking_levels: Vec::new(),
+        context_window: None,
+        supports_image_input: false,
+        supports_remote_compaction: false,
+        targets: vec![TargetConfig {
+            id: TargetId::from(format!("tgt-{id}")),
+            model_id: RouteKey::from(id.to_owned()),
+            destination: TargetDestination::Model {
+                provider_id: ProviderId::from(provider.id.clone()),
+                model_id: UpstreamModelId::from(target_model.to_owned()),
+            },
+            enabled: true,
+            priority: 100,
+            first_token_timeout_ms: 30_000,
+            target_retry_budget: 0,
+            target_cooldown_ms: 10_000,
+            max_queue_wait_ms: None,
+            config_mode: TargetConfigMode::Custom,
+            created_at: now.to_rfc3339(),
+            thinking_level_map: Vec::new(),
+            model_name: None,
+            purpose_mismatch: false,
+            route_purposes: Vec::new(),
+        }],
+    };
+
+    let routes = vec![
+        make_route("route-blocked", "blocked-model"),
+        make_route("route-healthy", "healthy-model"),
+    ];
+    let filtered = gateway.filter_available_routes(routes).await;
+    let remaining_ids: Vec<&str> = filtered.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(remaining_ids, vec!["route-healthy"]);
+
+    gateway.shutdown().await;
+    Ok(())
+}

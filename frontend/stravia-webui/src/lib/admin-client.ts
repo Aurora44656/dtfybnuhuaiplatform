@@ -1453,6 +1453,7 @@ export interface CustomUaProbeRequest {
   custom_user_agent?: string | null
   extra_headers?: string | null
   web_search_mode?: string | null
+  proxy_mode?: string | null
   model: string
   tests?: CustomUaProbeKind[]
 }

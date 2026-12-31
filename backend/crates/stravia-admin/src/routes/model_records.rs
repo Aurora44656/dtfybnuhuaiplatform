@@ -189,19 +189,28 @@ impl RouteModule<'_> {
             .providers()
             .credential_invalid_provider_ids()
             .await?;
-        let allowance_suspended = self
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut allowance_suspended = self
             .gw
             .storage
             .providers()
             .allowance_suspended_provider_ids()
             .await?;
+        let exhausted_daily_quotas =
+            stravia_core::daily_token_quota::evaluate_exhausted_provider_daily_token_quotas(
+                &self.gw.storage,
+                now_ms,
+            )
+            .await;
+        for provider_id in exhausted_daily_quotas.into_keys() {
+            allowance_suspended.insert(provider_id);
+        }
         let model_allowance_suspensions = self
             .gw
             .storage
             .providers()
             .model_allowance_suspensions()
             .await?;
-        let now_ms = chrono::Utc::now().timestamp_millis();
         let mut provider_disabled_cache: BTreeMap<String, bool> = BTreeMap::new();
         let mut worker_runtime_cache: BTreeMap<
             String,

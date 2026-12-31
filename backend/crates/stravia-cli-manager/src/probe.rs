@@ -73,6 +73,9 @@ pub struct CustomUaProbeRequest {
     /// `"disabled"` | `"openai-responses"` | `"deepseek-responses"` | `"anthropic-messages"`
     #[serde(default)]
     pub web_search_mode: Option<String>,
+    /// `"system"` | `"none"` | `"proxy:<id>"`
+    #[serde(default)]
+    pub proxy_mode: Option<String>,
     pub model: String,
     #[serde(default)]
     pub tests: Vec<ProbeKind>,
@@ -848,6 +851,14 @@ pub async fn run_custom_ua_probe(
         if req.base_url.trim().is_empty() {
             req.base_url = saved.base_url.clone();
         }
+        if req
+            .proxy_mode
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            req.proxy_mode = Some(saved.proxy_mode.clone());
+        }
         let form_key_empty = req
             .api_key
             .as_deref()
@@ -948,9 +959,21 @@ pub async fn run_custom_ua_probe(
         req.tests
     };
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(PROBE_TIMEOUT_SECS))
-        .build()?;
+    let effective_proxy_mode = req
+        .proxy_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("system");
+    let resolved_proxy = gateway.vendor_proxy_snapshot(effective_proxy_mode).await?;
+    let configure_proxy = resolved_proxy.reqwest_client_config()?;
+    let mut client_builder = configure_proxy(
+        reqwest::Client::builder().timeout(Duration::from_secs(PROBE_TIMEOUT_SECS)),
+    );
+    if resolved_proxy.force_http1() {
+        client_builder = client_builder.http1_only();
+    }
+    let client = client_builder.build()?;
 
     let mut handles = Vec::with_capacity(tests.len());
     for kind in tests {

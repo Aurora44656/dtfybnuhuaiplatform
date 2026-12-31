@@ -524,6 +524,7 @@ function saveProvider(): void {
               <CustomUaCapabilityProbe
                 baseUrl={draft.fields.baseUrl}
                 values={draft.fields.values}
+                proxyMode={draft.fields.proxyMode}
                 disabled={draft.submitting} />
             {/if}
           </Field.Group>

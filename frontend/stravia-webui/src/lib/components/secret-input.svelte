@@ -3,7 +3,7 @@ import CheckIcon from '@lucide/svelte/icons/check'
 import CopyIcon from '@lucide/svelte/icons/copy'
 import EyeIcon from '@lucide/svelte/icons/eye'
 import EyeOffIcon from '@lucide/svelte/icons/eye-off'
-import type { ComponentProps, Snippet } from 'svelte'
+import { onDestroy, type ComponentProps, type Snippet } from 'svelte'
 import { toast } from 'svelte-sonner'
 
 import * as m from '#lib/paraglide/messages.js'
@@ -32,6 +32,10 @@ let {
 let revealed = $state(false)
 let copied = $state(false)
 let copyTimer: ReturnType<typeof setTimeout> | undefined
+
+onDestroy(() => {
+  if (copyTimer) clearTimeout(copyTimer)
+})
 
 const canCopy = $derived(copyable && typeof value === 'string' && value.length > 0)
 

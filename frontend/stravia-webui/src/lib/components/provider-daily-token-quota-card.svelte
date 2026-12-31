@@ -133,6 +133,8 @@ async function saveQuota(): Promise<void> {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['provider-daily-token-quotas'] }),
       queryClient.invalidateQueries({ queryKey: ['providers'] }),
+      queryClient.invalidateQueries({ queryKey: ['models'] }),
+      queryClient.invalidateQueries({ queryKey: ['model-target-statuses'] }),
     ])
     toast.success(m.providers_daily_token_quota_saved())
   } catch (error) {

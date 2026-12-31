@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::db::models::{StatsFilter, StatsOverview, StatsWindow};
+use crate::db::models::{AllowanceSuspension, StatsFilter, StatsOverview, StatsWindow};
 use crate::storage::DynStorage;
 
 /// Settings key storing `BTreeMap<provider_id, ProviderDailyTokenQuotaConfig>`.
@@ -236,6 +236,63 @@ pub async fn evaluate_provider_daily_token_quota(
     })
 }
 
+/// Evaluate all enabled provider daily token quotas and return only those currently exhausted.
+pub async fn evaluate_exhausted_provider_daily_token_quotas(
+    storage: &DynStorage,
+    now_ms: i64,
+) -> BTreeMap<String, ProviderDailyTokenQuotaStatus> {
+    let quotas = load_provider_daily_token_quotas(storage)
+        .await
+        .unwrap_or_default();
+    let mut exhausted = BTreeMap::new();
+    for (provider_id, cfg) in &quotas {
+        if !cfg.enabled {
+            continue;
+        }
+        if let Ok(status) =
+            evaluate_provider_daily_token_quota(storage, provider_id, cfg, now_ms).await
+            && status.exhausted
+        {
+            exhausted.insert(provider_id.clone(), status);
+        }
+    }
+    exhausted
+}
+
+/// Merge an exhausted daily token quota status into an optional upstream `AllowanceSuspension`
+/// for display in Admin DTOs (without mutating the upstream OAuth allowance suspension table).
+pub fn merge_daily_quota_into_allowance_suspension(
+    existing: Option<AllowanceSuspension>,
+    status: &ProviderDailyTokenQuotaStatus,
+    now_ms: i64,
+) -> Option<AllowanceSuspension> {
+    if !status.exhausted {
+        return existing;
+    }
+    match existing {
+        Some(mut susp) => {
+            if !susp.triggered_keys.iter().any(|k| k == "daily_token_quota") {
+                susp.triggered_keys.push("daily_token_quota".to_owned());
+            }
+            susp.earliest_reset_at = Some(match susp.earliest_reset_at {
+                Some(prev) => prev.min(status.reset_at_ms),
+                None => status.reset_at_ms,
+            });
+            Some(susp)
+        }
+        None => {
+            let suspended_at = chrono::DateTime::from_timestamp_millis(now_ms)
+                .unwrap_or_else(chrono::Utc::now)
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            Some(AllowanceSuspension {
+                suspended_at,
+                triggered_keys: vec!["daily_token_quota".to_owned()],
+                earliest_reset_at: Some(status.reset_at_ms),
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,5 +418,38 @@ mod tests {
         let mut invalid_hour = cfg;
         invalid_hour.reset_hour = 24;
         assert!(invalid_hour.validate().is_err());
+    }
+
+    #[test]
+    fn merge_daily_quota_synthesizes_and_merges_allowance_suspension() {
+        let now_ms = 1_798_600_000_000;
+        let reset_ms = now_ms + 3_600_000;
+        let status = ProviderDailyTokenQuotaStatus {
+            provider_id: "p1".into(),
+            config: ProviderDailyTokenQuotaConfig {
+                enabled: true,
+                daily_token_limit: 100,
+                ..Default::default()
+            },
+            used_tokens: 100,
+            remaining_tokens: 0,
+            exhausted: true,
+            window_start_ms: now_ms - 10_000,
+            reset_at_ms: reset_ms,
+        };
+        let synth = merge_daily_quota_into_allowance_suspension(None, &status, now_ms)
+            .expect("should synthesize suspension");
+        assert_eq!(synth.triggered_keys, vec!["daily_token_quota"]);
+        assert_eq!(synth.earliest_reset_at, Some(reset_ms));
+
+        let existing = AllowanceSuspension {
+            suspended_at: "2026-12-30T00:00:00.000Z".into(),
+            triggered_keys: vec!["upstream_5h".into()],
+            earliest_reset_at: Some(reset_ms + 7_200_000),
+        };
+        let merged = merge_daily_quota_into_allowance_suspension(Some(existing), &status, now_ms)
+            .expect("should merge suspension");
+        assert_eq!(merged.triggered_keys, vec!["upstream_5h", "daily_token_quota"]);
+        assert_eq!(merged.earliest_reset_at, Some(reset_ms));
     }
 }

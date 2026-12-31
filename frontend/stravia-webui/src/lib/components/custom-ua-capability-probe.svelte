@@ -16,10 +16,11 @@ interface Props {
   providerId?: string | null
   baseUrl: string
   values: Record<string, unknown>
+  proxyMode?: string | null
   disabled?: boolean
 }
 
-let { providerId = null, baseUrl, values, disabled = false }: Props = $props()
+let { providerId = null, baseUrl, values, proxyMode = null, disabled = false }: Props = $props()
 
 let modelInput = $state('')
 let selectedTests = $state<Record<CustomUaProbeKind, boolean>>({
@@ -135,6 +136,7 @@ async function runProbe(): Promise<void> {
       custom_user_agent: strVal('customUserAgent'),
       extra_headers: strVal('extraHeaders'),
       web_search_mode: strVal('webSearchMode') || 'disabled',
+      proxy_mode: proxyMode || null,
       model,
       tests,
     })
