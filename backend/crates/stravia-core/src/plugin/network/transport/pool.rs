@@ -51,6 +51,7 @@ pub struct ConnectOptions {
     pub shape_identity: Arc<str>,
     pub alpn: AlpnPreference,
     pub h2_settings: H2Settings,
+    pub connect_timeout: Option<Duration>,
 }
 
 type H1Sender = http1::SendRequest<RequestBody>;
@@ -346,9 +347,13 @@ impl Pool {
             let Route::Proxy(proxy) = &options.route else {
                 unreachable!()
             };
-            let (stream, authorization) =
-                connector::connect_http_forward(proxy, proxy_tls, options.resolver.as_ref())
-                    .await?;
+            let (stream, authorization) = connector::connect_http_forward_with_timeout(
+                proxy,
+                proxy_tls,
+                options.resolver.as_ref(),
+                options.connect_timeout,
+            )
+            .await?;
             (stream, authorization, None)
         } else if options.scheme == "https" {
             let config = target_tls.ok_or_else(|| {
@@ -365,24 +370,26 @@ impl Pool {
                     .retain(|protocol| protocol == b"http/1.1"),
                 AlpnPreference::Http2Only => config.alpn_protocols = vec![b"h2".to_vec()],
             }
-            let (stream, negotiated) = connector::connect_tls(
+            let (stream, negotiated) = connector::connect_tls_with_timeout(
                 &options.host,
                 options.port,
                 &options.route,
                 proxy_tls,
                 Arc::new(config),
                 options.resolver.as_ref(),
+                options.connect_timeout,
             )
             .await?;
             (stream, None, negotiated)
         } else {
             (
-                connector::connect(
+                connector::connect_with_timeout(
                     &options.host,
                     options.port,
                     &options.route,
                     proxy_tls,
                     options.resolver.as_ref(),
+                    options.connect_timeout,
                 )
                 .await?,
                 None,

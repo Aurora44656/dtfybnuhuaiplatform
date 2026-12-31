@@ -14,6 +14,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::Arc,
+    time::Duration,
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -72,10 +73,61 @@ async fn resolve(resolver: &dyn Resolver, host: &str, port: u16) -> io::Result<V
     Ok(addresses)
 }
 
-async fn dial(resolver: &dyn Resolver, host: &str, port: u16) -> io::Result<TcpStream> {
-    TcpStream::connect(resolve(resolver, host, port).await?.as_slice())
-        .await
-        .map_err(|e| stage(ErrorCategory::Connect, e))
+async fn dial(
+    resolver: &dyn Resolver,
+    host: &str,
+    port: u16,
+    connect_timeout: Option<Duration>,
+) -> io::Result<TcpStream> {
+    let Some(total_timeout) = connect_timeout else {
+        return TcpStream::connect(resolve(resolver, host, port).await?.as_slice())
+            .await
+            .map_err(|e| stage(ErrorCategory::Connect, e));
+    };
+
+    let deadline = tokio::time::Instant::now() + total_timeout;
+    let addresses = match tokio::time::timeout_at(deadline, resolve(resolver, host, port)).await {
+        Ok(res) => res?,
+        Err(_) => {
+            return Err(stage(
+                ErrorCategory::Connect,
+                io::Error::new(io::ErrorKind::TimedOut, "DNS/TCP connect timed out"),
+            ));
+        }
+    };
+
+    let mut last_err: Option<io::Error> = None;
+    let total_addrs = addresses.len();
+    for (idx, addr) in addresses.into_iter().enumerate() {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(stage(
+                ErrorCategory::Connect,
+                io::Error::new(io::ErrorKind::TimedOut, "TCP connect timed out"),
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let remaining_addrs = (total_addrs - idx) as u32;
+        let per_addr_timeout = if remaining_addrs <= 1 {
+            remaining
+        } else {
+            (remaining / remaining_addrs).max(Duration::from_millis(500).min(remaining))
+        };
+        match tokio::time::timeout(per_addr_timeout, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(e)) => last_err = Some(e),
+            Err(_) => {
+                last_err = Some(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "TCP connect timed out",
+                ));
+            }
+        }
+    }
+    Err(stage(
+        ErrorCategory::Connect,
+        last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "TCP connect timed out")),
+    ))
 }
 
 /// Routes compare and hash by their complete configuration, including credentials.
@@ -235,16 +287,26 @@ impl Proxy {
 /// value, and must be attached only to requests sent to this proxy, never to an
 /// origin or a redirected request on another route. This function does not
 /// select a route or apply bypass rules.
+#[allow(dead_code)]
 pub async fn connect_http_forward(
     proxy: &Proxy,
     proxy_tls: Option<Arc<ClientConfig>>,
     resolver: &dyn Resolver,
 ) -> io::Result<(BoxStream, Option<String>)> {
+    connect_http_forward_with_timeout(proxy, proxy_tls, resolver, None).await
+}
+
+pub async fn connect_http_forward_with_timeout(
+    proxy: &Proxy,
+    proxy_tls: Option<Arc<ClientConfig>>,
+    resolver: &dyn Resolver,
+    connect_timeout: Option<Duration>,
+) -> io::Result<(BoxStream, Option<String>)> {
     if !matches!(proxy.kind, ProxyKind::Http | ProxyKind::Https) {
         return Err(invalid("HTTP forwarding requires an HTTP or HTTPS proxy"));
     }
     let authorization = basic_authorization(proxy.credentials.as_ref())?;
-    let stream = connect_proxy(proxy, proxy_tls, resolver).await?;
+    let stream = connect_proxy(proxy, proxy_tls, resolver, connect_timeout).await?;
     Ok((stream, authorization))
 }
 
@@ -252,8 +314,9 @@ async fn connect_proxy(
     proxy: &Proxy,
     proxy_tls: Option<Arc<ClientConfig>>,
     resolver: &dyn Resolver,
+    connect_timeout: Option<Duration>,
 ) -> io::Result<BoxStream> {
-    let tcp = dial(resolver, &proxy.host, proxy.port).await?;
+    let tcp = dial(resolver, &proxy.host, proxy.port, connect_timeout).await?;
     match proxy.kind {
         ProxyKind::Https => {
             let config =
@@ -275,12 +338,24 @@ async fn connect_proxy(
 
 /// Dial a direct TCP connection or a tunnel through the explicitly selected
 /// proxy. HTTPS proxies require `proxy_tls`; other routes ignore it.
+#[allow(dead_code)]
 pub async fn connect(
     host: &str,
     port: u16,
     route: &Route,
     proxy_tls: Option<Arc<ClientConfig>>,
     resolver: &dyn Resolver,
+) -> io::Result<BoxStream> {
+    connect_with_timeout(host, port, route, proxy_tls, resolver, None).await
+}
+
+pub async fn connect_with_timeout(
+    host: &str,
+    port: u16,
+    route: &Route,
+    proxy_tls: Option<Arc<ClientConfig>>,
+    resolver: &dyn Resolver,
+    connect_timeout: Option<Duration>,
 ) -> io::Result<BoxStream> {
     if port == 0 {
         return Err(invalid("target port must be nonzero"));
@@ -294,9 +369,11 @@ pub async fn connect(
         Host::Ipv6(host) => host.to_string(),
     };
     match route {
-        Route::Direct => Ok(Box::new(dial(resolver, &target_host, port).await?)),
+        Route::Direct => Ok(Box::new(
+            dial(resolver, &target_host, port, connect_timeout).await?,
+        )),
         Route::Proxy(proxy) => {
-            let mut stream = connect_proxy(proxy, proxy_tls, resolver).await?;
+            let mut stream = connect_proxy(proxy, proxy_tls, resolver, connect_timeout).await?;
             match proxy.kind {
                 ProxyKind::Http | ProxyKind::Https => {
                     http_connect(&mut stream, &target, port, proxy.credentials.as_ref())
@@ -323,6 +400,7 @@ pub async fn connect(
 
 /// Dial the selected route, then establish TLS to the target using its own
 /// configuration and hostname. This also supports TLS nested inside HTTPS CONNECT.
+#[allow(dead_code)]
 pub async fn connect_tls(
     host: &str,
     port: u16,
@@ -331,6 +409,18 @@ pub async fn connect_tls(
     target_tls: Arc<ClientConfig>,
     resolver: &dyn Resolver,
 ) -> io::Result<(BoxStream, Option<Vec<u8>>)> {
+    connect_tls_with_timeout(host, port, route, proxy_tls, target_tls, resolver, None).await
+}
+
+pub async fn connect_tls_with_timeout(
+    host: &str,
+    port: u16,
+    route: &Route,
+    proxy_tls: Option<Arc<ClientConfig>>,
+    target_tls: Arc<ClientConfig>,
+    resolver: &dyn Resolver,
+    connect_timeout: Option<Duration>,
+) -> io::Result<(BoxStream, Option<Vec<u8>>)> {
     let target = parse_target(host)?;
     let name = match target {
         Host::Domain(name) => name,
@@ -338,7 +428,7 @@ pub async fn connect_tls(
         Host::Ipv6(ip) => ip.to_string(),
     };
     let name = server_name(&name)?;
-    let stream = connect(host, port, route, proxy_tls, resolver).await?;
+    let stream = connect_with_timeout(host, port, route, proxy_tls, resolver, connect_timeout).await?;
     let stream = TlsConnector::from(target_tls)
         .connect(name, stream)
         .await

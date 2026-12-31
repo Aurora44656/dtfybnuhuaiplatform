@@ -1226,9 +1226,12 @@ impl AdminService {
                 .await?;
         }
 
-        // Preserve daily token quota settings if configured on the original provider.
+        // Preserve daily token quota and connect timeout settings if configured on the original provider.
         let _ = self
             .copy_provider_daily_token_quota(&original.id, &copied.id)
+            .await;
+        let _ = self
+            .copy_provider_connect_timeout(&original.id, &copied.id)
             .await;
 
         Ok(copied)
@@ -1250,6 +1253,48 @@ impl AdminService {
                 .settings()
                 .set(
                     stravia_core::daily_token_quota::SETTING_KEY_PROVIDER_DAILY_TOKEN_QUOTAS,
+                    &encoded,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn copy_provider_connect_timeout(
+        &self,
+        source_provider_id: &str,
+        target_provider_id: &str,
+    ) -> anyhow::Result<()> {
+        let mut timeouts =
+            stravia_core::connect_timeout::load_provider_connect_timeouts(self.gw.storage.as_ref()).await;
+        if let Some(&orig_ms) = timeouts.get(source_provider_id) {
+            timeouts.insert(target_provider_id.to_owned(), orig_ms);
+            let encoded = serde_json::to_string(&timeouts)?;
+            self.gw
+                .storage
+                .settings()
+                .set(
+                    stravia_core::connect_timeout::SETTING_KEY_PROVIDER_CONNECT_TIMEOUTS_MS,
+                    &encoded,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn delete_provider_connect_timeout(
+        &self,
+        provider_id: &str,
+    ) -> anyhow::Result<()> {
+        let mut timeouts =
+            stravia_core::connect_timeout::load_provider_connect_timeouts(self.gw.storage.as_ref()).await;
+        if timeouts.remove(provider_id).is_some() {
+            let encoded = serde_json::to_string(&timeouts)?;
+            self.gw
+                .storage
+                .settings()
+                .set(
+                    stravia_core::connect_timeout::SETTING_KEY_PROVIDER_CONNECT_TIMEOUTS_MS,
                     &encoded,
                 )
                 .await?;
@@ -1535,6 +1580,9 @@ impl AdminService {
         self.gw.storage.providers().delete(id).await?;
         if let Err(error) = self.delete_provider_daily_token_quota(id).await {
             tracing::warn!(%error, provider_id = id, "failed to clean up daily token quota for deleted provider");
+        }
+        if let Err(error) = self.delete_provider_connect_timeout(id).await {
+            tracing::warn!(%error, provider_id = id, "failed to clean up connect timeout for deleted provider");
         }
         self.provider_allowance_state().notify_changed();
         routes.reload_cache().await?;

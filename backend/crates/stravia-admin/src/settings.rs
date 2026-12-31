@@ -87,6 +87,19 @@ impl AdminService {
             );
             return Ok(Some(serde_json::to_string(&map)?));
         }
+        if key == stravia_core::connect_timeout::SETTING_KEY_UPSTREAM_CONNECT_TIMEOUT_MS {
+            let ms = value
+                .as_deref()
+                .and_then(|raw| stravia_core::connect_timeout::parse_connect_timeout_ms(raw).ok())
+                .unwrap_or(stravia_core::connect_timeout::DEFAULT_UPSTREAM_CONNECT_TIMEOUT_MS);
+            return Ok(Some(ms.to_string()));
+        }
+        if key == stravia_core::connect_timeout::SETTING_KEY_PROVIDER_CONNECT_TIMEOUTS_MS {
+            let map = stravia_core::connect_timeout::parse_provider_connect_timeouts(
+                value.as_deref(),
+            );
+            return Ok(Some(serde_json::to_string(&map)?));
+        }
         if key == stravia_core::Gateway::PLATFORM_TOOL_DISPLAY_SETTING_KEY {
             let display = value
                 .as_deref()
@@ -279,6 +292,24 @@ impl AdminService {
                     "spillover threshold for route {route_id} must be between 1 and 100"
                 );
             }
+            return self
+                .gw
+                .storage
+                .settings()
+                .set(key, &serde_json::to_string(&map)?)
+                .await;
+        }
+        if key == stravia_core::connect_timeout::SETTING_KEY_UPSTREAM_CONNECT_TIMEOUT_MS {
+            let ms = stravia_core::connect_timeout::parse_connect_timeout_ms(value)?;
+            return self
+                .gw
+                .storage
+                .settings()
+                .set(key, &ms.to_string())
+                .await;
+        }
+        if key == stravia_core::connect_timeout::SETTING_KEY_PROVIDER_CONNECT_TIMEOUTS_MS {
+            let map = stravia_core::connect_timeout::parse_provider_connect_timeouts_strict(value)?;
             return self
                 .gw
                 .storage

@@ -45,6 +45,7 @@ async fn silent_peer_before_settings_fails_pending_response() -> anyhow::Result<
         version: HttpVersionPref::Http2,
         h2,
         omit_h2_content_length: false,
+            connect_timeout: None,
     };
     let transport = VendorTransport::new();
     let outcome = timeout(

@@ -95,6 +95,7 @@ async fn http1_reuses_only_matching_shape_revision_and_proxy_identity() {
             version: HttpVersionPref::Http1,
             h2: H2Settings::default(),
             omit_h2_content_length: false,
+            connect_timeout: None,
             resolver: Arc::new(SystemResolver),
         };
         let transport = VendorTransport::new();

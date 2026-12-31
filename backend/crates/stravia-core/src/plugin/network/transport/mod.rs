@@ -89,6 +89,7 @@ pub(crate) struct Route {
     pub version: HttpVersionPref,
     pub h2: H2Settings,
     pub omit_h2_content_length: bool,
+    pub connect_timeout: Option<std::time::Duration>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -449,6 +450,7 @@ impl VendorTransport {
                 shape_identity: route.shape_identity,
                 alpn,
                 h2_settings: route.h2,
+                connect_timeout: route.connect_timeout,
             })
             .await
             .map_err(|e| match connector::error_category(&e) {

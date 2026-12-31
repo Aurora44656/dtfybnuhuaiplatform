@@ -65,7 +65,7 @@ let codexForm = $state<CodexOptions>({
   reasoning_effort: '',
   web_search: 'disabled',
   wire_api: 'responses',
-  disable_response_storage: true,
+  disable_response_storage: false,
   approval_policy: '',
   sandbox_mode: '',
   write_auth_json: false,
@@ -676,10 +676,13 @@ function webSearchBadgeLabel(status: string): string {
               class="h-9 rounded-md border border-input bg-background px-3 text-sm"
               bind:value={codexForm.reasoning_effort}>
               <option value="">（不指定，沿用默认）</option>
+              <option value="none">none</option>
+              <option value="minimal">minimal</option>
               <option value="low">low</option>
               <option value="medium">medium</option>
               <option value="high">high</option>
               <option value="xhigh">xhigh</option>
+              <option value="max">max</option>
             </select>
           </label>
 
@@ -732,11 +735,6 @@ function webSearchBadgeLabel(status: string): string {
               <option value="danger-full-access">danger-full-access</option>
             </select>
           </label>
-        </div>
-
-        <div class="flex items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/20 p-3 text-xs">
-          <span>关闭服务端响应存储 (disable_response_storage，中转站强烈推荐开启)</span>
-          <Switch bind:checked={codexForm.disable_response_storage} />
         </div>
 
         <div class="flex items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/20 p-3 text-xs">

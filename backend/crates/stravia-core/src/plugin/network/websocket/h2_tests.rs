@@ -148,6 +148,7 @@ async fn tls_h2_extended_connect_exchanges_websocket_frames() {
             version: HttpVersionPref::Http2,
             h2: H2Settings::default(),
             omit_h2_content_length: false,
+            connect_timeout: None,
         };
         let url = Url::parse(&format!("wss://{address}/socket?test=1")).unwrap();
         let handshake = Handshake::new(&url, vec![Field {

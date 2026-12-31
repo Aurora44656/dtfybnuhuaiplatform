@@ -60,6 +60,79 @@ const providerDescriptorsQuery = createQuery(() => ({
   queryFn: admin.providers.descriptors,
 }))
 
+const globalConnectTimeoutQuery = createQuery(() => ({
+  queryKey: ['settings', 'upstream-connect-timeout'],
+  queryFn: admin.settings.upstreamConnectTimeoutMs,
+}))
+
+const providerConnectTimeoutsQuery = createQuery(() => ({
+  queryKey: ['settings', 'provider-connect-timeouts'],
+  queryFn: admin.settings.providerConnectTimeoutsMs,
+}))
+
+let providerTimeoutSecInput = $state('')
+let providerTimeoutSyncedFor = $state<string>()
+let providerTimeoutSaving = $state(false)
+let providerTimeoutError = $state('')
+
+$effect(() => {
+  const pid = provider.id
+  const map = providerConnectTimeoutsQuery.data
+  if (map === undefined) return
+  const signature = `${pid}:${map[pid] ?? 'inherit'}`
+  if (providerTimeoutSyncedFor !== signature) {
+    providerTimeoutSyncedFor = signature
+    providerTimeoutSecInput = map[pid] !== undefined ? String(Number((map[pid] / 1000).toFixed(3))) : ''
+    providerTimeoutError = ''
+  }
+})
+
+let globalConnectTimeoutLabel = $derived.by(() => {
+  const ms = globalConnectTimeoutQuery.data ?? 10000
+  return ms === 0 ? '系统默认' : `${Number((ms / 1000).toFixed(3))} 秒`
+})
+
+async function saveProviderConnectTimeout(clearOverride = false): Promise<void> {
+  if (providerTimeoutSaving) return
+  providerTimeoutError = ''
+  const currentMap = { ...(providerConnectTimeoutsQuery.data ?? {}) }
+  const raw = clearOverride ? '' : providerTimeoutSecInput.trim()
+  if (raw === '') {
+    delete currentMap[provider.id]
+  } else {
+    const sec = Number(raw)
+    if (!Number.isFinite(sec) || sec < 0) {
+      providerTimeoutError = '请输入有效秒数（留空继承全局，0 为系统默认，或 0.5 ~ 60 秒）'
+      return
+    }
+    const ms = Math.round(sec * 1000)
+    if (ms !== 0 && (ms < 500 || ms > 60000)) {
+      providerTimeoutError = '建连超时需为 0（系统默认）或 0.5 ~ 60 秒之间'
+      return
+    }
+    currentMap[provider.id] = ms
+  }
+  providerTimeoutSaving = true
+  try {
+    await admin.settings.saveProviderConnectTimeoutsMs(currentMap)
+    queryClient.setQueryData(['settings', 'provider-connect-timeouts'], currentMap)
+    const saved = currentMap[provider.id]
+    providerTimeoutSecInput = saved !== undefined ? String(Number((saved / 1000).toFixed(3))) : ''
+    providerTimeoutSyncedFor = `${provider.id}:${saved ?? 'inherit'}`
+    toast.success(
+      saved === undefined
+        ? '已恢复继承全局 TCP 建连超时'
+        : saved === 0
+          ? '已为该供应商关闭自定义建连超时（沿用系统默认）'
+          : `该供应商 TCP 建连超时已保存为 ${providerTimeoutSecInput} 秒`,
+    )
+  } catch (error) {
+    providerTimeoutError = localizeBackendErrorMessage(error)
+  } finally {
+    providerTimeoutSaving = false
+  }
+}
+
 const providerCredentialsQuery = createQuery(() => ({
   queryKey: ['provider-credentials', provider.id],
   queryFn: () => admin.providers.credentials(provider.id),
@@ -406,6 +479,50 @@ async function testConnection(): Promise<void> {
               ariaLabelledby={titleId}
               ariaDescribedby={descriptionId}
               onchange={proxyModeChanged} />
+          {/snippet}
+        </SettingRow>
+
+        <SettingRow
+          title="TCP 建连超时（秒）"
+          labelFor="provider-connect-timeout"
+          description={`单供应商独立覆盖（即时保存）。留空继承全局（当前：${globalConnectTimeoutLabel}）；设为 0 沿用系统默认；支持 0.5 ~ 60 秒（如 1.5、3）。`}
+          controlSize="setting">
+          {#snippet children()}
+            <div class="flex flex-col gap-1.5">
+              <div class="flex items-center gap-2">
+                <Input
+                  id="provider-connect-timeout"
+                  type="number"
+                  min="0"
+                  max="60"
+                  step="0.5"
+                  class="h-8 w-28 font-technical text-sm"
+                  placeholder={`继承 (${globalConnectTimeoutLabel})`}
+                  bind:value={providerTimeoutSecInput}
+                  disabled={providerTimeoutSaving || busy} />
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={providerTimeoutSaving || busy}
+                  onclick={() => void saveProviderConnectTimeout(false)}>
+                  {providerTimeoutSaving ? '保存中…' : '应用'}
+                </Button>
+                {#if providerConnectTimeoutsQuery.data?.[provider.id] !== undefined}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    disabled={providerTimeoutSaving || busy}
+                    onclick={() => void saveProviderConnectTimeout(true)}>
+                    恢复继承
+                  </Button>
+                {/if}
+              </div>
+              {#if providerTimeoutError}
+                <p class="text-xs text-destructive" role="alert">{providerTimeoutError}</p>
+              {/if}
+            </div>
           {/snippet}
         </SettingRow>
       </FormSection>

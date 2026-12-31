@@ -85,6 +85,7 @@ fn route() -> Route {
         version: HttpVersionPref::Http1,
         h2: H2Settings::default(),
         omit_h2_content_length: false,
+            connect_timeout: None,
     }
 }
 

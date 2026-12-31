@@ -28,6 +28,7 @@ fn route(version: HttpVersionPref) -> Route {
         version,
         h2: H2Settings::default(),
         omit_h2_content_length: false,
+            connect_timeout: None,
     }
 }
 

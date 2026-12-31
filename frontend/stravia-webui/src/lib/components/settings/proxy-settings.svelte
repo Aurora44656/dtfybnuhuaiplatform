@@ -4,7 +4,7 @@ import LocateFixedIcon from '@lucide/svelte/icons/locate-fixed'
 import MoreHorizontalIcon from '@lucide/svelte/icons/more-horizontal'
 import PlusIcon from '@lucide/svelte/icons/plus'
 import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert'
-import { createQuery } from '@tanstack/svelte-query'
+import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { createSettingWrite } from './setting-write.js'
 import { onDestroy } from 'svelte'
 import { toast } from 'svelte-sonner'
@@ -46,6 +46,50 @@ const systemProxyQuery = createQuery(() => ({
   queryKey: ['outbound-proxy-system'],
   queryFn: admin.settings.systemProxy,
 }))
+const queryClient = useQueryClient()
+const connectTimeoutQueryKey = ['settings', 'upstream-connect-timeout'] as const
+const connectTimeoutQuery = createQuery(() => ({
+  queryKey: connectTimeoutQueryKey,
+  queryFn: admin.settings.upstreamConnectTimeoutMs,
+}))
+let connectTimeoutSecInput = $state('10')
+let connectTimeoutInitialized = $state(false)
+let connectTimeoutSaving = $state(false)
+let connectTimeoutError = $state('')
+
+$effect(() => {
+  if (connectTimeoutQuery.data !== undefined && !connectTimeoutInitialized) {
+    connectTimeoutSecInput = String(Number((connectTimeoutQuery.data / 1000).toFixed(3)))
+    connectTimeoutInitialized = true
+  }
+})
+
+async function saveGlobalConnectTimeout(overrideSeconds?: number): Promise<void> {
+  if (connectTimeoutSaving) return
+  connectTimeoutError = ''
+  const raw = overrideSeconds !== undefined ? String(overrideSeconds) : connectTimeoutSecInput.trim()
+  const sec = Number(raw)
+  if (!raw || !Number.isFinite(sec) || sec < 0) {
+    connectTimeoutError = '请输入有效秒数（0 表示沿用系统默认，或 0.5 ~ 60 秒）'
+    return
+  }
+  const ms = Math.round(sec * 1000)
+  if (ms !== 0 && (ms < 500 || ms > 60000)) {
+    connectTimeoutError = '建连超时需为 0（系统默认）或 0.5 ~ 60 秒之间'
+    return
+  }
+  connectTimeoutSaving = true
+  try {
+    await admin.settings.saveUpstreamConnectTimeoutMs(ms)
+    connectTimeoutSecInput = String(Number((ms / 1000).toFixed(3)))
+    queryClient.setQueryData(connectTimeoutQueryKey, ms)
+    toast.success(ms === 0 ? '已切换为系统默认 TCP 建连超时' : `全局 TCP 建连超时已保存为 ${connectTimeoutSecInput} 秒`)
+  } catch (error) {
+    connectTimeoutError = localizeBackendErrorMessage(error)
+  } finally {
+    connectTimeoutSaving = false
+  }
+}
 
 let editorOpen = $state(false)
 let editingId = $state<string | null>(null)
@@ -443,6 +487,55 @@ async function confirmDelete(): Promise<void> {
         </div>
       {/each}
     {/if}
+
+    <div class="mt-2 rounded-lg border border-border/70 bg-muted/20 p-4">
+      <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+        <div class="space-y-1">
+          <p class="text-sm font-medium">上游 TCP 建连超时（全局默认）</p>
+          <p class="text-xs text-muted-foreground">
+            仅限制新建 TCP 连接（三次握手）耗时，不影响已复用连接及模型推理/首字等待。设为 0 则沿用操作系统默认（Windows 约 21 秒）；单个供应商可在「连接设置 → 网络」中单独覆盖。
+          </p>
+        </div>
+        <div class="flex shrink-0 items-center gap-2">
+          <Input
+            id="global-upstream-connect-timeout"
+            type="number"
+            min="0"
+            max="60"
+            step="0.5"
+            class="h-8 w-24 font-technical text-sm"
+            bind:value={connectTimeoutSecInput}
+            disabled={connectTimeoutSaving}
+            aria-label="上游 TCP 建连超时（秒）" />
+          <span class="text-xs text-muted-foreground">秒</span>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={connectTimeoutSaving}
+            onclick={() => void saveGlobalConnectTimeout()}>
+            {connectTimeoutSaving ? '保存中…' : '保存'}
+          </Button>
+        </div>
+      </div>
+      <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
+        <span class="text-xs text-muted-foreground">快捷预设：</span>
+        {#each [1.5, 3, 5, 10, 0] as preset (preset)}
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            class="h-6 px-2 text-xs font-technical"
+            disabled={connectTimeoutSaving}
+            onclick={() => void saveGlobalConnectTimeout(preset)}>
+            {preset === 0 ? '0s（系统默认）' : `${preset}s`}
+          </Button>
+        {/each}
+      </div>
+      {#if connectTimeoutError}
+        <p class="mt-2 text-xs text-destructive" role="alert">{connectTimeoutError}</p>
+      {/if}
+    </div>
   </div>
 </SettingsSection>
 

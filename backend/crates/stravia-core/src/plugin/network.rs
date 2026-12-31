@@ -281,6 +281,7 @@ pub(crate) struct VendorNetwork {
     send_admission: Option<crate::rpm::SendAdmission>,
     cookie_scope: Option<Arc<CookieScope>>,
     inline_media: Option<Arc<crate::media::inline_registry::InlineMediaRegistry>>,
+    connect_timeout: Option<Duration>,
 }
 
 enum CookieScope {
@@ -356,7 +357,13 @@ impl VendorNetwork {
             send_admission: None,
             cookie_scope: None,
             inline_media: None,
+            connect_timeout: None,
         }
+    }
+
+    pub(crate) fn with_connect_timeout(mut self, connect_timeout: Option<Duration>) -> Self {
+        self.connect_timeout = connect_timeout;
+        self
     }
 
     pub(crate) fn with_inline_media(
@@ -823,6 +830,7 @@ impl VendorNetwork {
                 version,
                 h2: shape.http2.clone(),
                 omit_h2_content_length: shape.http2_content_length == "omit",
+                connect_timeout: self.connect_timeout,
             },
         })
     }

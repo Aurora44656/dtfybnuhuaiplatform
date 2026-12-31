@@ -1350,6 +1350,11 @@ impl Gateway {
             None
         };
         operation.ensure_current()?;
+        let connect_timeout = crate::connect_timeout::resolve_effective_connect_timeout(
+            self.storage.as_ref(),
+            provider_id.as_deref(),
+        )
+        .await;
         let network = VendorNetwork::new(
             Arc::clone(&self.vendor_transport),
             super::network::VendorNetworkConfig {
@@ -1361,7 +1366,8 @@ impl Gateway {
             operation.clone(),
             context.cancellation.clone(),
             provider.protocol.clone(),
-        );
+        )
+        .with_connect_timeout(connect_timeout);
         let network = if let Some(sink) = context.operation_sink.clone() {
             network.with_operation_sink(Some(sink))
         } else {

@@ -124,6 +124,7 @@ async fn capture_request(omit_h2_content_length: bool) -> (Vec<Vec<u8>>, Vec<u8>
         h2: H2Settings::default(),
         resolver: Arc::new(SystemResolver),
         omit_h2_content_length,
+            connect_timeout: None,
     };
     let response = VendorTransport::new()
         .send(

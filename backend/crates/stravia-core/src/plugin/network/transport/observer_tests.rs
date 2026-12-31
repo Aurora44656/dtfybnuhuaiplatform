@@ -30,6 +30,7 @@ fn route(version: HttpVersionPref, h2: H2Settings) -> Route {
         version,
         h2,
         omit_h2_content_length: false,
+            connect_timeout: None,
     }
 }
 

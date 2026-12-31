@@ -967,9 +967,17 @@ pub async fn run_custom_ua_probe(
         .unwrap_or("system");
     let resolved_proxy = gateway.vendor_proxy_snapshot(effective_proxy_mode).await?;
     let configure_proxy = resolved_proxy.reqwest_client_config()?;
+    let connect_timeout = stravia_core::connect_timeout::resolve_effective_connect_timeout(
+        gateway.storage.as_ref(),
+        req.provider_id.as_deref(),
+    )
+    .await;
     let mut client_builder = configure_proxy(
         reqwest::Client::builder().timeout(Duration::from_secs(PROBE_TIMEOUT_SECS)),
     );
+    if let Some(ct) = connect_timeout {
+        client_builder = client_builder.connect_timeout(ct);
+    }
     if resolved_proxy.force_http1() {
         client_builder = client_builder.http1_only();
     }

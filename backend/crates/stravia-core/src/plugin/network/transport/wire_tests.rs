@@ -57,6 +57,7 @@ async fn two_transport_handshakes_preserve_disabled_resumption() {
             version: HttpVersionPref::Http1,
             h2: H2Settings::default(),
             omit_h2_content_length: false,
+            connect_timeout: None,
         };
         let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
         let server_tls = ServerConfig::builder_with_provider(provider)
@@ -167,6 +168,7 @@ async fn forced_http1_filters_shape_alpn_in_actual_clienthello() {
                 version: HttpVersionPref::Http1,
                 h2: H2Settings::default(),
                 omit_h2_content_length: false,
+            connect_timeout: None,
                 resolver: Arc::new(SystemResolver),
             };
             let request = tokio::spawn(async move {

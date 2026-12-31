@@ -1144,6 +1144,30 @@ export const admin = {
     systemProxy: () => request<SystemProxySummary>('GET', '/settings/outbound-proxy/system'),
     probeProxy: (input: ProxyIpProbeRequest) =>
       request<ProxyIpProbeResult>('POST', '/settings/outbound-proxy/probe', input),
+    upstreamConnectTimeoutMs: async (): Promise<number> => {
+      const value = await request<string | null>('GET', '/settings/upstream_connect_timeout_ms')
+      if (value === null) return 10000
+      const parsed = Number.parseInt(value, 10)
+      return Number.isFinite(parsed) && parsed >= 0 ? parsed : 10000
+    },
+    saveUpstreamConnectTimeoutMs: (ms: number) =>
+      request<void>('PUT', '/settings/upstream_connect_timeout_ms', { value: String(Math.round(ms)) }),
+    providerConnectTimeoutsMs: async (): Promise<Record<string, number>> => {
+      const value = await request<string | null>('GET', '/settings/provider_connect_timeouts_ms')
+      if (!value) return {}
+      try {
+        const parsed = JSON.parse(value) as Record<string, unknown>
+        const out: Record<string, number> = {}
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === 'number' && Number.isFinite(v) && v >= 0) out[k] = Math.round(v)
+        }
+        return out
+      } catch {
+        return {}
+      }
+    },
+    saveProviderConnectTimeoutsMs: (map: Record<string, number>) =>
+      request<void>('PUT', '/settings/provider_connect_timeouts_ms', { value: JSON.stringify(map) }),
     artifacts: async (): Promise<ArtifactSettings> => {
       const value = await request<string | null>('GET', '/settings/artifact_settings')
       if (value === null) {

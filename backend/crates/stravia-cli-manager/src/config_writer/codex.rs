@@ -37,7 +37,7 @@ pub struct CodexOptions {
     pub web_search: String,
     #[serde(default = "default_wire_api")]
     pub wire_api: String,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub disable_response_storage: bool,
     #[serde(default)]
     pub approval_policy: String,
@@ -57,9 +57,6 @@ fn default_web_search() -> String {
 }
 fn default_wire_api() -> String {
     "responses".to_owned()
-}
-fn default_true() -> bool {
-    true
 }
 
 pub fn config_toml_path(home: &Path) -> PathBuf {
@@ -199,7 +196,7 @@ pub fn inspect(
         disable_response_storage: table
             .get("disable_response_storage")
             .and_then(toml::Value::as_bool)
-            .unwrap_or(true),
+            .unwrap_or(false),
         approval_policy: table
             .get("approval_policy")
             .and_then(toml::Value::as_str)
@@ -281,10 +278,9 @@ pub fn render_apply(home: &Path, opts: &CodexOptions) -> anyhow::Result<Vec<File
         _ => "disabled",
     };
     table.insert("web_search".into(), toml::Value::String(ws.to_owned()));
-    table.insert(
-        "disable_response_storage".into(),
-        toml::Value::Boolean(opts.disable_response_storage),
-    );
+    // 新版 Codex CLI 已废弃顶层 disable_response_storage，写入会触发 unrecognized configuration setting 警告；
+    // 应用配置时主动清理历史残留键。
+    table.remove("disable_response_storage");
     set_or_remove_toml_str(&mut table, "approval_policy", &opts.approval_policy);
     set_or_remove_toml_str(&mut table, "sandbox_mode", &opts.sandbox_mode);
 
@@ -521,4 +517,45 @@ pub fn reset(home: &Path) -> anyhow::Result<Vec<FileDiffPreview>> {
         }
     }
     Ok(previews)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_apply_strips_deprecated_disable_response_storage_and_writes_max_effort() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let toml_path = config_toml_path(dir.path());
+        std::fs::create_dir_all(toml_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &toml_path,
+            "model = \"gpt-5\"\ndisable_response_storage = true\n",
+        )
+        .unwrap();
+
+        let opts = CodexOptions {
+            base_url: "http://127.0.0.1:23471/v1".into(),
+            api_key: "sk-test".into(),
+            provider_name: "stravia".into(),
+            model: "DeepSeek-V4.1-Flash".into(),
+            reasoning_effort: "max".into(),
+            web_search: "disabled".into(),
+            wire_api: "responses".into(),
+            disable_response_storage: true,
+            ..Default::default()
+        };
+
+        let previews = render_apply(dir.path(), &opts).expect("render_apply");
+        assert_eq!(previews.len(), 1);
+        let after = &previews[0].after;
+        assert!(
+            !after.contains("disable_response_storage"),
+            "deprecated disable_response_storage should be removed: {after}"
+        );
+        assert!(
+            after.contains("model_reasoning_effort = \"max\""),
+            "max reasoning_effort should be persisted: {after}"
+        );
+    }
 }
