@@ -100,6 +100,22 @@ impl RuntimeResources {
         self.0.read().snapshot(range)
     }
 
+    pub(crate) async fn flush_checkpoint(&self, root: PathBuf) {
+        if crate::disk_io::resource_history_mode() == crate::disk_io::ResourceHistoryMode::MemoryOnly
+        {
+            return;
+        }
+        let checkpoint = self.0.read().checkpoint();
+        if let Some(checkpoint) = checkpoint {
+            let diagnostics = DataPaths::new(&root).diagnostics();
+            if let Err(error) =
+                tokio::task::spawn_blocking(move || checkpoint.save(&diagnostics)).await
+            {
+                tracing::warn!(%error, "runtime resource manual checkpoint failed");
+            }
+        }
+    }
+
     pub(crate) async fn run(self: Arc<Self>, root: PathBuf, cancellation: CancellationToken) {
         if cancellation.is_cancelled() {
             return;
@@ -131,7 +147,10 @@ impl RuntimeResources {
                 let (info, readings) = sampler.sample();
                 let at = chrono::Utc::now().timestamp_millis();
                 let checkpoint = resources.0.write().record(at, info, readings);
-                if let Some(checkpoint) = checkpoint {
+                if let Some(checkpoint) = checkpoint
+                    && crate::disk_io::resource_history_mode()
+                        == crate::disk_io::ResourceHistoryMode::Realtime
+                {
                     checkpoint.save(&diagnostics);
                 }
                 (sampler, diagnostics)
@@ -144,12 +163,15 @@ impl RuntimeResources {
                 }
             }
         }
-        let checkpoint = self.0.read().checkpoint();
-        if let Some(checkpoint) = checkpoint
-            && let Err(error) =
-                tokio::task::spawn_blocking(move || checkpoint.save(&diagnostics)).await
+        if crate::disk_io::resource_history_mode() != crate::disk_io::ResourceHistoryMode::MemoryOnly
         {
-            tracing::warn!(%error, "runtime resource shutdown checkpoint failed");
+            let checkpoint = self.0.read().checkpoint();
+            if let Some(checkpoint) = checkpoint
+                && let Err(error) =
+                    tokio::task::spawn_blocking(move || checkpoint.save(&diagnostics)).await
+            {
+                tracing::warn!(%error, "runtime resource shutdown checkpoint failed");
+            }
         }
     }
 }

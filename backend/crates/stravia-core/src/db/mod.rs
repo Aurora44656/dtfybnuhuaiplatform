@@ -2,6 +2,7 @@ pub mod identity;
 pub mod models;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -12,6 +13,40 @@ const SQLITE_WAL_CHECKPOINT_BYTES: i64 = 32 * 1024 * 1024;
 const SQLITE_CACHE_SIZE_KIB: i64 = -8_192;
 /// 128 MiB memory-mapped read I/O (OS page cache backed; avoids per-page `pread`).
 const SQLITE_MMAP_SIZE_BYTES: i64 = 128 * 1024 * 1024;
+
+static SQLITE_SYNC_NORMAL: AtomicBool = AtomicBool::new(false);
+
+pub fn set_sqlite_synchronous_normal(normal: bool) {
+    SQLITE_SYNC_NORMAL.store(normal, Ordering::Relaxed);
+}
+
+pub fn is_sqlite_synchronous_normal() -> bool {
+    SQLITE_SYNC_NORMAL.load(Ordering::Relaxed)
+}
+
+/// 将 `PRAGMA synchronous` 立即应用到连接池中的现有连接。
+pub async fn apply_sqlite_sync_mode(pool: &SqlitePool, normal: bool) {
+    set_sqlite_synchronous_normal(normal);
+    let pragma = if normal {
+        "PRAGMA synchronous = NORMAL"
+    } else {
+        "PRAGMA synchronous = FULL"
+    };
+    let count = (pool.size() as usize).clamp(1, 4);
+    let mut conns = Vec::with_capacity(count);
+    for _ in 0..count {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), pool.acquire()).await {
+            Ok(Ok(mut conn)) => {
+                if let Err(err) = sqlx::query(pragma).execute(&mut *conn).await {
+                    tracing::warn!(error = %err, pragma, "failed to apply sqlite synchronous mode");
+                }
+                conns.push(conn);
+            }
+            _ => break,
+        }
+    }
+    drop(conns);
+}
 
 pub async fn init_pool(data_dir: &Path) -> anyhow::Result<SqlitePool> {
     let root = crate::data_paths::resolve_data_dir(data_dir)?;
@@ -58,8 +93,13 @@ pub async fn init_pool(data_dir: &Path) -> anyhow::Result<SqlitePool> {
                 let mut mmap = sqlx::QueryBuilder::<sqlx::Sqlite>::new("PRAGMA mmap_size=");
                 mmap.push(SQLITE_MMAP_SIZE_BYTES)
                     .build()
-                    .execute(connection)
+                    .execute(&mut *connection)
                     .await?;
+                if is_sqlite_synchronous_normal() {
+                    sqlx::query("PRAGMA synchronous = NORMAL")
+                        .execute(&mut *connection)
+                        .await?;
+                }
                 Ok(())
             })
         })

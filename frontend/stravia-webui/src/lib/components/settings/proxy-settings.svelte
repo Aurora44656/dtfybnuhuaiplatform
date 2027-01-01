@@ -67,7 +67,7 @@ $effect(() => {
 async function saveGlobalConnectTimeout(overrideSeconds?: number): Promise<void> {
   if (connectTimeoutSaving) return
   connectTimeoutError = ''
-  const raw = overrideSeconds !== undefined ? String(overrideSeconds) : connectTimeoutSecInput.trim()
+  const raw = overrideSeconds !== undefined ? String(overrideSeconds) : String(connectTimeoutSecInput ?? '').trim()
   const sec = Number(raw)
   if (!raw || !Number.isFinite(sec) || sec < 0) {
     connectTimeoutError = '请输入有效秒数（0 表示沿用系统默认，或 0.5 ~ 60 秒）'
@@ -88,6 +88,88 @@ async function saveGlobalConnectTimeout(overrideSeconds?: number): Promise<void>
     connectTimeoutError = localizeBackendErrorMessage(error)
   } finally {
     connectTimeoutSaving = false
+  }
+}
+
+const connectRetryDelayQueryKey = ['settings', 'upstream-connect-retry-delay'] as const
+const connectRetryDelayQuery = createQuery(() => ({
+  queryKey: connectRetryDelayQueryKey,
+  queryFn: admin.settings.upstreamConnectRetryDelayMs,
+}))
+let connectRetryDelayInput = $state('300')
+let connectRetryDelayInitialized = $state(false)
+let connectRetryDelaySaving = $state(false)
+let connectRetryDelayError = $state('')
+
+$effect(() => {
+  if (connectRetryDelayQuery.data !== undefined && !connectRetryDelayInitialized) {
+    connectRetryDelayInput = String(connectRetryDelayQuery.data)
+    connectRetryDelayInitialized = true
+  }
+})
+
+async function saveConnectRetryDelay(overrideMs?: number): Promise<void> {
+  if (connectRetryDelaySaving) return
+  connectRetryDelayError = ''
+  const raw = overrideMs !== undefined ? String(overrideMs) : String(connectRetryDelayInput ?? '').trim()
+  const parsed = Number(raw)
+  if (raw === '' || !Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 0 || parsed > 10000) {
+    connectRetryDelayError = '请输入 0 ~ 10000 之间的整数毫秒值'
+    return
+  }
+  connectRetryDelaySaving = true
+  try {
+    await admin.settings.saveUpstreamConnectRetryDelayMs(parsed)
+    connectRetryDelayInput = String(parsed)
+    queryClient.setQueryData(connectRetryDelayQueryKey, parsed)
+    toast.success(`TCP 建连快重试等待时间已保存为 ${parsed} ms`)
+  } catch (error) {
+    connectRetryDelayError = localizeBackendErrorMessage(error)
+  } finally {
+    connectRetryDelaySaving = false
+  }
+}
+
+const connectRetryMaxQueryKey = ['settings', 'upstream-connect-retry-max-attempts'] as const
+const connectRetryMaxQuery = createQuery(() => ({
+  queryKey: connectRetryMaxQueryKey,
+  queryFn: admin.settings.upstreamConnectRetryMaxAttempts,
+}))
+let connectRetryMaxInput = $state('5')
+let connectRetryMaxInitialized = $state(false)
+let connectRetryMaxSaving = $state(false)
+let connectRetryMaxError = $state('')
+
+$effect(() => {
+  if (connectRetryMaxQuery.data !== undefined && !connectRetryMaxInitialized) {
+    connectRetryMaxInput = String(connectRetryMaxQuery.data)
+    connectRetryMaxInitialized = true
+  }
+})
+
+async function saveConnectRetryMax(overrideAttempts?: number): Promise<void> {
+  if (connectRetryMaxSaving) return
+  connectRetryMaxError = ''
+  const raw = overrideAttempts !== undefined ? String(overrideAttempts) : String(connectRetryMaxInput ?? '').trim()
+  const parsed = Number(raw)
+  if (raw === '' || !Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 0 || parsed > 20) {
+    connectRetryMaxError = '请输入 0 ~ 20 之间的整数次数（0 表示关闭快重试）'
+    return
+  }
+  connectRetryMaxSaving = true
+  try {
+    await admin.settings.saveUpstreamConnectRetryMaxAttempts(parsed)
+    connectRetryMaxInput = String(parsed)
+    queryClient.setQueryData(connectRetryMaxQueryKey, parsed)
+    toast.success(
+      parsed === 0
+        ? '已关闭 TCP 建连原 Key 快重试（回退路由默认策略）'
+        : `TCP 建连原 Key 快重试上限已保存为 ${parsed} 次`,
+    )
+  } catch (error) {
+    connectRetryMaxError = localizeBackendErrorMessage(error)
+  } finally {
+    connectRetryMaxSaving = false
   }
 }
 
@@ -535,6 +617,109 @@ async function confirmDelete(): Promise<void> {
       {#if connectTimeoutError}
         <p class="mt-2 text-xs text-destructive" role="alert">{connectTimeoutError}</p>
       {/if}
+    </div>
+
+    <div class="mt-2 rounded-lg border border-border/70 bg-muted/20 p-4 space-y-4">
+      <div class="space-y-1">
+        <p class="text-sm font-medium">TCP 建连失败原 Key 快重试</p>
+        <p class="text-xs text-muted-foreground">
+          仅对 TCP 建连超时或建连失败生效（HTTP 请求尚未发出；不影响首字超时、429、5xx 等原有退避与切换路径）。上限内原地复用当前 Key 且不消耗目标失败预算/不触发冷却，保留按 Key 隔离的缓存，每次失败仍会完整记录在观测日志中；超出独立上限后记一次失败并切换下一个目标。
+        </p>
+      </div>
+
+      <div class="flex flex-col gap-2 border-t border-border/60 pt-3">
+        <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div class="space-y-0.5">
+            <p class="text-xs font-medium text-foreground">重试等待时间</p>
+            <p class="text-xs text-muted-foreground">每次 TCP 建连失败后的固定短退避间隔（0 ~ 10000 ms，默认 300 ms）。</p>
+          </div>
+          <div class="flex shrink-0 items-center gap-2">
+            <Input
+              id="upstream-connect-retry-delay-ms"
+              type="number"
+              min="0"
+              max="10000"
+              step="50"
+              class="h-8 w-24 font-technical text-sm"
+              bind:value={connectRetryDelayInput}
+              disabled={connectRetryDelaySaving}
+              aria-label="TCP 建连快重试等待时间（毫秒）" />
+            <span class="text-xs text-muted-foreground">ms</span>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={connectRetryDelaySaving}
+              onclick={() => void saveConnectRetryDelay()}>
+              {connectRetryDelaySaving ? '保存中…' : '保存'}
+            </Button>
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="text-xs text-muted-foreground">快捷预设：</span>
+          {#each [0, 200, 300, 500, 1000] as preset (preset)}
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              class="h-6 px-2 text-xs font-technical"
+              disabled={connectRetryDelaySaving}
+              onclick={() => void saveConnectRetryDelay(preset)}>
+              {preset === 0 ? '0ms（立即）' : `${preset}ms`}
+            </Button>
+          {/each}
+        </div>
+        {#if connectRetryDelayError}
+          <p class="text-xs text-destructive" role="alert">{connectRetryDelayError}</p>
+        {/if}
+      </div>
+
+      <div class="flex flex-col gap-2 border-t border-border/60 pt-3">
+        <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div class="space-y-0.5">
+            <p class="text-xs font-medium text-foreground">独立兜底上限</p>
+            <p class="text-xs text-muted-foreground">单次请求在同一 Key 上的最大 TCP 快重试次数（0 ~ 20 次，默认 5 次；设为 0 关闭快重试）。</p>
+          </div>
+          <div class="flex shrink-0 items-center gap-2">
+            <Input
+              id="upstream-connect-retry-max-attempts"
+              type="number"
+              min="0"
+              max="20"
+              step="1"
+              class="h-8 w-24 font-technical text-sm"
+              bind:value={connectRetryMaxInput}
+              disabled={connectRetryMaxSaving}
+              aria-label="TCP 建连快重试最大次数" />
+            <span class="text-xs text-muted-foreground">次</span>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={connectRetryMaxSaving}
+              onclick={() => void saveConnectRetryMax()}>
+              {connectRetryMaxSaving ? '保存中…' : '保存'}
+            </Button>
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="text-xs text-muted-foreground">快捷预设：</span>
+          {#each [0, 3, 5, 8, 10] as preset (preset)}
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              class="h-6 px-2 text-xs font-technical"
+              disabled={connectRetryMaxSaving}
+              onclick={() => void saveConnectRetryMax(preset)}>
+              {preset === 0 ? '0次（关闭）' : `${preset}次`}
+            </Button>
+          {/each}
+        </div>
+        {#if connectRetryMaxError}
+          <p class="text-xs text-destructive" role="alert">{connectRetryMaxError}</p>
+        {/if}
+      </div>
     </div>
   </div>
 </SettingsSection>

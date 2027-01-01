@@ -13,7 +13,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -64,6 +64,38 @@ pub const REASON_STORAGE_ERROR: &str = "storage_error";
 pub const REASON_WIRE_CAPTURE_LIMIT: &str = "wire_capture_limit";
 pub const REASON_DEBUG_DATA_CLEARED: &str = "debug_data_cleared";
 pub const REASON_RECOVERED_ATTEMPT_TRIMMED: &str = "recovered_attempt_trimmed";
+
+/// 飞行记录器磁盘写入模式。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FlightRecorderStorageMode {
+    /// 默认：正常请求写 1 小时滚动桶，错误请求固化到 pinned。
+    #[default]
+    Full,
+    /// 仅错误落盘：跳过正常请求的 rolling 滚动桶写盘，仅保留错误固化清单。
+    ErrorsOnly,
+    /// 关闭：不记录抓包，不写 rolling 桶也不写 pinned 固化文件。
+    Off,
+}
+
+static GLOBAL_FLIGHT_RECORDER_MODE: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_flight_recorder_mode(mode: FlightRecorderStorageMode) {
+    let raw = match mode {
+        FlightRecorderStorageMode::Full => 0,
+        FlightRecorderStorageMode::ErrorsOnly => 1,
+        FlightRecorderStorageMode::Off => 2,
+    };
+    GLOBAL_FLIGHT_RECORDER_MODE.store(raw, Ordering::Relaxed);
+}
+
+pub fn flight_recorder_mode() -> FlightRecorderStorageMode {
+    match GLOBAL_FLIGHT_RECORDER_MODE.load(Ordering::Relaxed) {
+        1 => FlightRecorderStorageMode::ErrorsOnly,
+        2 => FlightRecorderStorageMode::Off,
+        _ => FlightRecorderStorageMode::Full,
+    }
+}
 
 /// 统一 `OperationTrace` 归属模型（覆盖推理运行、被拒请求与全平台操作）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -811,6 +843,10 @@ impl FlightRecorderEngine {
             max_json_bytes: Arc::new(AtomicUsize::new(0)),
             engine: self.clone(),
         };
+        if flight_recorder_mode() == FlightRecorderStorageMode::Off {
+            handle.state.stopped.store(true, Ordering::Release);
+            return handle;
+        }
         if !self.inner.available {
             handle.mark_partial(REASON_STORAGE_ERROR, true);
         } else if self
@@ -1146,7 +1182,7 @@ impl FlightRecorderEngine {
     }
 
     pub async fn pin_trace(&self, request: PinRequest) -> io::Result<PinnedManifest> {
-        if !self.inner.available {
+        if !self.inner.available || flight_recorder_mode() == FlightRecorderStorageMode::Off {
             return Err(writer_unavailable());
         }
         let (response, rx) = oneshot::channel();
@@ -1356,6 +1392,9 @@ impl FlightTraceHandle {
     /// 热路径记录事件：原地凭据脱敏、快速大小校验、单一无锁有界通道 `try_send`。
     /// 队列满时立即原子标记 `partial: writer_overflow` 并丢弃，绝不阻塞推理协程。
     pub fn record_at(&self, mut event: RawTraceEvent, recorded_at: i64) -> bool {
+        if flight_recorder_mode() != FlightRecorderStorageMode::Full {
+            return false;
+        }
         if self.state.stopped.load(Ordering::Acquire) || self.state.finished.load(Ordering::Acquire)
         {
             return false;

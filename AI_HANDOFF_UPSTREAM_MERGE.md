@@ -2,16 +2,18 @@
 
 > **用途**：供维护者或后续接手的 AI 工程师在合并上游 [Stravia-AI/StraviaPlatform](https://github.com/Stravia-AI/StraviaPlatform) 新版本（如 `v0.8.5`、`v0.9.0`+）时，按步骤完成分支拉取、分层解冲突、不变量核对、全量回归验证与便携版工作流同步。  
 > **当前基线**：上游 `v0.8.4`（commit `9e0345a1`）  
-> **当前定制分支**：`custom-v0.8.4`（最新代码提交 `b4a58097`）
+> **当前定制分支**：`custom-v0.8.4`（已同步至 TCP 建连超时 / 快重试 / 分词校验总开关及审计修复基线）
 
 ---
 
 ## 1. 定制提交谱系（相对于上游 `9e0345a1`）
 
-按时间倒序，以下 9 个提交完整承载了当前全部定制能力与审计修复（便于 `git merge` 对照或在极端冲突时按特性 `cherry-pick`）：
+按时间倒序，以下提交谱系完整承载了当前全部定制能力与审计修复（便于 `git merge` 对照或在极端冲突时按特性 `cherry-pick`）：
 
 | Commit | 主题 | 涉及核心能力 |
 | --- | --- | --- |
+| `e97a90e8` | `feat: add TCP connect fast same-key retry settings and token audit master toggle` | 仅 TCP 建连失败原 Key 短退避快重试（含退避时间与独立兜底上限设置）与本地分词校验总开关（`TokenAuditConfig.enabled`） |
+| `0c4755a5` | `feat: add global & per-provider TCP connect_timeout and fix Codex CLI manager options` | 全局默认 10s + 单供应商可覆盖 TCP 建连超时（`connect_timeout.rs` + 传输层截止时间透传）与 CLI 托管中心 Codex 历史问题修复 |
 | `b4a58097` | `fix: sync daily token quota suspension, provider detail state/layout, probe proxy, and case-insensitive UA headers` | 每日额度耗尽实时同步至供应商 DTO 与模型目标状态（`allowance_suspended`）、修复供应商详情页切换状态/布局异常、探测请求接入代理配置、`custom-ua` 与 `probe` 的 `User-Agent`/附加头大小写不敏感去重覆盖 |
 | `1462f6be` | `fix: resolve 11 audited quota/spillover/UI bugs and admin test compilation` | 11 项额度/溢出/UI 边界修复、`daily-quota-utils.ts` 抽离与静态契约测试、`stravia-admin` 集成测试编译修复 |
 | `b0262c7a` | `fix(migrations): allow tier_quota_spillover in SQLite/Postgres route contract triggers` | SQLite `INSERT/UPDATE` 路由契约触发器与 Postgres 约束同步允许 `tier_quota_spillover`（基于 `pool.begin_write()`，零上游迁移修改） |
@@ -36,6 +38,9 @@
      - `route_spillover_thresholds`（JSON `BTreeMap<route_id, u8>`，校验范围 `1..=100`）
      - `upstream_connect_timeout_ms`（全局 TCP 建连超时毫秒，默认 `10000`，`0` 为系统默认，非零合法范围 `500..=60000`）
      - `provider_connect_timeouts_ms`（单供应商 TCP 建连超时覆写 JSON `BTreeMap<provider_id, u64>`，缺省键继承全局）
+     - `upstream_connect_retry_delay_ms`（TCP 建连失败原 Key 快重试退避毫秒，默认 `300`，合法范围 `0..=10000`）
+     - `upstream_connect_retry_max_attempts`（TCP 建连失败原 Key 快重试独立兜底上限，默认 `5`，合法范围 `0..=20`，`0` 为关闭快重试回退原路由重试策略）
+     - `token_audit_config` 新增 `enabled: bool`（默认 `true`，向后兼容旧版缺省字段；关闭后在 `audit_completed_turn` 与 `resolve_rule` 入口零开销短路，跳过全部本地分词与 SHA256 计算）
      - `product_update_auto_check_enabled`、`bg_provider_auto_sync_enabled` 等外联开关（均默认关闭）
    - `migrations.rs` 中的 `sync_sqlite_custom_route_contract_triggers`（使用 `pool.begin_write()`）与 `sync_postgres_custom_route_contract_constraint` 必须同时覆盖 `INSERT` 和 `UPDATE`，允许 `tier_quota_spillover`。若上游新迁移给 `models_contract_insert/update` 触发器增加了新列校验，须同步更新这两段 SQL。
    - CLI 托管中心数据完全隔离在 `<data_dir>/cli_manager.db`。
@@ -54,7 +59,7 @@
    - 前端路由阈值映射必须以 `route.id` 为键（统一走 `frontend/stravia-webui/src/lib/daily-quota-utils.ts`）。
 4. **供应商静默一键复制语义**：
    - 列表行右侧与详情页顶部按钮调用复制时传 `{ append_targets: true, preserve_enabled: true }`，复制成功后直接跳转到 `/admin/providers/{newId}`，不弹窗二次确认。
-   - 后端 `copy_provider()` 无参旧接口仍保持 `preserve_enabled = false`（向后兼容上游既有逻辑），并同步复制 `provider_daily_token_quotas` 中原供应商配置。
+   - 后端 `copy_provider()` 无参旧接口仍保持 `preserve_enabled = false`（向后兼容上游既有逻辑），并同步复制 `provider_daily_token_quotas` 与 `provider_connect_timeouts_ms` 中原供应商配置（删除供应商时同步清理两项键）。
 5. **供应商详情页状态同步与布局稳定性**：
    - 切换供应商或标签页时，`provider-connection-view.svelte`、`provider-daily-token-quota-card.svelte`、`providers/[id]/+page.svelte` 必须正确重置/同步响应式状态，避免进入详情页时卡片空白、需要切标签页再切回才显示的回归。
 6. **模型列表仅返回可用模式**：
@@ -157,7 +162,7 @@ git merge <NEW_TAG>
 
 3. **推理网关、模型列表、Token 审计与外联开关（`stravia-core`）**：
    - `backend/crates/stravia-core/src/gateway/mod.rs` & `proxy/handler.rs`：保留 `MODELS_LIST_AVAILABLE_ONLY_SETTING_KEY` 与可用路由过滤（含每日额度耗尽过滤）。
-   - `backend/crates/stravia-core/src/model_turn/live.rs` & `proxy/dispatcher/inference_run/engine/completion.rs`：保留 Token 审计钩子。
+   - `backend/crates/stravia-core/src/model_turn/live.rs` & `proxy/dispatcher/inference_run/engine/completion.rs`：保留 Token 审计钩子，以及 `live.rs` 中的仅 TCP 建连失败原 Key 短退避快重试分支（`is_tcp_connect_failure` 严格仅匹配 `TransportError::Timeout` / `TransportError::Connect`；上限内保留每次 `AttemptObservation` 且不消耗共享 `consecutive_failures`、不触发冷却/换 Key；达到 `upstream_connect_retry_max_attempts` 后记失败并 `skip_current()` 切换下一个目标）。
    - `backend/crates/stravia-core/src/gateway/runtime.rs`、`gateway/provider_model_sync.rs`、`plugin/marketplace/client.rs`：保留后台外联开关守卫，并排查上游是否新增了新的自动后台任务。
 
 4. **管理面与 HTTP 路由层（`stravia-admin` + `stravia-server`）**：
@@ -200,6 +205,9 @@ git merge <NEW_TAG>
 STRAVIA_NO_BUNDLED_VENDORS=1 CARGO_INCREMENTAL=0 \
   cargo check -p stravia-admin --tests -p stravia-server
 
+# 1.5 TCP 建连超时 / 原 Key 快重试策略 / 分词校验总开关测试（基线预期 7/7 PASS）
+STRAVIA_NO_BUNDLED_VENDORS=1 CARGO_INCREMENTAL=0   cargo test -p stravia-core --test connect_timeout
+
 # 2. 每日 Token 额度 + 层级额度溢出端到端集成测试（基线预期 16/16 PASS）
 STRAVIA_NO_BUNDLED_VENDORS=1 CARGO_INCREMENTAL=0 \
   cargo test -p stravia-core --test daily_quota_and_spillover
@@ -241,7 +249,7 @@ bun --bun run vite build
 
 ### 5.2 交付前核对清单
 - [ ] `MODIFICATION_GUIDE.md` 与 `AI_HANDOFF_UPSTREAM_MERGE.md` 中的基线版本号、Commit 谱系与文件清单已同步更新。
-- [ ] `stravia-core --test daily_quota_and_spillover`（16/16）全部通过。
+- [ ] `stravia-core --test connect_timeout`（7/7）与 `daily_quota_and_spillover`（16/16）全部通过。
 - [ ] `stravia-admin`（`quick_copy_preserves_enabled_and_daily_token_quota_and_validates_thresholds`）通过。
 - [ ] `stravia-server`（`daily_token_quota_exhaustion_surfaces_in_provider_dtos_and_target_statuses`）通过。
 - [ ] `stravia-cli-manager` 与 `stravia-vendor-custom-ua` 全部通过。

@@ -2,6 +2,8 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use deepseek_recipe_core::conversation::{Conversation, ReasoningEffort, ResponseFormat};
@@ -26,6 +28,7 @@ const ESTIMATED_BYTES_PER_BLOCK_ENTRY: u64 = 64;
 const ESTIMATED_BYTES_PER_RECORD: u64 = 768;
 
 pub const TOKEN_AUDIT_CONFIG_KEY: &str = "token_audit_config";
+const PERSISTENT_FLUSH_MIN_INTERVAL: Duration = Duration::from_secs(5);
 pub const BG_CATALOG_REFRESH_KEY: &str = "bg_catalog_auto_refresh_enabled";
 pub const BG_MARKETPLACE_REFRESH_KEY: &str = "bg_marketplace_auto_refresh_enabled";
 pub const BG_PROVIDER_SYNC_KEY: &str = "bg_provider_auto_sync_enabled";
@@ -169,9 +172,15 @@ pub fn default_model_rules() -> Vec<ModelAuditRule> {
     ]
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TokenAuditConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub storage_mode: TokenAuditStorageMode,
     pub unlimited_memory: bool,
     pub max_memory_mb: u32,
@@ -197,6 +206,7 @@ pub struct TokenAuditConfig {
 impl Default for TokenAuditConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             storage_mode: TokenAuditStorageMode::FlushOnExit,
             unlimited_memory: false,
             max_memory_mb: 2048,
@@ -449,6 +459,9 @@ fn resolve_rule(
     response_model: &str,
     logical_model: &str,
 ) -> Option<EffectiveRule> {
+    if !config.enabled {
+        return None;
+    }
     let candidates = [
         normalize_model_name(actual_model),
         normalize_model_name(response_model),
@@ -529,6 +542,7 @@ struct AuditInner {
     config: TokenAuditConfig,
     snapshot_path: Option<PathBuf>,
     last_flushed_at: Option<String>,
+    last_persistent_flush_at: Option<Instant>,
     records: VecDeque<TokenAuditRecord>,
     block_hashes: HashMap<String, HashMap<u128, i64>>,
 }
@@ -539,6 +553,7 @@ impl AuditInner {
             config: TokenAuditConfig::default(),
             snapshot_path: None,
             last_flushed_at: None,
+            last_persistent_flush_at: None,
             records: VecDeque::with_capacity(256),
             block_hashes: HashMap::new(),
         }
@@ -647,6 +662,7 @@ impl AuditInner {
 
 pub struct TokenAuditStore {
     inner: Mutex<AuditInner>,
+    enabled_flag: AtomicBool,
 }
 
 static GLOBAL_TOKEN_AUDIT: OnceLock<TokenAuditStore> = OnceLock::new();
@@ -657,9 +673,15 @@ pub fn global_token_audit() -> &'static TokenAuditStore {
 
 impl TokenAuditStore {
     pub fn new() -> Self {
+        let default_enabled = TokenAuditConfig::default().enabled;
         Self {
             inner: Mutex::new(AuditInner::new()),
+            enabled_flag: AtomicBool::new(default_enabled),
         }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled_flag.load(Ordering::Relaxed)
     }
 
     pub fn init_storage(&self, data_dir: &Path, config: TokenAuditConfig) {
@@ -685,6 +707,7 @@ impl TokenAuditStore {
             None
         };
 
+        self.enabled_flag.store(config.enabled, Ordering::Relaxed);
         let mut inner = self.inner.lock();
         inner.config = config;
         inner.snapshot_path = Some(snapshot_path);
@@ -713,11 +736,19 @@ impl TokenAuditStore {
 
     pub fn update_config(&self, config: TokenAuditConfig) -> TokenAuditConfig {
         let normalized = config.normalized();
+        self.enabled_flag.store(normalized.enabled, Ordering::Relaxed);
         let should_flush = normalized.storage_mode == TokenAuditStorageMode::Persistent;
         {
             let mut inner = self.inner.lock();
             inner.config = normalized.clone();
             inner.enforce_limits(Utc::now().timestamp());
+            if !normalized.enabled {
+                inner.records.shrink_to_fit();
+                for map in inner.block_hashes.values_mut() {
+                    map.shrink_to_fit();
+                }
+                inner.block_hashes.shrink_to_fit();
+            }
         }
         if should_flush {
             let _ = self.flush_now();
@@ -921,6 +952,7 @@ impl TokenAuditStore {
 
         let mut inner = self.inner.lock();
         inner.last_flushed_at = Some(saved_at);
+        inner.last_persistent_flush_at = Some(Instant::now());
         Ok(inner.stats())
     }
 
@@ -938,7 +970,9 @@ impl TokenAuditStore {
         let path_to_remove = {
             let mut inner = self.inner.lock();
             inner.records.clear();
+            inner.records.shrink_to_fit();
             inner.block_hashes.clear();
+            inner.block_hashes.shrink_to_fit();
             inner.last_flushed_at = None;
             inner.snapshot_path.clone()
         };
@@ -960,7 +994,13 @@ impl TokenAuditStore {
         request: &AiRequest,
         response: &AiResponse,
     ) -> Option<TokenAuditRecord> {
-        let config_snapshot = self.inner.lock().config.clone();
+        let config_snapshot = {
+            let inner = self.inner.lock();
+            if !inner.config.enabled {
+                return None;
+            }
+            inner.config.clone()
+        };
         let rule = resolve_rule(&config_snapshot, actual_model, &response.model, logical_model)?;
 
         let record = self.audit_with_rule(
@@ -987,7 +1027,7 @@ impl TokenAuditStore {
         };
 
         if record.status == TokenAuditStatus::VerifiedOk {
-            tracing::info!(
+            tracing::debug!(
                 target: "stravia_token_audit",
                 model_turn_id = %record.model_turn_id,
                 provider_id = %record.provider_id,
@@ -1029,7 +1069,15 @@ impl TokenAuditStore {
             let mut inner = self.inner.lock();
             inner.records.push_back(record.clone());
             inner.enforce_limits(Utc::now().timestamp());
-            inner.config.storage_mode == TokenAuditStorageMode::Persistent
+            let due = inner.config.storage_mode == TokenAuditStorageMode::Persistent
+                && inner
+                    .last_persistent_flush_at
+                    .is_none_or(|ts| ts.elapsed() >= PERSISTENT_FLUSH_MIN_INTERVAL);
+            if due {
+                // 预置时间戳，防止并发请求在同一时间窗重复触发全量落盘
+                inner.last_persistent_flush_at = Some(Instant::now());
+            }
+            due
         };
         if should_flush_now {
             let _ = self.flush_now();

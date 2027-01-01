@@ -802,19 +802,28 @@ pub(super) async fn complete_canonical_response(
     context.thinking_source.stamp_response(&mut response);
     fill_canonical_defaults(context, &mut response);
     let upstream_response = response.clone();
-    let audit_request = context
-        .generation_chain
-        .as_ref()
-        .map(|chain| chain.provider_request.as_ref())
-        .unwrap_or(request);
-    crate::token_audit::global_token_audit().audit_completed_turn(
-        &context.model_turn_id,
-        &context.provider_id,
-        &context.logical_model,
-        &context.actual_model,
-        audit_request,
-        &upstream_response,
-    );
+    if crate::token_audit::global_token_audit().is_enabled() {
+        let audit_response = upstream_response.clone();
+        let audit_request = context
+            .generation_chain
+            .as_ref()
+            .map(|chain| std::sync::Arc::clone(&chain.provider_request))
+            .unwrap_or_else(|| std::sync::Arc::new(request.clone()));
+        let model_turn_id = context.model_turn_id.clone();
+        let provider_id = context.provider_id.clone();
+        let logical_model = context.logical_model.clone();
+        let actual_model = context.actual_model.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::token_audit::global_token_audit().audit_completed_turn(
+                &model_turn_id,
+                &provider_id,
+                &logical_model,
+                &actual_model,
+                audit_request.as_ref(),
+                &audit_response,
+            );
+        });
+    }
 
     if let Err(error) = phase.transition(Phase::Inspecting) {
         return CompletionOutcome::Failed(CompletionFailure::hook(error, commit));

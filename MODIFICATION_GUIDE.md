@@ -22,7 +22,9 @@
 | `backend/crates/stravia-vendor-custom-ua/` | 独立 Wasm 供应商插件（`lib.rs` / `responses_normalizer.rs` / `web_search.rs` / `messages/*.json`），提供多协议中转、官方 CLI UA 预设、Open Responses 中转 SSE 深度规范化清洗与联网搜索穿透 |
 | `backend/crates/stravia-core/src/token_audit.rs` | 离线多模型分词实时校验与 128-bit 链式块哈希缓存引擎（含并发安全原子落盘） |
 | `backend/crates/stravia-core/src/daily_token_quota.rs` | 供应商每日 Token 额度配置、15 分钟对齐重置窗口计算、4 种统计口径与用量评估模块（`i64` 支持 1 亿 / 十亿级额度） |
-| `backend/crates/stravia-core/tests/daily_quota_and_spillover.rs` | 每日 Token 额度与层级额度溢出路由策略的端到端集成测试（10 项用例） |
+| `backend/crates/stravia-core/src/connect_timeout.rs` | 上游 TCP 建连超时（全局默认 + 单供应商覆写）、TCP 建连失败快重试策略解析与严格错误前缀分类 |
+| `backend/crates/stravia-core/tests/connect_timeout.rs` | TCP 建连超时、快重试参数边界、建连错误分类与分词校验总开关集成测试（7 项用例） |
+| `backend/crates/stravia-core/tests/daily_quota_and_spillover.rs` | 每日 Token 额度与层级额度溢出路由策略的端到端集成测试（16 项用例） |
 | `backend/crates/stravia-core/assets/deepseek-v41-tokenizer.json` | DeepSeek V4.1 官方离线词表 |
 | `vendor/deepseek-recipe/` | DeepSeek 官方 Rust 渲染与分词编码依赖 |
 | `frontend/stravia-webui/src/routes/cli-manager/` | CLI 托管中心独立页面（`/admin/cli-manager`） |
@@ -49,11 +51,11 @@
 | `backend/apps/stravia-server/src/admin_routes/mod.rs` | 挂载 `/token-audit*`、`/providers/test-draft`、`/providers/{id}/credentials`、`/providers/daily-token-quotas`、`/providers/{id}/daily-token-quota` 与 `.nest("/cli-manager", ...)` |
 | `backend/apps/stravia-server/src/admin_routes/providers.rs` | 新增草稿连接测试、本地密钥读取以及每日 Token 额度 CRUD handler |
 | `backend/crates/stravia-admin/src/lib.rs` | 导出 `CopyProviderOptions`（含 `preserve_enabled`） |
-| `backend/crates/stravia-admin/src/provider_connection.rs` | 新增 `provider_credential_values()`；扩展 `copy_provider_record` 支持 `preserve_enabled` 与同步复制每日 Token 额度 |
-| `backend/crates/stravia-admin/src/settings.rs` | 接入 `models_list_available_only`、`route_spillover_thresholds`（1..=100 校验）以及每日 Token 额度 CRUD + 自动化测试 |
+| `backend/crates/stravia-admin/src/provider_connection.rs` | 新增 `provider_credential_values()`；扩展 `copy_provider_record` 支持 `preserve_enabled`，复制/删除供应商时同步处理每日 Token 额度与单供应商 TCP 建连超时 |
+| `backend/crates/stravia-admin/src/settings.rs` | 接入 `models_list_available_only`、`route_spillover_thresholds`、`upstream_connect_timeout_ms`、`provider_connect_timeouts_ms`、`upstream_connect_retry_delay_ms`、`upstream_connect_retry_max_attempts` 及每日 Token 额度 CRUD |
 | `backend/crates/stravia-admin/src/connect_clients.rs` | 兼容可用模型过滤模式下的客户端模型目录展示 |
 | `backend/crates/stravia-admin/src/runtime.rs` & `updates.rs` | 接入 `product_update_auto_check_enabled`、`bg_provider_auto_sync_enabled` 等默认关闭的外联开关 |
-| `backend/crates/stravia-core/Cargo.toml` & `src/lib.rs` | 注册 `token_audit`、`daily_token_quota` 模块及 `tiktoken-rs` / `deepseek-recipe` 依赖 |
+| `backend/crates/stravia-core/Cargo.toml` & `src/lib.rs` | 注册 `connect_timeout`、`token_audit`、`daily_token_quota` 模块及 `tiktoken-rs` / `deepseek-recipe` 依赖 |
 | `backend/crates/stravia-core/src/db/models.rs` | `RouteSelectionStrategy` 新增 `TierQuotaSpillover`（`"tier_quota_spillover"`） |
 | `backend/crates/stravia-core/src/migrations.rs` | 迁移完成后幂等同步 SQLite `models_contract_insert/update` 触发器与 Postgres `models_balance_contract` 约束以允许 `tier_quota_spillover`（不改动既有 sqlx 迁移校验和、不占用上游迁移序号） |
 | `backend/crates/stravia-core/src/gateway/mod.rs` & `proxy/handler.rs` | 新增 `MODELS_LIST_AVAILABLE_ONLY_SETTING_KEY`（`models_list_available_only`）及 `/v1/models`（含 OpenAI / Anthropic / Gemini 列表接口）按当前可用性过滤逻辑 |
@@ -63,7 +65,8 @@
 | `backend/crates/stravia-core/src/router/selector.rs` | 实现 `TierQuotaSpillover` 完整层级溢出、连续会话/缓存粘性保留、多层级联与全层全局负载均衡算法及测试 |
 | `backend/crates/stravia-core/src/plugin/marketplace/client.rs` | 支持插件市场自定义请求超时与连接超时 |
 | `backend/crates/stravia-core/src/proxy/dispatcher/inference_run/engine/completion.rs` | 在响应完成节点调用 `global_token_audit().audit_completed_turn(...)` |
-| `backend/crates/stravia-core/src/model_turn/live.rs` | 透出插件准备阶段具体错误详情便于排障 |
+| `backend/crates/stravia-core/src/plugin/{execution.rs,network.rs,network/transport/{connector.rs,pool.rs,mod.rs}}` | 解析并透传 `connect_timeout` 至 DNS/TCP 拨号全链路（多 IP 共享总截止时间） |
+| `backend/crates/stravia-core/src/model_turn/live.rs` | 透出插件准备阶段具体错误详情；新增仅 TCP 建连失败的原 Key 短退避快重试与独立兜底上限分支 |
 | `frontend/stravia-webui/src/lib/types/route.ts` | `RouteSelectionStrategy` 增加 `'tier_quota_spillover'` |
 | `frontend/stravia-webui/src/lib/admin-client.ts` | 补充 `tokenAuditApi`、`cliManagerApi`、`providers.testDraft` / `credentials` / `dailyTokenQuotas*`、`CopyProviderOptions` 与 `AbortSignal` |
 | `frontend/stravia-webui/src/lib/admin-workspace.ts` | 路由重写白名单加入 `token-audit` 与 `cli-manager` |
@@ -72,7 +75,8 @@
 | `frontend/stravia-webui/src/routes/models/+page.svelte` | 右上角新增「模型列表返回模式」两段式切换按钮（默认全部 / 仅返回可用） |
 | `frontend/stravia-webui/src/routes/providers/+page.svelte` & `[id]/+page.svelte` | 列表行右侧与详情页顶部新增「静默一键复制」按钮（自动跳转新供应商编辑页）；详情页连接视图挂载 `ProviderDailyTokenQuotaCard` |
 | `frontend/stravia-webui/src/lib/components/model-editor.svelte` | 路由策略新增「层级额度溢出」与单模型溢出阈值百分比输入框（持久化到 `route_spillover_thresholds`） |
-| `frontend/stravia-webui/src/lib/components/provider-connection-view.svelte` & `provider-editor.svelte` | 挂载密钥自动回填、草稿先测后建、`ProviderEndpointPreview` 与 `CustomUaCapabilityProbe` |
+| `frontend/stravia-webui/src/lib/components/settings/proxy-settings.svelte` | 新增全局 TCP 建连超时及 TCP 建连失败原 Key 快重试（等待时间 + 独立兜底上限）配置卡片 |
+| `frontend/stravia-webui/src/lib/components/provider-connection-view.svelte` & `provider-editor.svelte` | 挂载密钥自动回填、草稿先测后建、单供应商 TCP 建连超时覆写、`ProviderEndpointPreview` 与 `CustomUaCapabilityProbe` |
 | `frontend/stravia-webui/src/lib/components/provider-config-fields.svelte` & `secret-input.svelte` | 密钥输入框支持一键复制（保留显隐切换） |
 | `frontend/stravia-webui/src/routes/vendor-plugins/+page.svelte` | 插件页进入时按开关决定是否自动刷新，并在离开页面时自动 abort 请求 |
 | `frontend/stravia-webui/src/routes/projects/[id]/connect/+page.svelte` | 右上角增加跳转「CLI 托管中心」的快捷入口按钮 |
@@ -113,6 +117,7 @@
 - **64-token 128-bit 链式块哈希缓存校验**：按 `(provider_id, actual_model)` 隔离，支持 OpenAI 隐藏思考链扣除与 Prompt Caching 块对齐阈值检测。
 - **3 种存储模式**：`memory_only`、`flush_on_exit`（默认，运行期零磁盘 I/O）、`persistent`（实时原子落盘）。
 - **多维检索与 RFC 4180 CSV 导出**。
+- **总开关（`TokenAuditConfig.enabled`）**：可在「设置 → 分词校验」顶部一键关闭，关闭后在 `audit_completed_turn` 入口直接短路返回，跳过全部分词编码与哈希计算。
 
 ### 6. 独立更新与后台外联控制（`设置 -> 更新`）
 - 集中管理 5 项默认全部关闭的外联开关：软件自动更新检查、启动/后台刷新插件市场、启动/后台同步远程模型目录、后台定时采样供应商余额与模型、进入「供应商插件」页自动刷新。
@@ -134,6 +139,10 @@
 
 ### 10. 供应商插件轻量化按需打包策略
 - `stravia-desktop.exe` 主程序仅内置 `base` 与 `custom-ua` 两个 Wasm 插件，其余 8 个官方插件预编译放入便携包 `plugins/` 目录按需导入。
+
+### 11. 上游 TCP 建连超时与仅 TCP 建连失败原 Key 快重试
+- **全局与单供应商建连超时**：在「设置 → 代理」配置全局默认 `upstream_connect_timeout_ms`（默认 `10s`，`0` 为系统默认，范围 `0.5s..=60s`），可在单个供应商连接页单独覆写（`provider_connect_timeouts_ms`）。
+- **仅 TCP 建连失败原 Key 快重试**：在「设置 → 代理」配置固定等待时间（`upstream_connect_retry_delay_ms`，默认 `300ms`，范围 `0..=10000ms`）和独立兜底上限（`upstream_connect_retry_max_attempts`，默认 `5` 次，范围 `0..=20`，`0` 为关闭）。仅匹配传输层 TCP 建连超时/建连失败；上限内原地复用当前 Key 且不消耗共享失败预算、不触发冷却，保留完整尝试日志；超出上限后记失败并切换下一个目标。
 
 ---
 
@@ -190,3 +199,29 @@ bun --bun run vite build
 11. **集成测试编译修复（Bug #12）**：补齐 `backend/crates/stravia-admin/tests/integration/admin.rs` 中 `CopyProviderOptions` 新增字段 `preserve_enabled: false`。
 
 新增前端与跨层契约测试文件：`frontend/stravia-webui/src/lib/daily-quota-utils.test.mjs`（可通过 `node --test frontend/stravia-webui/src/lib/daily-quota-utils.test.mjs` 运行）。
+
+
+---
+
+## 六、低落盘模式（方案 A）与 CPU/写盘/前端 Bug 修复（2027-01 补充）
+
+### 1. 磁盘写入与低落盘模式（`settings -> 数据 -> 磁盘写入与低落盘模式`）
+- **后端核心模块**：新增 `backend/crates/stravia-core/src/disk_io.rs`（设置键 `disk_io_config`，支持 `standard` / `low_io` / `minimal_disk` / `custom` 预设及热生效，无需重启）。
+- **进程日志缓冲**：`backend/crates/stravia-core/src/logging.rs` 新增 `BufferedFileMakeWriter`，支持 `realtime`（实时写盘）、`buffered`（内存缓冲达到可配上限 `1~512 MB` 时一次性落盘，程序正常退出或手动触发时落盘）与 `memory_only`（纯内存丢弃文件日志，保留 stdout）。
+- **资源监控环形文件**：`backend/crates/stravia-core/src/runtime_resources/mod.rs` 支持 `realtime`（每分钟落盘）、`flush_on_exit`（运行期纯内存，退出前落盘）与 `memory_only`。
+- **飞行记录器分级**：`backend/crates/stravia-observation/src/flight_recorder/storage.rs` 与 `mod.rs` 新增 `FlightRecorderStorageMode`（`full` / `errors_only` 跳过正常请求 rolling 桶写盘仅保留错误固化 / `off` 关闭写盘）。
+- **SQLite 主库与观测写队列（方案 A）**：
+  - `backend/crates/stravia-core/src/db/mod.rs` 新增 `set_sqlite_synchronous_normal` 与 `apply_sqlite_sync_mode`，支持运行时将连接池切换为 `PRAGMA synchronous = NORMAL`（WAL 模式下由 OS 页缓存合并写盘，完整保留历史与统计）。
+  - `backend/crates/stravia-observation/src/interaction_observation/writer.rs` 新增 `set_observation_batch_boost`，开启后将单批合并上限从 `6 条 / 8 KiB` 提升至 `32 条 / 64 KiB` 并主动合并，减少 SQLite 事务提交次数。
+- **Admin API 与前端面板**：`backend/apps/stravia-server/src/admin_routes/mod.rs` 新增 `/disk-io/config`（GET/PUT）、`/disk-io/stats`（GET）、`/disk-io/flush`（POST）；前端新增 `frontend/stravia-webui/src/lib/components/settings/disk-io-settings.svelte` 并挂载至 `settings/+page.svelte` 数据分组。
+
+### 2. CPU / 异常写盘 / 前端 Bug 修复
+- **分词校验移出 Tokio 异步线程**：`backend/crates/stravia-core/src/proxy/dispatcher/inference_run/engine/completion.rs` 仅在 `token_audit.is_enabled()` 为真时克隆审计载荷并放入 `tokio::task::spawn_blocking`，避免 BPE 分词阻塞异步工作线程。
+- **分词校验 `persistent` 模式防写放大**：`backend/crates/stravia-core/src/token_audit.rs` 新增无锁 `enabled_flag` 与 5 秒防抖间隔（`PERSISTENT_FLUSH_MIN_INTERVAL`），并将正常 `VerifiedOk` 日志从 `info` 降级为 `debug`。
+- **前端数值输入 `.trim()` 崩溃修复**：`proxy-settings.svelte`（3 处）与 `provider-connection-view.svelte`（1 处）统一改为 `String(val ?? '').trim()`，避免 Svelte 5 `<Input type="number">` 绑定数值时抛出 `TypeError`。
+- **供应商独立建连超时防陈旧缓存覆盖**：`provider-connection-view.svelte` 保存前先实时拉取最新 `providerConnectTimeoutsMs()` 再合并写入，避免缓存未加载或过期时覆盖其他供应商配置。
+
+### 3. 内存峰值与闲置容量优化
+- **日志缓冲刷盘后缩容**：`backend/crates/stravia-core/src/logging.rs` 在 `flush_buffer_locked()` 清空后，若 `capacity > 1 MiB` 则 `shrink_to(1 MiB)`（非缓冲模式直接 `shrink_to_fit()`），避免写满大缓冲后长期占用峰值堆内存。
+- **分词审计零深拷贝复用 `Arc<AiRequest>`**：`backend/crates/stravia-core/src/proxy/dispatcher/inference_run/engine/completion.rs` 在存在 `generation_chain` 时直接 `Arc::clone(&chain.provider_request)` 传入 `spawn_blocking`，消除长上下文请求体的完整深拷贝。
+- **分词审计关闭与清空释放堆容量**：`backend/crates/stravia-core/src/token_audit.rs` 在关闭总开关及 `clear_all()` 时对 `records` 与 `block_hashes` 调用 `shrink_to_fit()`。

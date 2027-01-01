@@ -1168,6 +1168,22 @@ export const admin = {
     },
     saveProviderConnectTimeoutsMs: (map: Record<string, number>) =>
       request<void>('PUT', '/settings/provider_connect_timeouts_ms', { value: JSON.stringify(map) }),
+    upstreamConnectRetryDelayMs: async (): Promise<number> => {
+      const value = await request<string | null>('GET', '/settings/upstream_connect_retry_delay_ms')
+      if (value === null) return 300
+      const parsed = Number.parseInt(value, 10)
+      return Number.isFinite(parsed) && parsed >= 0 ? parsed : 300
+    },
+    saveUpstreamConnectRetryDelayMs: (ms: number) =>
+      request<void>('PUT', '/settings/upstream_connect_retry_delay_ms', { value: String(Math.round(ms)) }),
+    upstreamConnectRetryMaxAttempts: async (): Promise<number> => {
+      const value = await request<string | null>('GET', '/settings/upstream_connect_retry_max_attempts')
+      if (value === null) return 5
+      const parsed = Number.parseInt(value, 10)
+      return Number.isFinite(parsed) && parsed >= 0 ? parsed : 5
+    },
+    saveUpstreamConnectRetryMaxAttempts: (attempts: number) =>
+      request<void>('PUT', '/settings/upstream_connect_retry_max_attempts', { value: String(Math.round(attempts)) }),
     artifacts: async (): Promise<ArtifactSettings> => {
       const value = await request<string | null>('GET', '/settings/artifact_settings')
       if (value === null) {
@@ -1367,6 +1383,7 @@ export interface TokenAuditPage {
 export type TokenAuditStorageMode = 'memory_only' | 'flush_on_exit' | 'persistent'
 
 export interface TokenAuditConfig {
+  enabled: boolean
   storage_mode: TokenAuditStorageMode
   unlimited_memory: boolean
   max_memory_mb: number
@@ -1404,6 +1421,38 @@ export const tokenAuditApi = {
   stats: () => request<TokenAuditStats>('GET', '/token-audit/stats'),
   flush: () => request<TokenAuditStats>('POST', '/token-audit/flush'),
   clear: () => request<TokenAuditStats>('POST', '/token-audit/clear'),
+}
+
+export type DiskIoPreset = 'standard' | 'low_io' | 'minimal_disk' | 'custom'
+export type LogStorageMode = 'realtime' | 'buffered' | 'memory_only'
+export type ResourceHistoryMode = 'realtime' | 'flush_on_exit' | 'memory_only'
+export type FlightRecorderStorageMode = 'full' | 'errors_only' | 'off'
+export type SqliteSyncMode = 'full' | 'normal'
+
+export interface DiskIoConfig {
+  preset: DiskIoPreset
+  log_mode: LogStorageMode
+  log_buffer_max_mb: number
+  resource_history_mode: ResourceHistoryMode
+  flight_recorder_mode: FlightRecorderStorageMode
+  sqlite_sync_mode: SqliteSyncMode
+  observation_batch_boost: boolean
+}
+
+export interface DiskIoStats {
+  log_file_enabled: boolean
+  log_buffered_bytes: number
+  log_buffer_limit_bytes: number
+  log_flush_count: number
+  log_last_flushed_at: string | null
+  log_dropped_bytes: number
+}
+
+export const diskIoApi = {
+  getConfig: () => request<DiskIoConfig>('GET', '/disk-io/config'),
+  setConfig: (config: DiskIoConfig) => request<DiskIoConfig>('PUT', '/disk-io/config', config),
+  stats: () => request<DiskIoStats>('GET', '/disk-io/stats'),
+  flush: () => request<DiskIoStats>('POST', '/disk-io/flush'),
 }
 
 export type CliAppId = 'claude-code' | 'codex'

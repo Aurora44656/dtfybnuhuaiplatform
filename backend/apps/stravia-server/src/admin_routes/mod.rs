@@ -109,6 +109,12 @@ fn create_router_inner(
         .route("/token-audit/stats", get(get_token_audit_stats_handler))
         .route("/token-audit/flush", post(flush_token_audit_handler))
         .route("/token-audit/clear", post(clear_token_audit_handler))
+        .route(
+            "/disk-io/config",
+            get(get_disk_io_config_handler).put(set_disk_io_config_handler),
+        )
+        .route("/disk-io/stats", get(get_disk_io_stats_handler))
+        .route("/disk-io/flush", post(flush_disk_io_handler))
         .merge(vendor_plugins::routes())
         .route(
             "/connect-clients/preview",
@@ -912,4 +918,39 @@ async fn clear_token_audit_handler() -> impl IntoResponse {
         Ok(stats) => Json(serde_json::json!({ "data": stats })).into_response(),
         Err(e) => err(anyhow::anyhow!(e)),
     }
+}
+
+async fn get_disk_io_config_handler() -> impl IntoResponse {
+    let cfg = stravia_core::disk_io::global_disk_io().config();
+    Json(serde_json::json!({ "data": cfg }))
+}
+
+async fn set_disk_io_config_handler(
+    State(gw): State<Gateway>,
+    Json(body): Json<stravia_core::disk_io::DiskIoConfig>,
+) -> impl IntoResponse {
+    let normalized = gw.apply_disk_io_config(body).await;
+    match serde_json::to_string(&normalized) {
+        Ok(serialized) => {
+            if let Err(e) = gw
+                .admin()
+                .set_setting(stravia_core::disk_io::DISK_IO_CONFIG_KEY, &serialized)
+                .await
+            {
+                return err(e);
+            }
+            Json(serde_json::json!({ "data": normalized })).into_response()
+        }
+        Err(e) => err(anyhow::anyhow!(e)),
+    }
+}
+
+async fn get_disk_io_stats_handler() -> impl IntoResponse {
+    let stats = stravia_core::disk_io::global_disk_io().stats();
+    Json(serde_json::json!({ "data": stats }))
+}
+
+async fn flush_disk_io_handler(State(gw): State<Gateway>) -> impl IntoResponse {
+    let stats = gw.flush_disk_io_now().await;
+    Json(serde_json::json!({ "data": stats }))
 }

@@ -24,6 +24,7 @@ pub mod history_retention;
 pub use stravia_observation::history_tail;
 pub mod hook;
 pub use stravia_observation::interaction_observation;
+pub mod disk_io;
 pub mod logging;
 pub mod media;
 pub mod media_generation;

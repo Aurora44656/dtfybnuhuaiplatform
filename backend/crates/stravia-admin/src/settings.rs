@@ -100,6 +100,24 @@ impl AdminService {
             );
             return Ok(Some(serde_json::to_string(&map)?));
         }
+        if key == stravia_core::connect_timeout::SETTING_KEY_UPSTREAM_CONNECT_RETRY_DELAY_MS {
+            let ms = value
+                .as_deref()
+                .and_then(|raw| stravia_core::connect_timeout::parse_connect_retry_delay_ms(raw).ok())
+                .unwrap_or(stravia_core::connect_timeout::DEFAULT_UPSTREAM_CONNECT_RETRY_DELAY_MS);
+            return Ok(Some(ms.to_string()));
+        }
+        if key == stravia_core::connect_timeout::SETTING_KEY_UPSTREAM_CONNECT_RETRY_MAX_ATTEMPTS {
+            let attempts = value
+                .as_deref()
+                .and_then(|raw| {
+                    stravia_core::connect_timeout::parse_connect_retry_max_attempts(raw).ok()
+                })
+                .unwrap_or(
+                    stravia_core::connect_timeout::DEFAULT_UPSTREAM_CONNECT_RETRY_MAX_ATTEMPTS,
+                );
+            return Ok(Some(attempts.to_string()));
+        }
         if key == stravia_core::Gateway::PLATFORM_TOOL_DISPLAY_SETTING_KEY {
             let display = value
                 .as_deref()
@@ -315,6 +333,24 @@ impl AdminService {
                 .storage
                 .settings()
                 .set(key, &serde_json::to_string(&map)?)
+                .await;
+        }
+        if key == stravia_core::connect_timeout::SETTING_KEY_UPSTREAM_CONNECT_RETRY_DELAY_MS {
+            let ms = stravia_core::connect_timeout::parse_connect_retry_delay_ms(value)?;
+            return self
+                .gw
+                .storage
+                .settings()
+                .set(key, &ms.to_string())
+                .await;
+        }
+        if key == stravia_core::connect_timeout::SETTING_KEY_UPSTREAM_CONNECT_RETRY_MAX_ATTEMPTS {
+            let attempts = stravia_core::connect_timeout::parse_connect_retry_max_attempts(value)?;
+            return self
+                .gw
+                .storage
+                .settings()
+                .set(key, &attempts.to_string())
                 .await;
         }
         if key == "reversible_redaction_enabled" && !matches!(value, "true" | "false") {

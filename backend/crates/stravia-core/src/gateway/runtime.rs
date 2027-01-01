@@ -204,6 +204,7 @@ impl Gateway {
         self.observation.shutdown().await;
         self.runtime_cache.shutdown().await;
         crate::token_audit::global_token_audit().flush_on_shutdown();
+        crate::logging::flush_runtime_logs();
     }
 
     pub async fn new(config: GatewayConfig) -> anyhow::Result<Self> {
@@ -847,6 +848,24 @@ impl Gateway {
             let audit_cfg = crate::token_audit::TokenAuditConfig::from_setting(raw_cfg.as_deref());
             crate::token_audit::global_token_audit().init_storage(&gw.config.data_dir, audit_cfg);
         }
+        {
+            let raw_disk_cfg = gw
+                .storage
+                .settings()
+                .get(crate::disk_io::DISK_IO_CONFIG_KEY)
+                .await
+                .ok()
+                .flatten();
+            let disk_cfg = crate::disk_io::DiskIoConfig::from_setting(raw_disk_cfg.as_deref());
+            let applied = crate::disk_io::global_disk_io().apply_config(disk_cfg);
+            if let Some(pool) = gw.sqlite_pool() {
+                crate::db::apply_sqlite_sync_mode(
+                    pool,
+                    applied.sqlite_sync_mode == crate::disk_io::SqliteSyncMode::Normal,
+                )
+                .await;
+            }
+        }
 
         // 两类周期任务共用起点，避免各自首次轮询的延迟改变错峰相位。
         let maintenance_started_at = tokio::time::Instant::now();
@@ -1144,6 +1163,29 @@ impl Gateway {
         range: crate::runtime_resources::ResourceRange,
     ) -> Option<crate::runtime_resources::ResourceSnapshot> {
         self.resources.snapshot(range)
+    }
+
+    pub async fn apply_disk_io_config(
+        &self,
+        config: crate::disk_io::DiskIoConfig,
+    ) -> crate::disk_io::DiskIoConfig {
+        let applied = crate::disk_io::global_disk_io().apply_config(config);
+        if let Some(pool) = self.sqlite_pool() {
+            crate::db::apply_sqlite_sync_mode(
+                pool,
+                applied.sqlite_sync_mode == crate::disk_io::SqliteSyncMode::Normal,
+            )
+            .await;
+        }
+        applied
+    }
+
+    pub async fn flush_disk_io_now(&self) -> crate::disk_io::DiskIoStats {
+        let stats = crate::disk_io::global_disk_io().flush_logs_now();
+        self.resources
+            .flush_checkpoint(self.config.data_dir.clone())
+            .await;
+        stats
     }
 
     pub fn retention(&self) -> &crate::history_retention::HistoryRetention {

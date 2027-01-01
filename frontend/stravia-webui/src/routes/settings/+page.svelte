@@ -17,6 +17,7 @@ import ExistingUserLimits from '#lib/components/settings/existing-user-limits.sv
 import DesktopServiceSettings from '#lib/components/settings/desktop-service-settings.svelte'
 import DesktopWorkerRuntimeSettings from '#lib/components/settings/desktop-worker-runtime-settings.svelte'
 import DiagnosticsSettings from '#lib/components/settings/diagnostics-settings.svelte'
+import DiskIoSettings from '#lib/components/settings/disk-io-settings.svelte'
 import PlatformLlmSettings from '#lib/components/settings/platform-llm-settings.svelte'
 import PlatformToolDisplaySettings from '#lib/components/settings/platform-tool-display-settings.svelte'
 import ProxySettings from '#lib/components/settings/proxy-settings.svelte'
@@ -122,6 +123,7 @@ $effect(() => {
       <ProxySettings />
       {#if isTauri}<DesktopServiceSettings />{/if}
     {:else if group === 'data'}
+      <DiskIoSettings />
       <RequestHistorySettings />
       <ArtifactSettings />
       {#if isTauri && experimentalFeatures.isEnabled('workers')}<DesktopWorkerRuntimeSettings

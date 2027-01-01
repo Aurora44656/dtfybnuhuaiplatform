@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         Arc, Weak,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -40,6 +40,18 @@ pub(super) const TEXT_SLOTS: usize = 1024;
 const QUEUE_PRESSURE: u64 = 128;
 const PACK_COMMANDS: usize = 6;
 const PACK_BYTES: usize = 8 * 1024;
+const BOOST_PACK_COMMANDS: usize = 32;
+const BOOST_PACK_BYTES: usize = 64 * 1024;
+
+static OBSERVATION_BATCH_BOOST: AtomicBool = AtomicBool::new(false);
+
+pub fn set_observation_batch_boost(enabled: bool) {
+    OBSERVATION_BATCH_BOOST.store(enabled, Ordering::Relaxed);
+}
+
+pub fn observation_batch_boost() -> bool {
+    OBSERVATION_BATCH_BOOST.load(Ordering::Relaxed)
+}
 
 // 仅追加到 FIFO 最后一槽。控制命令和可增长的正文切断合并；弱引用不延长槽或租约的寿命。
 type SharedPack = Mutex<Option<CommandPack>>;
@@ -115,8 +127,11 @@ impl CommandEnvelope {
     // 预留凭证保证的是发送时仍有容量，不代表已经占据某个 FIFO 位置。
     // 所有生产者在同一把尾锁内决定追加或发送，接收方取走包后禁止再追加。
     fn pack(mut self, tail: &mut Weak<SharedPack>, bytes: usize, pressured: bool) -> Option<Self> {
-        if !pressured
-            || bytes >= PACK_BYTES
+        let boosted = observation_batch_boost();
+        let max_commands = if boosted { BOOST_PACK_COMMANDS } else { PACK_COMMANDS };
+        let max_bytes = if boosted { BOOST_PACK_BYTES } else { PACK_BYTES };
+        if (!pressured && !boosted)
+            || bytes >= max_bytes
             || !matches!(
                 self.command,
                 WriterCommand::Event { .. }
@@ -135,8 +150,8 @@ impl CommandEnvelope {
         }
         if let Some(slot) = tail.upgrade()
             && let Some(pack) = slot.lock().as_mut()
-            && pack.following.len() < PACK_COMMANDS - 1
-            && pack.bytes + bytes <= PACK_BYTES
+            && pack.following.len() < max_commands - 1
+            && pack.bytes + bytes <= max_bytes
         {
             pack.bytes += bytes;
             pack.following.push(self);

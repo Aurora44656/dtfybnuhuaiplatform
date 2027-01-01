@@ -39,8 +39,9 @@ pub use frame::{RawTraceEvent, WireHeaders};
 pub use redaction::RedactionMode;
 pub use sink::{OperationSink, OperationWireEvent};
 pub use storage::{
-    FlightRecorderEngine, FlightTraceHandle, FlightTraceSnapshot, PinRequest,
-    materialize_snapshot_records, optimize_trace_directory,
+    FlightRecorderEngine, FlightRecorderStorageMode, FlightTraceHandle, FlightTraceSnapshot,
+    PinRequest, flight_recorder_mode, materialize_snapshot_records, optimize_trace_directory,
+    set_flight_recorder_mode,
 };
 
 /// 平台操作错误列表查询参数。

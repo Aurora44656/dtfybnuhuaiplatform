@@ -25,6 +25,7 @@ pub mod types;
 pub mod upgrade;
 pub mod upgrade_normalize;
 mod writer;
+pub use writer::{observation_batch_boost, set_observation_batch_boost};
 
 pub use crate::flight_recorder::optimize_trace_directory;
 pub use attribution::AdmissionFacts;

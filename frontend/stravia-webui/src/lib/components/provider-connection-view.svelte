@@ -95,11 +95,9 @@ let globalConnectTimeoutLabel = $derived.by(() => {
 async function saveProviderConnectTimeout(clearOverride = false): Promise<void> {
   if (providerTimeoutSaving) return
   providerTimeoutError = ''
-  const currentMap = { ...(providerConnectTimeoutsQuery.data ?? {}) }
-  const raw = clearOverride ? '' : providerTimeoutSecInput.trim()
-  if (raw === '') {
-    delete currentMap[provider.id]
-  } else {
+  const raw = clearOverride ? '' : String(providerTimeoutSecInput ?? '').trim()
+  let nextMs: number | undefined
+  if (raw !== '') {
     const sec = Number(raw)
     if (!Number.isFinite(sec) || sec < 0) {
       providerTimeoutError = '请输入有效秒数（留空继承全局，0 为系统默认，或 0.5 ~ 60 秒）'
@@ -110,10 +108,18 @@ async function saveProviderConnectTimeout(clearOverride = false): Promise<void> 
       providerTimeoutError = '建连超时需为 0（系统默认）或 0.5 ~ 60 秒之间'
       return
     }
-    currentMap[provider.id] = ms
+    nextMs = ms
   }
   providerTimeoutSaving = true
   try {
+    // 读取最新服务端映射，避免缓存未加载或陈旧时覆盖其他供应商的超时配置
+    const latestMap = await admin.settings.providerConnectTimeoutsMs()
+    const currentMap = { ...latestMap }
+    if (nextMs === undefined) {
+      delete currentMap[provider.id]
+    } else {
+      currentMap[provider.id] = nextMs
+    }
     await admin.settings.saveProviderConnectTimeoutsMs(currentMap)
     queryClient.setQueryData(['settings', 'provider-connect-timeouts'], currentMap)
     const saved = currentMap[provider.id]

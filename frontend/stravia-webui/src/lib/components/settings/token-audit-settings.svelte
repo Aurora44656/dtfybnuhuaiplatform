@@ -95,7 +95,8 @@ const statsQuery = createQuery(() => ({
   refetchInterval: 10_000,
 }))
 
-// 存储与上限状态
+// 总开关与存储上限状态
+let auditEnabled = $state(true)
 let storageMode = $state<TokenAuditStorageMode>('flush_on_exit')
 let unlimitedMemory = $state(false)
 let maxMemoryMb = $state('2048')
@@ -124,6 +125,7 @@ let flushing = $state(false)
 let clearing = $state(false)
 
 function applyConfigToState(cfg: TokenAuditConfig): void {
+  auditEnabled = cfg.enabled ?? true
   storageMode = cfg.storage_mode
   unlimitedMemory = cfg.unlimited_memory
   maxMemoryMb = String(cfg.max_memory_mb)
@@ -203,11 +205,12 @@ function restoreDefaultRules(): void {
   toast.success('已恢复默认模型规则（点击下方「保存所有校验配置」生效）')
 }
 
-async function saveAuditConfig(): Promise<void> {
-  if (savingConfig) return
+async function saveAuditConfig(rollback?: () => void): Promise<void> {
+  if (savingConfig || !hydrated) return
   savingConfig = true
   try {
     const payload: TokenAuditConfig = {
+      enabled: auditEnabled,
       storage_mode: storageMode,
       unlimited_memory: unlimitedMemory,
       max_memory_mb: Math.max(16, Math.floor(Number(maxMemoryMb) || 2048)),
@@ -235,6 +238,7 @@ async function saveAuditConfig(): Promise<void> {
     void queryClient.invalidateQueries({ queryKey: ['token-audit'] })
     toast.success('本地分词校验配置已保存')
   } catch (error) {
+    rollback?.()
     toast.error(`保存失败：${localizeBackendErrorMessage(error)}`)
   } finally {
     savingConfig = false
@@ -270,6 +274,26 @@ async function clearAuditData(): Promise<void> {
   }
 }
 </script>
+
+<SettingsSection id="token-audit-master" title="本地分词校验总开关">
+  <SettingRow
+    title="启用本地分词校验"
+    description="关闭后将完全跳过每轮请求结束时的本地分词编码与缓存块哈希计算，显著减少长上下文场景下的 CPU 占用和收尾延迟（已保存的规则与历史记录不会被删除）。"
+    labelFor="ta-master-enabled"
+    layout="inline">
+    <Switch
+      id="ta-master-enabled"
+      bind:checked={() => auditEnabled, (v: boolean) => {
+        if (!hydrated || savingConfig) return
+        const prev = auditEnabled
+        auditEnabled = v
+        void saveAuditConfig(() => {
+          auditEnabled = prev
+        })
+      }}
+      disabled={savingConfig || !hydrated} />
+  </SettingRow>
+</SettingsSection>
 
 <SettingsSection id="token-audit-global-rules" title="全局默认分词器与偏差容差">
   <SettingRow

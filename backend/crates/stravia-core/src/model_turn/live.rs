@@ -818,6 +818,7 @@ fn execute_inner(
             };
             let mut transport_preference = TransportPreference::Automatic;
             let mut empty_stream_eof_retries = 0u8;
+            let mut tcp_connect_retries = 0u32;
             loop {
                 if input.cancellation.is_cancelled() {
                     return Err(interruption_error(&input.deadline));
@@ -1094,6 +1095,45 @@ fn execute_inner(
                     attempts.skip_current();
                     last_error = Some(failure);
                     break;
+                }
+                // 仅对 TCP 建连阶段失败（建连超时或建连失败，HTTP 请求尚未发出）走短退避原 Key 快重试：
+                // 保留每次 AttemptObservation 观测记录，不消耗目标共享失败预算/不触发冷却/不破坏按 Key 隔离的缓存。
+                // 达到独立兜底上限后记一次上游失败并切下一个目标；设为 0 时跳过此通道，沿用原策略。
+                if is_tcp_connect_failure(&failure) {
+                    let connect_retry = crate::connect_timeout::load_connect_retry_policy(
+                        gateway.storage.as_ref(),
+                    )
+                    .await;
+                    if connect_retry.max_attempts > 0 {
+                        if tcp_connect_retries < connect_retry.max_attempts {
+                            tcp_connect_retries = tcp_connect_retries.saturating_add(1);
+                            let delay = Duration::from_millis(connect_retry.delay_ms);
+                            tracing::info!(
+                                target = %crate::router::selector::selected_target_key(&target),
+                                retry = tcp_connect_retries,
+                                max_attempts = connect_retry.max_attempts,
+                                delay_ms = connect_retry.delay_ms,
+                                diagnostic = ?failure.diagnostic.message,
+                                "TCP connect failure; fast-retrying same target without consuming target failure budget"
+                            );
+                            if input.deadline.remaining().is_zero() {
+                                return Err(interruption_error(&input.deadline));
+                            }
+                            if !delay.is_zero() {
+                                tokio::select! {
+                                    biased;
+                                    _ = input.cancellation.cancelled() => return Err(interruption_error(&input.deadline)),
+                                    _ = input.deadline.wait() => return Err(interruption_error(&input.deadline)),
+                                    _ = tokio::time::sleep(delay) => {}
+                                }
+                            }
+                            continue;
+                        }
+                        record_upstream_failure(&attempts, &target, &failure);
+                        attempts.skip_current();
+                        last_error = Some(failure);
+                        break;
+                    }
                 }
                 let retry_over_http = matches!(
                     failure.transport_failure.as_ref(),
@@ -3147,6 +3187,19 @@ fn record_upstream_failure(
 }
 
 const MAX_SAME_TARGET_EMPTY_STREAM_EOF_RETRIES: u8 = 1;
+
+fn is_tcp_connect_failure(failure: &AttemptFailure) -> bool {
+    failure.is_upstream()
+        && failure.error.code == "upstream_error"
+        && failure.diagnostic.status_code.is_none()
+        && failure.error.upstream_status.is_none()
+        && failure.retry_after.is_none()
+        && failure
+            .diagnostic
+            .message
+            .as_deref()
+            .is_some_and(crate::connect_timeout::is_tcp_connect_diagnostic_message)
+}
 
 fn is_empty_stream_eof(kind: &AiErrorKind, failure: &AttemptFailure) -> bool {
     matches!(kind, AiErrorKind::UnexpectedEof)
